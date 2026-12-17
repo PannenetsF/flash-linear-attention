@@ -34,7 +34,14 @@ from fla.utils import (
     get_multiprocessor_count,
     input_guard,
 )
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 from .qk_norm import qk_rmsnorm_fwd
 from .utils import (
@@ -1718,6 +1725,7 @@ def _chunk_cyfa_fwd_op(
     cu_seqlens_cpu: torch.Tensor | None,
     checkpoint_level: int,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1729,9 +1737,8 @@ def _chunk_cyfa_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    with custom_op_ctx(q, meta_token=meta_token):
         (
             q_input, k_input, v, g, delta, beta, readout_table,
             q_norm_weight, k_norm_weight, initial_k, initial_v, initial_lambda, cu_seqlens,
@@ -1825,7 +1832,6 @@ def _chunk_cyfa_fwd_op(
             weights if save_for_bwd else empty_dummy(q_input),
             q_rstd if save_for_bwd else empty_dummy(q_input, dtype=torch.float32),
             k_rstd if save_for_bwd else empty_dummy(q_input, dtype=torch.float32),
-            meta_token,
         )
 
 
@@ -1835,6 +1841,7 @@ def _chunk_cyfa_fwd_fake(
     q_norm_weight, k_norm_weight, q_norm_eps, k_norm_eps, scale,
     initial_k, initial_v, initial_lambda, output_final_state,
     cu_seqlens, cu_seqlens_cpu, checkpoint_level, save_for_bwd,
+    meta_token=None,
 ):
     B, T, H, K = q.shape
     V = v.shape[-1]
@@ -1864,7 +1871,7 @@ def _chunk_cyfa_fwd_fake(
         weights = empty_dummy(q)
         q_rstd = empty_dummy(q, dtype=torch.float32)
         k_rstd = empty_dummy(q, dtype=torch.float32)
-    return out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd, empty_dummy(q, torch.int8)
+    return out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd
 
 
 @torch.library.custom_op("fla::chunk_cyfa_bwd", mutates_args=())
@@ -2115,10 +2122,11 @@ def _chunk_cyfa_setup_context(ctx, inputs, output):
         q_norm_weight, k_norm_weight, q_norm_eps, k_norm_eps, scale,
         initial_k, initial_v, initial_lambda, output_final_state,
         cu_seqlens, cu_seqlens_cpu, checkpoint_level, save_for_bwd,
+        meta_token,
     ) = inputs
-    out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd, meta_token = output
+    out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd = output
     ctx.set_materialize_grads(False)
-    non_diff = [g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd, meta_token]
+    non_diff = [g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd]
     if not output_final_state:
         non_diff.extend([hkt, hvt, flt])
     ctx.mark_non_differentiable(*non_diff)
@@ -2181,6 +2189,7 @@ def _chunk_cyfa_backward(ctx, do, dhkt, dhvt, dlt, *_unused):
         dhk0 if ctx.has_initial_k else None,
         dhv0 if ctx.has_initial_v else None,
         dlambda0 if ctx.has_initial_lambda else None,
+        None,
         None,
         None,
         None,
@@ -2308,6 +2317,7 @@ def chunk_cyfa(
         cu_seqlens_cpu,
         int(effective_checkpoint_level),
         save_for_bwd,
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     final_state = (fk, fv, fl) if output_final_state else None
     return out, final_state

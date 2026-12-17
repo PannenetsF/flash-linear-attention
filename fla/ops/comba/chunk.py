@@ -15,7 +15,14 @@ from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fw
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, solve_tril
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 
 def chunk_comba_fwd(
@@ -306,6 +313,7 @@ def _chunk_comba_fwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -318,9 +326,8 @@ def _chunk_comba_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, p, g, beta, initial_state, cu_seqlens = map(
             make_contiguous,
             (q, k, v, p, g, beta, initial_state, cu_seqlens),
@@ -385,7 +392,6 @@ def _chunk_comba_fwd_op(
             k_rstd_out,
             p_norm_out,
             p_rstd_out,
-            meta_token,
         )
 
 
@@ -404,8 +410,8 @@ def _chunk_comba_fwd_fake(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -447,7 +453,7 @@ def _chunk_comba_fwd_fake(
         k_rstd = empty_dummy(k, torch.float32)
         p_norm = empty_dummy(p)
         p_rstd = empty_dummy(p, torch.float32)
-    return o, final_state, g0, g_out, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd, empty_dummy(q, torch.int8)
+    return o, final_state, g0, g_out, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd
 
 
 @torch.library.custom_op("fla::chunk_comba_bwd", mutates_args=())
@@ -575,9 +581,10 @@ def _chunk_comba_setup_context(ctx, inputs, output):
         cu_seqlens,
         cu_seqlens_cpu,
         save_for_bwd,
+        meta_token,
     ) = inputs
-    o, final_state, g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd, meta_token = output
-    non_diff = [g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd, meta_token]
+    o, final_state, g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd = output
+    non_diff = [g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd]
     if not output_final_state:
         non_diff.append(final_state)
     ctx.mark_non_differentiable(*non_diff)
@@ -639,6 +646,7 @@ def _chunk_comba_backward(ctx, do, dht, *_unused):
         db,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -790,5 +798,6 @@ def chunk_comba(
         cu_seqlens,
         cu_seqlens_cpu,
         needs_backward(q, k, v, p, g, beta, initial_state),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     return o, (final_state if output_final_state else None)

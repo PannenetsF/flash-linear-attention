@@ -47,6 +47,7 @@ from fla.utils.custom_op import (
     pad_varlen_h,
     unpack_cp_context,
     unpad_varlen_h,
+    varlen_meta_token,
     varlen_nt_max,
 )
 
@@ -243,6 +244,7 @@ def _chunk_gdn2_fwd_op(
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -260,9 +262,8 @@ def _chunk_gdn2_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    with custom_op_ctx(q, meta_token=meta_token):
         if return_intermediate_states:
             assert torch.is_inference_mode_enabled(), 'return_intermediate_states is only allowed in inference mode'
         q, k, v, g, b, w, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices = map(
@@ -380,7 +381,6 @@ def _chunk_gdn2_fwd_op(
             qg_out,
             kg_out,
             v_new_out,
-            meta_token,
         )
 
 
@@ -413,8 +413,8 @@ def _chunk_gdn2_fwd_fake(
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -508,7 +508,6 @@ def _chunk_gdn2_fwd_fake(
         qg,
         kg,
         v_new,
-        empty_dummy(q, torch.int8),
     )
 
 
@@ -778,6 +777,7 @@ def _chunk_gdn2_setup_context(ctx, inputs, output):
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
         save_for_bwd,
+        meta_token,
     ) = inputs
     (
         o,
@@ -796,7 +796,6 @@ def _chunk_gdn2_setup_context(ctx, inputs, output):
         qg,
         kg,
         v_new,
-        meta_token,
     ) = output
     non_diff = [
         h,
@@ -813,7 +812,6 @@ def _chunk_gdn2_setup_context(ctx, inputs, output):
         qg,
         kg,
         v_new,
-        meta_token,
     ]
     if not output_final_state:
         non_diff.append(final_state)
@@ -945,6 +943,7 @@ def _chunk_gdn2_backward(ctx, do, dht, *_unused):
         dt_bias_grad if ctx.has_dt_bias else None,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -1205,6 +1204,7 @@ def chunk_gdn2(
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
         needs_backward(q, k, v, g, b, w, A_log, dt_bias, initial_state),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     final_state_out = final_state if output_final_state else None
     if return_intermediate_states:

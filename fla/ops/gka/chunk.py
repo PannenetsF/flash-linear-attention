@@ -14,7 +14,14 @@ from fla.ops.simple_gla import chunk_simple_gla
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 
 @torch.library.custom_op("fla::chunk_gka_solve_fwd", mutates_args=())
@@ -29,8 +36,9 @@ def _chunk_gka_solve_fwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, gk, initial_state, cu_seqlens = make_contiguous(q, k, gk, initial_state, cu_seqlens)
         chunk_size = 64
         chunk_indices = None
@@ -70,7 +78,6 @@ def _chunk_gka_solve_fwd_op(
             ht if ht is not None else empty_dummy(q, dtype=torch.float32),
             fro if save_for_bwd else empty_dummy(q, dtype=torch.float32),
             gk_cs if (gk_cs is not None and save_for_bwd) else empty_dummy(q, dtype=torch.float32),
-            meta_token,
         )
 
 
@@ -78,6 +85,7 @@ def _chunk_gka_solve_fwd_op(
 def _chunk_gka_solve_fwd_fake(
     q, k, gk, ridge_ratio, num_iter, initial_state,
     output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd,
+    meta_token=None,
 ):
     B, T, H, K = q.shape
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -85,7 +93,7 @@ def _chunk_gka_solve_fwd_fake(
     ht = q.new_empty(N, H, K, K, dtype=torch.float32) if output_final_state else empty_dummy(q, dtype=torch.float32)
     fro = q.new_empty(B, T, H, dtype=torch.float32) if save_for_bwd else empty_dummy(q, dtype=torch.float32)
     gk_cs = gk.new_empty(gk.shape, dtype=torch.float32) if (gk is not None and save_for_bwd) else empty_dummy(q, dtype=torch.float32)
-    return x, ht, fro, gk_cs, empty_dummy(q, torch.int8)
+    return x, ht, fro, gk_cs
 
 
 @torch.library.custom_op("fla::chunk_gka_solve_bwd", mutates_args=())
@@ -194,10 +202,11 @@ def _chunk_gka_solve_setup_context(ctx, inputs, output):
     (
         q, k, gk, ridge_ratio, num_iter, initial_state,
         output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd,
+        meta_token,
     ) = inputs
-    x, ht, fro, gk_cs, meta_token = output
+    x, ht, fro, gk_cs = output
     ctx.set_materialize_grads(False)
-    non_diff = [fro, gk_cs, meta_token]
+    non_diff = [fro, gk_cs]
     if not output_final_state:
         non_diff.append(ht)
     ctx.mark_non_differentiable(*non_diff)
@@ -230,6 +239,7 @@ def _chunk_gka_solve_backward(ctx, dx, dht, *_unused):
         None,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -536,6 +546,7 @@ def chunk_gka(
             cu_seqlens,
             cu_seqlens_cpu,
             save_for_bwd,
+            varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
         )
         h_kk = h_kk_out if output_final_state else None
     q_mix = x if alpha is None else (q + alpha[..., None] * (x - q)).to(q.dtype)

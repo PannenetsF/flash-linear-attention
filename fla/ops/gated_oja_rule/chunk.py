@@ -20,7 +20,14 @@ from fla.ops.gated_oja_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fw
 from fla.ops.utils import chunk_local_cumsum, solve_tril
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 
 def chunk_oja_fwd(
@@ -319,6 +326,7 @@ def _chunk_gated_oja_rule_fwd_op(
     use_k_l2norm: bool,
     chunk_size: int,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -328,9 +336,8 @@ def _chunk_gated_oja_rule_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, gv, beta, initial_state, cu_seqlens = map(
             make_contiguous,
             (q, k, v, gv, beta, initial_state, cu_seqlens),
@@ -376,7 +383,7 @@ def _chunk_gated_oja_rule_fwd_op(
             q_rstd_out = empty_dummy(q, torch.float32)
             k_norm_out = empty_dummy(k)
             k_rstd_out = empty_dummy(k, torch.float32)
-        return o, final_state_out, gv_out, A_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out, meta_token
+        return o, final_state_out, gv_out, A_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out
 
 
 @_chunk_gated_oja_rule_fwd_op.register_fake
@@ -395,8 +402,8 @@ def _chunk_gated_oja_rule_fwd_fake(
     use_k_l2norm: bool,
     chunk_size: int,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -429,7 +436,7 @@ def _chunk_gated_oja_rule_fwd_fake(
         q_rstd = empty_dummy(q, torch.float32)
         k_norm = empty_dummy(k)
         k_rstd = empty_dummy(k, torch.float32)
-    return o, final_state, gv_out, A, q_norm, q_rstd, k_norm, k_rstd, empty_dummy(q, torch.int8)
+    return o, final_state, gv_out, A, q_norm, q_rstd, k_norm, k_rstd
 
 
 @torch.library.custom_op("fla::chunk_gated_oja_rule_bwd", mutates_args=())
@@ -541,9 +548,10 @@ def _chunk_gated_oja_rule_setup_context(ctx, inputs, output):
         use_k_l2norm,
         chunk_size,
         save_for_bwd,
+        meta_token,
     ) = inputs
-    o, final_state, gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, meta_token = output
-    non_diff = [gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, meta_token]
+    o, final_state, gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd = output
+    non_diff = [gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd]
     if not output_final_state:
         non_diff.append(final_state)
     ctx.mark_non_differentiable(*non_diff)
@@ -604,6 +612,7 @@ def _chunk_gated_oja_rule_backward(ctx, do, dht, *_unused):
         db,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -699,5 +708,6 @@ def chunk_gated_oja_rule(
         use_k_l2norm,
         chunk_size,
         needs_backward(q, k, v, gv, beta, initial_state),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     return o, (final_state if output_final_state else None)

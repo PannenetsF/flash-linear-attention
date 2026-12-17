@@ -31,6 +31,7 @@ from fla.utils.custom_op import (
     needs_backward,
     pad_varlen_h,
     unpad_varlen_h,
+    varlen_meta_token,
     varlen_nt_max,
 )
 
@@ -602,6 +603,7 @@ def _chunk_precond_kda_fwd_op(
     disable_recompute: bool,
     return_intermediate_states: bool,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -618,9 +620,8 @@ def _chunk_precond_kda_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    with custom_op_ctx(q, meta_token=meta_token):
         (
             q,
             k,
@@ -764,7 +765,6 @@ def _chunk_precond_kda_fwd_op(
             u_out,
             kg_out,
             v_new_out,
-            meta_token,
         )
 
 
@@ -798,8 +798,8 @@ def _chunk_precond_kda_fwd_fake(
     disable_recompute: bool,
     return_intermediate_states: bool,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -867,7 +867,7 @@ def _chunk_precond_kda_fwd_fake(
         u = empty_dummy(v)
         kg = empty_dummy(k)
         v_new = empty_dummy(v)
-    return o, final_state, at, h, g_out, Aqk, Akk, q_norm, q_rstd, k_norm, k_rstd, w, u, kg, v_new, empty_dummy(q, torch.int8)
+    return o, final_state, at, h, g_out, Aqk, Akk, q_norm, q_rstd, k_norm, k_rstd, w, u, kg, v_new
 
 
 @torch.library.custom_op("fla::chunk_precond_kda_bwd", mutates_args=())
@@ -1187,6 +1187,7 @@ def _chunk_precond_kda_setup_context(ctx, inputs, output):
         disable_recompute,
         return_intermediate_states,
         save_for_bwd,
+        meta_token,
     ) = inputs
     (
         o,
@@ -1204,9 +1205,8 @@ def _chunk_precond_kda_setup_context(ctx, inputs, output):
         u,
         kg,
         v_new,
-        meta_token,
     ) = output
-    non_diff = [h, g_cumsum, Aqk, Akk, q_norm, q_rstd, k_norm, k_rstd, w, u, kg, v_new, meta_token]
+    non_diff = [h, g_cumsum, Aqk, Akk, q_norm, q_rstd, k_norm, k_rstd, w, u, kg, v_new]
     if not output_final_state:
         non_diff.extend([final_state, at])
     ctx.mark_non_differentiable(*non_diff)
@@ -1350,6 +1350,7 @@ def _chunk_precond_kda_backward(ctx, do, dht, dat, *_unused):
         None,
         None,
         d_log_atk_scale if ctx.has_log_atk_scale else None,
+        None,
         None,
         None,
         None,
@@ -1640,6 +1641,7 @@ def chunk_precond_kda(
         needs_backward(
             q, k, v, g, g_atk, beta_atk, beta, initial_state, initial_A_state, A_log, dt_bias, log_atk_scale
         ),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
 
     h_final = final_state if output_final_state else None

@@ -19,6 +19,7 @@ from fla.utils.custom_op import (
     needs_backward,
     pad_varlen_h,
     unpad_varlen_h,
+    varlen_meta_token,
     varlen_nt_max,
 )
 
@@ -116,6 +117,7 @@ def _chunk_triadic_gdn_fwd_op(
     disable_recompute: bool,
     chunk_size: int,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -124,9 +126,8 @@ def _chunk_triadic_gdn_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, k2, q2, g, beta, initial_state, cu_seqlens, chunk_indices = map(
             make_contiguous,
             (q, k, v, k2, q2, g, beta, initial_state, cu_seqlens, chunk_indices),
@@ -175,7 +176,7 @@ def _chunk_triadic_gdn_fwd_op(
             Aqk_out = empty_dummy(k)
             h_out = empty_dummy(k)
             v_new_out = empty_dummy(v)
-        return o, final_state_out, g_out, Ai_out, Aqk_out, h_out, v_new_out, meta_token
+        return o, final_state_out, g_out, Ai_out, Aqk_out, h_out, v_new_out
 
 
 @_chunk_triadic_gdn_fwd_op.register_fake
@@ -195,8 +196,8 @@ def _chunk_triadic_gdn_fwd_fake(
     disable_recompute: bool,
     chunk_size: int,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -237,7 +238,7 @@ def _chunk_triadic_gdn_fwd_fake(
         Aqk = empty_dummy(k)
         h = empty_dummy(k)
         v_new = empty_dummy(v)
-    return o, final_state, g_out, Ai, Aqk, h, v_new, empty_dummy(q, torch.int8)
+    return o, final_state, g_out, Ai, Aqk, h, v_new
 
 
 @torch.library.custom_op("fla::chunk_triadic_gdn_bwd", mutates_args=())
@@ -368,9 +369,10 @@ def _chunk_triadic_gdn_setup_context(ctx, inputs, output):
         disable_recompute,
         chunk_size,
         save_for_bwd,
+        meta_token,
     ) = inputs
-    o, final_state, g_cumsum, Ai, Aqk, h, v_new, meta_token = output
-    non_diff = [g_cumsum, Ai, Aqk, h, v_new, meta_token]
+    o, final_state, g_cumsum, Ai, Aqk, h, v_new = output
+    non_diff = [g_cumsum, Ai, Aqk, h, v_new]
     if not output_final_state:
         non_diff.append(final_state)
     ctx.mark_non_differentiable(*non_diff)
@@ -433,6 +435,7 @@ def _chunk_triadic_gdn_backward(ctx, do, dht, *_unused):
         dbeta,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -571,5 +574,6 @@ def chunk_triadic_gdn(
         disable_recompute,
         64,
         needs_backward(q, k, v, k2, q2, g, beta, initial_state),
+        varlen_meta_token(cu_seqlens),
     )
     return o, (final_state if output_final_state else None)

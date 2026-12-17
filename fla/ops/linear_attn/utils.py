@@ -8,7 +8,14 @@
 import torch
 
 from fla.ops.utils.cumsum import chunk_global_cumsum
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 
 class StatefulNormalizeFunction(torch.autograd.Function):
@@ -116,8 +123,9 @@ def _stateful_normalize_fwd_op(
     reverse: bool,
     cu_seqlens: torch.Tensor | None,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(o, save_meta=True) as meta_token:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(o, meta_token=meta_token):
         o, q, k, z_init, cu_seqlens = map(make_contiguous, (o, q, k, z_init, cu_seqlens))
         k_cum = chunk_global_cumsum(k, reverse=reverse, cu_seqlens=cu_seqlens, output_dtype=torch.float32)
         if z_init is not None:
@@ -141,7 +149,7 @@ def _stateful_normalize_fwd_op(
             z_state_out = (k_cum[:, :1] if reverse else k_cum[:, -1:]).clone()
         k_cum_out = k_cum if save_for_bwd else empty_dummy(k, torch.float32)
         denom_out = denom if save_for_bwd else empty_dummy(q, torch.float32)
-        return tuple(map(make_contiguous, (o_out, z_state_out, k_cum_out, denom_out))) + (meta_token,)
+        return tuple(map(make_contiguous, (o_out, z_state_out, k_cum_out, denom_out)))
 
 
 @_stateful_normalize_fwd_op.register_fake
@@ -154,13 +162,14 @@ def _stateful_normalize_fwd_fake(
     reverse: bool,
     cu_seqlens: torch.Tensor | None,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     N = k.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
     o_out = torch.empty_like(o, memory_format=torch.contiguous_format)
     z_state_out = k.new_empty((N, 1, *k.shape[2:]), dtype=torch.float32)
     k_cum_out = torch.empty_like(k, dtype=torch.float32, memory_format=torch.contiguous_format) if save_for_bwd else empty_dummy(k, torch.float32)
     denom_out = q.new_empty((*q.shape[:-1], 1), dtype=torch.float32) if save_for_bwd else empty_dummy(q, torch.float32)
-    return o_out, z_state_out, k_cum_out, denom_out, empty_dummy(o, torch.int8)
+    return o_out, z_state_out, k_cum_out, denom_out
 
 
 @torch.library.custom_op("fla::stateful_normalize_bwd", mutates_args=())
@@ -257,9 +266,9 @@ def _stateful_normalize_bwd_fake(
 
 
 def _stateful_normalize_setup_context(ctx, inputs, output):
-    o, q, k, scale, z_init, reverse, cu_seqlens, save_for_bwd = inputs
-    o_out, z_state_out, k_cum, denom, meta_token = output
-    ctx.mark_non_differentiable(k_cum, denom, meta_token)
+    o, q, k, scale, z_init, reverse, cu_seqlens, save_for_bwd, meta_token = inputs
+    o_out, z_state_out, k_cum, denom = output
+    ctx.mark_non_differentiable(k_cum, denom)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(o, q, k_cum, denom, cu_seqlens, meta_token)
     ctx.scale = scale
@@ -288,7 +297,7 @@ def _stateful_normalize_backward(ctx, do, dz_state, *_unused):
         ctx.k_dtype,
         meta_token,
     )
-    return d_o_in, dq, dk, None, (dz_init if ctx.has_z_init else None), None, None, None
+    return d_o_in, dq, dk, None, (dz_init if ctx.has_z_init else None), None, None, None, None
 
 
 _stateful_normalize_fwd_op.register_autograd(
@@ -324,5 +333,6 @@ def normalize_with_z_state(
         reverse,
         cu_seqlens,
         needs_backward(o, q, k, z_init),
+        varlen_meta_token(cu_seqlens),
     )
     return o_out, z_state_out

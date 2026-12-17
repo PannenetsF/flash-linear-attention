@@ -17,7 +17,14 @@ from fla.ops.mesa_net.chunk_h_kv_intra_bwd import chunk_mesa_net_h_kv_bwd_intra_
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 
 def chunk_fwd_mesa_net_fwd(
@@ -357,6 +364,7 @@ def _chunk_mesa_net_fwd_op(
     output_final_state: bool,
     use_qk_l2norm_in_kernel: bool,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -367,9 +375,8 @@ def _chunk_mesa_net_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, g, beta, lamb, cu_seqlens, h_kk_init, h_kv_init = map(
             make_contiguous,
             (q, k, v, g, beta, lamb, cu_seqlens, h_kk_init, h_kv_init),
@@ -419,7 +426,7 @@ def _chunk_mesa_net_fwd_op(
             q_rstd_out = empty_dummy(q, torch.float32)
             k_norm_out = empty_dummy(k, torch.float16)
             k_rstd_out = empty_dummy(k, torch.float32)
-        return o, h_kk_out, h_kv_out, g_out, q_star_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out, meta_token
+        return o, h_kk_out, h_kv_out, g_out, q_star_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out
 
 
 @_chunk_mesa_net_fwd_op.register_fake
@@ -438,8 +445,8 @@ def _chunk_mesa_net_fwd_fake(
     output_final_state: bool,
     use_qk_l2norm_in_kernel: bool,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -470,7 +477,7 @@ def _chunk_mesa_net_fwd_fake(
         q_rstd = empty_dummy(q, torch.float32)
         k_norm = empty_dummy(k, torch.float16)
         k_rstd = empty_dummy(k, torch.float32)
-    return o, h_kk_final, h_kv_final, g_out, q_star, q_norm, q_rstd, k_norm, k_rstd, empty_dummy(q, torch.int8)
+    return o, h_kk_final, h_kv_final, g_out, q_star, q_norm, q_rstd, k_norm, k_rstd
 
 
 @torch.library.custom_op("fla::chunk_mesa_net_bwd", mutates_args=())
@@ -613,9 +620,10 @@ def _chunk_mesa_net_setup_context(ctx, inputs, output):
         output_final_state,
         use_qk_l2norm_in_kernel,
         save_for_bwd,
+        meta_token,
     ) = inputs
-    o, h_kk_final, h_kv_final, g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd, meta_token = output
-    non_diff = [g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd, meta_token]
+    o, h_kk_final, h_kv_final, g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd = output
+    non_diff = [g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd]
     if not output_final_state:
         non_diff.extend([h_kk_final, h_kv_final])
     ctx.mark_non_differentiable(*non_diff)
@@ -684,6 +692,7 @@ def _chunk_mesa_net_backward(ctx, do, dh_kk_final, dh_kv_final, *_unused):
         None,
         dh0_kk if ctx.has_h_kk_init else None,
         dh0_kv if ctx.has_h_kv_init else None,
+        None,
         None,
         None,
         None,
@@ -856,6 +865,7 @@ def chunk_mesa_net(
         output_final_state,
         use_qk_l2norm_in_kernel,
         needs_backward(q, k, v, g, beta, lamb, h_kk_init, h_kv_init),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     if not output_final_state:
         return o, None, None

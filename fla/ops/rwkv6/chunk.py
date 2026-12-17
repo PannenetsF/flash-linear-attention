@@ -22,7 +22,14 @@ from fla.utils import (
     check_shared_mem,
     input_guard,
 )
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [32, 64] if check_shared_mem() else [16, 32]
@@ -1291,8 +1298,9 @@ def _chunk_rwkv6_fwd_op(
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, g, u, initial_state, cu_seqlens = map(
             make_contiguous,
             (q, k, v, g, u, initial_state, cu_seqlens),
@@ -1317,7 +1325,7 @@ def _chunk_rwkv6_fwd_op(
         )
         ht_out = ht if ht is not None else empty_dummy(q, torch.float32)
         A_out = A if save_for_bwd else empty_dummy(q, torch.float32)
-        return o, ht_out, A_out, meta_token
+        return o, ht_out, A_out
 
 
 @_chunk_rwkv6_fwd_op.register_fake
@@ -1334,7 +1342,8 @@ def _chunk_rwkv6_fwd_fake(
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K = k.shape
     V = v.shape[-1]
     N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
@@ -1345,7 +1354,7 @@ def _chunk_rwkv6_fwd_fake(
         else empty_dummy(q, torch.float32)
     )
     A = q.new_empty(B, T, H, chunk_size, dtype=torch.float32) if save_for_bwd else empty_dummy(q, torch.float32)
-    return o, ht, A, empty_dummy(q, torch.int8)
+    return o, ht, A
 
 
 @torch.library.custom_op("fla::chunk_rwkv6_bwd", mutates_args=())
@@ -1440,9 +1449,10 @@ def _chunk_rwkv6_setup_context(ctx, inputs, output):
         cu_seqlens_cpu,
         chunk_size,
         save_for_bwd,
+        meta_token,
     ) = inputs
-    o, ht, A, meta_token = output
-    non_diff = [A, meta_token]
+    o, ht, A = output
+    non_diff = [A]
     if not output_final_state:
         non_diff.append(ht)
     ctx.mark_non_differentiable(*non_diff)
@@ -1453,7 +1463,7 @@ def _chunk_rwkv6_setup_context(ctx, inputs, output):
     ctx.has_initial_state = initial_state is not None
 
 
-def _chunk_rwkv6_backward(ctx, do, dht, _dA, _dmeta):
+def _chunk_rwkv6_backward(ctx, do, dht, _dA):
     q, k, v, g, u, A, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v)
@@ -1481,6 +1491,7 @@ def _chunk_rwkv6_backward(ctx, do, dht, _dA, _dmeta):
         du,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -1622,5 +1633,6 @@ def chunk_rwkv6(
         cu_seqlens_cpu,
         chunk_size,
         needs_backward(r, k, v, w, u, initial_state),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     return o, (final_state if output_final_state else None)

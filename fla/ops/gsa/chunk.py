@@ -21,6 +21,7 @@ from fla.utils.custom_op import (
     needs_backward,
     pad_varlen_h,
     unpad_varlen_h,
+    varlen_meta_token,
     varlen_nt_max,
 )
 
@@ -178,6 +179,7 @@ def _chunk_gsa_fwd_op(
     chunk_indices: torch.Tensor | None,
     chunk_size: int,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -188,9 +190,8 @@ def _chunk_gsa_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, s, g, hk0, hv0, cu_seqlens, chunk_indices = map(
             make_contiguous,
             (q, k, v, s, g, hk0, hv0, cu_seqlens, chunk_indices),
@@ -247,7 +248,7 @@ def _chunk_gsa_fwd_op(
             Av_out = empty_dummy(q, torch.float32)
             hk_out = empty_dummy(k)
             hv_out = empty_dummy(s)
-        return ov, hkt_out, hvt_out, g_out, ok_out, p_out, Av_out, hk_out, hv_out, meta_token
+        return ov, hkt_out, hvt_out, g_out, ok_out, p_out, Av_out, hk_out, hv_out
 
 
 @_chunk_gsa_fwd_op.register_fake
@@ -268,8 +269,8 @@ def _chunk_gsa_fwd_fake(
     chunk_indices: torch.Tensor | None,
     chunk_size: int,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -313,7 +314,7 @@ def _chunk_gsa_fwd_fake(
         Av = empty_dummy(q, torch.float32)
         hk = empty_dummy(k)
         hv = empty_dummy(s)
-    return ov, hkt, hvt, g_out, ok, p, Av, hk, hv, empty_dummy(q, torch.int8)
+    return ov, hkt, hvt, g_out, ok, p, Av, hk, hv
 
 
 @torch.library.custom_op("fla::chunk_gsa_bwd", mutates_args=())
@@ -459,9 +460,10 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
         chunk_indices,
         chunk_size,
         save_for_bwd,
+        meta_token,
     ) = inputs
-    ov, hkt, hvt, g_cumsum, ok, p, Av, hk, hv, meta_token = output
-    non_diff = [g_cumsum, ok, p, Av, hk, hv, meta_token]
+    ov, hkt, hvt, g_cumsum, ok, p, Av, hk, hv = output
+    non_diff = [g_cumsum, ok, p, Av, hk, hv]
     if not output_final_state:
         non_diff.extend([hkt, hvt])
     ctx.mark_non_differentiable(*non_diff)
@@ -530,6 +532,7 @@ def _chunk_gsa_backward(ctx, dov, dhkt, dhvt, *_unused):
         None,
         dhk0 if ctx.has_hk0 else None,
         dhv0 if ctx.has_hv0 else None,
+        None,
         None,
         None,
         None,
@@ -723,6 +726,7 @@ def chunk_gsa(
         chunk_indices,
         chunk_size,
         needs_backward(q, k, v, s, g, hk0, hv0),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     final_state = [hkt, hvt] if output_final_state else [None, None]
     if NG > 1 and output_final_state:

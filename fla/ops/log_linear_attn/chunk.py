@@ -25,7 +25,14 @@ from fla.utils import (
     maxnreg_kwargs,
     tensor_cache,
 )
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 BLOCK_K = 64
 
@@ -1557,6 +1564,7 @@ def _chunk_log_linear_attn_fwd_op(
     scale: float,
     save_for_bwd: bool,
     max_sequence_length: int | None = None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1567,9 +1575,8 @@ def _chunk_log_linear_attn_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    with custom_op_ctx(q, meta_token=meta_token):
         (
             q,
             k,
@@ -1792,7 +1799,7 @@ def _chunk_log_linear_attn_fwd_op(
                 L=L,
                 BT=BT,
             )
-            return o_out, g_out, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev, meta_token
+            return o_out, g_out, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev
 
         return (
             o_out,
@@ -1804,7 +1811,6 @@ def _chunk_log_linear_attn_fwd_op(
             empty_dummy(v),
             empty_dummy(g, torch.float32),
             empty_dummy(level_scales),
-            meta_token,
         )
 
 
@@ -1827,8 +1833,8 @@ def _chunk_log_linear_attn_fwd_fake(
     scale: float,
     save_for_bwd: bool,
     max_sequence_length: int | None = None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -1864,7 +1870,7 @@ def _chunk_log_linear_attn_fwd_fake(
         v_prev = v.new_empty(B, BT, H, V)
         g_prev = g.new_empty(B, BT, H, dtype=torch.float32)
         level_scales_prev = level_scales.new_empty(B, BT, H, L)
-        return o, g_out, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev, empty_dummy(q, torch.int8)
+        return o, g_out, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev
     return (
         o,
         g_out,
@@ -1875,7 +1881,6 @@ def _chunk_log_linear_attn_fwd_fake(
         empty_dummy(v),
         empty_dummy(g, torch.float32),
         empty_dummy(level_scales),
-        empty_dummy(q, torch.int8),
     )
 
 
@@ -2079,9 +2084,10 @@ def _chunk_log_linear_attn_setup_context(ctx, inputs, output):
         scale,
         save_for_bwd,
         _max_sequence_length,
+        meta_token,
     ) = inputs
-    o, g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev, meta_token = output
-    ctx.mark_non_differentiable(g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev, meta_token)
+    o, g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev = output
+    ctx.mark_non_differentiable(g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(q, k, v, g_cumsum, level_scales, cu_seqlens, meta_token)
     ctx.has_initial_state = h0 is not None
@@ -2117,6 +2123,7 @@ def _chunk_log_linear_attn_backward(ctx, do, *_unused):
         dv,
         dg.to(ctx.g_dtype),
         dl.to(ctx.level_scales_dtype),
+        None,
         None,
         None,
         None,
@@ -2222,7 +2229,7 @@ def chunk_log_linear_attn(
     else:
         h0 = offsets = q_prev_in = k_prev_in = v_prev_in = g_prev_in = level_scales_prev_in = None
 
-    o, _, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev, _ = call_contiguous_op(
+    o, _, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev = call_contiguous_op(
         _chunk_log_linear_attn_fwd_op,
         q,
         k,
@@ -2241,6 +2248,7 @@ def chunk_log_linear_attn(
         scale,
         needs_backward(q, k, v, g, level_scales),
         max_sequence_length,
+        varlen_meta_token(cu_seqlens),
     )
     if output_final_state:
         final_state = LogLinearAttentionState(

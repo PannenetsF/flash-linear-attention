@@ -24,7 +24,14 @@ from fla.utils import (
     check_shared_mem,
     input_guard,
 )
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
@@ -1475,8 +1482,9 @@ def _chunk_gla_fwd_op(
     chunk_indices: torch.Tensor | None,
     return_intermediate_states: bool,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q, meta_token=meta_token):
         q = q.contiguous()
         k = k.contiguous()
         v = v.contiguous()
@@ -1509,7 +1517,7 @@ def _chunk_gla_fwd_op(
     h_out = h if return_intermediate_states else empty_dummy(k)
     A_out = A if save_for_bwd else empty_dummy(q, dtype=torch.float32)
     g_cumsum_out = g_cumsum if (save_for_bwd and g.dtype == torch.float32) else empty_dummy(q, dtype=torch.float32)
-    return o, ht_out, h_out, A_out, g_cumsum_out, meta_token
+    return o, ht_out, h_out, A_out, g_cumsum_out
 
 
 @_chunk_gla_fwd_op.register_fake
@@ -1527,7 +1535,8 @@ def _chunk_gla_fwd_fake(
     chunk_indices: torch.Tensor | None,
     return_intermediate_states: bool,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K = q.shape
     V = v.shape[-1]
     chunk_size = min(64, max(16, triton.next_power_of_2(T)))
@@ -1551,7 +1560,7 @@ def _chunk_gla_fwd_fake(
         if (save_for_bwd and g.dtype == torch.float32)
         else empty_dummy(q, dtype=torch.float32)
     )
-    return o, ht, h, A, g_cumsum, empty_dummy(q, torch.int8)
+    return o, ht, h, A, g_cumsum
 
 
 @torch.library.custom_op("fla::chunk_gla_bwd", mutates_args=())
@@ -1658,9 +1667,10 @@ def _chunk_gla_setup_context(ctx, inputs, output):
         chunk_indices,
         _return_intermediate_states,
         _save_for_bwd,
+        meta_token,
     ) = inputs
-    _, ht, h, A, g_cumsum, meta_token = output
-    non_diff = [h, A, g_cumsum, meta_token]
+    _, ht, h, A, g_cumsum = output
+    non_diff = [h, A, g_cumsum]
     if not output_final_state:
         non_diff.append(ht)
     ctx.mark_non_differentiable(*non_diff)
@@ -1685,7 +1695,7 @@ def _chunk_gla_setup_context(ctx, inputs, output):
     ctx.has_initial_state = initial_state is not None
 
 
-def _chunk_gla_backward(ctx, do, dht, _dh, _dA, _dg_cumsum, _dmeta):
+def _chunk_gla_backward(ctx, do, dht, _dh, _dA, _dg_cumsum):
     q, k, v, g, g_cumsum, initial_state, A, cu_seqlens, cu_seqlens_cpu, chunk_indices, meta_token = ctx.saved_tensors
     dq, dk, dv, dg, dh0 = _chunk_gla_bwd_op(
         q,
@@ -1712,6 +1722,7 @@ def _chunk_gla_backward(ctx, do, dht, _dh, _dA, _dg_cumsum, _dmeta):
         dg,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -1865,6 +1876,7 @@ def chunk_gla(
         chunk_indices,
         return_intermediate_states,
         save_for_bwd,
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     final_state = ht if output_final_state else None
     if return_intermediate_states:

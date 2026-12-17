@@ -12,7 +12,14 @@ import triton.language as tl
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 
 @triton.jit(do_not_specialize=['NR'])
@@ -595,8 +602,9 @@ def _iso_kdn_gain_fwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(g, save_meta=True) as meta_token:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(g, meta_token=meta_token):
         g, omega, r, initial_state, cu_seqlens = map(
             make_contiguous,
             (g, omega, r, initial_state, cu_seqlens),
@@ -625,7 +633,7 @@ def _iso_kdn_gain_fwd_op(
         else:
             a_out = empty_dummy(g, torch.float32)
             p_out = empty_dummy(g, torch.float32)
-        return beta, final_state_out, a_out, p_out, meta_token
+        return beta, final_state_out, a_out, p_out
 
 
 @_iso_kdn_gain_fwd_op.register_fake
@@ -639,7 +647,8 @@ def _iso_kdn_gain_fwd_fake(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, _ = g.shape
     N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
     beta = g.new_empty(B, T, H, dtype=torch.float32)
@@ -650,7 +659,7 @@ def _iso_kdn_gain_fwd_fake(
     else:
         a = empty_dummy(g, torch.float32)
         p = empty_dummy(g, torch.float32)
-    return beta, final_state, a, p, empty_dummy(g, torch.int8)
+    return beta, final_state, a, p
 
 
 @torch.library.custom_op("fla::iso_kdn_gain_bwd", mutates_args=())
@@ -718,9 +727,9 @@ def _iso_kdn_gain_bwd_fake(
 
 
 def _iso_kdn_gain_setup_context(ctx, inputs, output):
-    g, omega, r, s, initial_state, output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd = inputs
-    beta, final_state, a, p, meta_token = output
-    non_diff = [a, p, meta_token]
+    g, omega, r, s, initial_state, output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd, meta_token = inputs
+    beta, final_state, a, p = output
+    non_diff = [a, p]
     if not output_final_state:
         non_diff.append(final_state)
     ctx.mark_non_differentiable(*non_diff)
@@ -760,7 +769,7 @@ def _iso_kdn_gain_backward(ctx, dbeta, dht, *_unused):
         ctx.s,
         meta_token,
     )
-    return dg, domega, dr, None, (dh0 if ctx.has_initial_state else None), None, None, None, None
+    return dg, domega, dr, None, (dh0 if ctx.has_initial_state else None), None, None, None, None, None
 
 
 _iso_kdn_gain_fwd_op.register_autograd(
@@ -863,5 +872,6 @@ def iso_kdn_gain(
         cu_seqlens,
         cu_seqlens_cpu,
         needs_backward(g, omega, r, initial_state),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     return beta, (final_state if output_final_state else None)

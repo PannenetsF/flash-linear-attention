@@ -30,6 +30,7 @@ from fla.utils.custom_op import (
     pad_varlen_h,
     unpack_cp_context,
     unpad_varlen_h,
+    varlen_meta_token,
     varlen_nt_max,
 )
 
@@ -236,6 +237,7 @@ def _chunk_gated_delta_rule_fwd_op(
     disable_recompute: bool,
     use_graph: bool,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -250,9 +252,8 @@ def _chunk_gated_delta_rule_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, g, beta, initial_state, cu_seqlens, chunk_indices, A_log, dt_bias = map(
             make_contiguous,
             (q, k, v, g, beta, initial_state, cu_seqlens, chunk_indices, A_log, dt_bias),
@@ -357,7 +358,6 @@ def _chunk_gated_delta_rule_fwd_op(
             cp_h0_out,
             w_out,
             v_new_out,
-            meta_token,
         )
 
 
@@ -390,8 +390,8 @@ def _chunk_gated_delta_rule_fwd_fake(
     disable_recompute: bool,
     use_graph: bool,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -461,7 +461,7 @@ def _chunk_gated_delta_rule_fwd_fake(
         cp_h0 = empty_dummy(q, torch.float32)
         w = empty_dummy(k)
         v_new = empty_dummy(v)
-    return o, final_state, h, g_out, A, q_norm, q_rstd, k_norm, k_rstd, beta_post, cp_h0, w, v_new, empty_dummy(q, torch.int8)
+    return o, final_state, h, g_out, A, q_norm, q_rstd, k_norm, k_rstd, beta_post, cp_h0, w, v_new
 
 
 @torch.library.custom_op("fla::chunk_gated_delta_rule_bwd", mutates_args=())
@@ -702,6 +702,7 @@ def _chunk_gated_delta_rule_setup_context(ctx, inputs, output):
         disable_recompute,
         use_graph,
         save_for_bwd,
+        meta_token,
     ) = inputs
     (
         o,
@@ -717,7 +718,6 @@ def _chunk_gated_delta_rule_setup_context(ctx, inputs, output):
         cp_h0,
         w,
         v_new,
-        meta_token,
     ) = output
     non_diff = [
         h,
@@ -731,7 +731,6 @@ def _chunk_gated_delta_rule_setup_context(ctx, inputs, output):
         cp_h0,
         w,
         v_new,
-        meta_token,
     ]
     if not output_final_state:
         non_diff.append(final_state)
@@ -857,6 +856,7 @@ def _chunk_gated_delta_rule_backward(ctx, do, dht, *_unused):
         None,
         dA_log if ctx.has_A_log else None,
         ddt_bias if ctx.has_dt_bias else None,
+        None,
         None,
         None,
         None,
@@ -1156,6 +1156,7 @@ def chunk_gated_delta_rule(
         disable_recompute,
         use_graph,
         needs_backward(q, k, v, g, beta, initial_state, A_log, dt_bias),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     final_state_out = final_state if output_final_state else None
     if return_intermediate_states:

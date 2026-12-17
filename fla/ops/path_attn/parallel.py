@@ -24,7 +24,14 @@ from fla.ops.path_attn.transform_q import transform_q_fwd_fn
 from fla.ops.utils.cumsum import chunk_global_cumsum
 from fla.ops.utils.solve_tril import solve_tril
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, check_shared_mem, input_guard
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 
 class ParallelPATHAttentionFunction(torch.autograd.Function):
@@ -234,8 +241,9 @@ def _parallel_path_attn_fwd_op(
     cu_seqlens: torch.Tensor | None,
     use_cache: bool,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, save_meta=True) as meta_token:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, w, beta, g, cu_seqlens = map(
             make_contiguous,
             (q, k, v, w, beta, g, cu_seqlens),
@@ -295,7 +303,7 @@ def _parallel_path_attn_fwd_op(
             g_out = empty_dummy(q, torch.float32)
             L_out = empty_dummy(q, torch.float32)
             A_out = empty_dummy(w)
-        return o, k_cache_out, g_out, L_out, A_out, meta_token
+        return o, k_cache_out, g_out, L_out, A_out
 
 
 @_parallel_path_attn_fwd_op.register_fake
@@ -310,7 +318,8 @@ def _parallel_path_attn_fwd_fake(
     cu_seqlens: torch.Tensor | None,
     use_cache: bool,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, HQ, _ = q.shape
     H = k.shape[-2]
     V = v.shape[-1]
@@ -325,7 +334,7 @@ def _parallel_path_attn_fwd_fake(
         g_out = empty_dummy(q, torch.float32)
         L = empty_dummy(q, torch.float32)
         A = empty_dummy(w)
-    return o, k_cache, g_out, L, A, empty_dummy(q, torch.int8)
+    return o, k_cache, g_out, L, A
 
 
 @torch.library.custom_op("fla::parallel_path_attn_bwd", mutates_args=())
@@ -507,9 +516,9 @@ def _parallel_path_attn_bwd_fake(
 
 
 def _parallel_path_attn_setup_context(ctx, inputs, output):
-    q, k, v, w, beta, g, scale, cu_seqlens, use_cache, save_for_bwd = inputs
-    o, k_cache, g_cumsum, L, A, meta_token = output
-    ctx.mark_non_differentiable(k_cache, g_cumsum, L, A, meta_token)
+    q, k, v, w, beta, g, scale, cu_seqlens, use_cache, save_for_bwd, meta_token = inputs
+    o, k_cache, g_cumsum, L, A = output
+    ctx.mark_non_differentiable(k_cache, g_cumsum, L, A)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q,
@@ -547,7 +556,7 @@ def _parallel_path_attn_backward(ctx, do, *_unused):
         ctx.scale,
         meta_token,
     )
-    return dq, dk, dv, dw, dbeta, (dg if ctx.has_g else None), None, None, None, None
+    return dq, dk, dv, dw, dbeta, (dg if ctx.has_g else None), None, None, None, None, None
 
 
 _parallel_path_attn_fwd_op.register_autograd(
@@ -628,6 +637,7 @@ def parallel_path_attn(
         cu_seqlens,
         use_cache,
         needs_backward(q, k, v, w, beta, g),
+        varlen_meta_token(cu_seqlens),
     )
     return o, (k_cache if use_cache else None)
 

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+import sys
 import weakref
 from collections.abc import Iterator, Sequence
 from typing import Any
@@ -17,12 +18,13 @@ from typing import Any
 import torch
 
 from fla.utils.decorators import _enter_op_cache
+from fla.utils.env import FLA_DISABLE_TENSOR_CACHE, FLA_TENSOR_CACHE_SIZE
 from fla.utils.hardware import custom_device_ctx
 
 # Fallback registry for non-c10d mock ProcessGroup objects used in unit tests.
 _MOCK_PG_REGISTRY: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
 
-# Per-invocation metadata cache store keyed by `id(meta_token)` and guarded by
+# SSA-scoped metadata cache store keyed by `id(meta_token)` and guarded by
 # weakrefs so entries are reclaimed automatically as soon as `meta_token` dies.
 _OP_CACHE_STORE: dict[int, tuple[weakref.ReferenceType[torch.Tensor], dict[Any, Any]]] = {}
 
@@ -47,6 +49,48 @@ def _lookup_op_cache(token: torch.Tensor | None) -> dict[Any, Any] | None:
     if entry is not None and entry[0]() is token:
         return entry[1]
     return None
+
+
+@torch.library.custom_op("fla::varlen_meta_token", mutates_args=())
+def _varlen_meta_token_op(
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+) -> torch.Tensor:
+    token = empty_dummy(cu_seqlens, dtype=torch.int8)
+    utils_module = sys.modules.get('fla.utils')
+    disabled = (
+        getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE)
+        or getattr(utils_module, 'FLA_TENSOR_CACHE_SIZE', FLA_TENSOR_CACHE_SIZE) <= 0
+    )
+    if not disabled:
+        _bind_op_cache(token, {})
+    return token
+
+
+@_varlen_meta_token_op.register_fake
+def _varlen_meta_token_fake(
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return empty_dummy(cu_seqlens, dtype=torch.int8)
+
+
+def varlen_meta_token(
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Return a 0-byte token scoping `@tensor_cache` to this SSA `cu_seqlens` value.
+
+    Returns `None` on dense paths (`cu_seqlens is None`) so dense compiled graphs
+    never introduce extra saved-tensor intermediates (preserving AOTAutograd's
+    empty donated-buffer set for `retain_graph=True` switching). On varlen paths,
+    FX CSE merges calls with the same SSA `cu_seqlens` across stacked layers
+    (1 forward build + 0 backward rebuilds) while distinct SSA intermediates keep
+    separate tokens, preventing Inductor buffer-reuse aliasing.
+    """
+    if cu_seqlens is None:
+        return None
+    return _varlen_meta_token_op(make_contiguous(cu_seqlens), make_contiguous(cu_seqlens_cpu))
 
 
 def pack_process_group(group: Any) -> str | None:
@@ -180,23 +224,22 @@ def custom_op_ctx(
     *,
     disable_autocast: bool = True,
     meta_token: torch.Tensor | None = None,
-    save_meta: bool = False,
-) -> Iterator[torch.Tensor | None]:
+) -> Iterator[None]:
     """Enter the input tensor's device context, optionally disabling autocast, and
-    scope `@tensor_cache` lookups to this custom_op invocation.
+    scope `@tensor_cache` lookups to this custom_op invocation (or to the shared
+    SSA cache bound to `meta_token` from `varlen_meta_token`).
 
     Mirrors the runtime behavior of `@input_guard` + `@autocast_custom_fwd` /
     `@autocast_custom_bwd` inside `torch.library.custom_op` implementations.
 
     Scoping `@tensor_cache` per invocation isolates compiled custom_op calls from
     Inductor buffer reuse (where consecutive ops can receive the same Python tensor
-    wrapper and storage at `_version == 0` with overwritten bytes). When
-    `save_meta=True`, yields a 0-byte `torch.int8` token tensor bound to this
-    invocation's metadata cache so the paired backward custom_op can pass it via
-    `meta_token=` and reuse forward-computed varlen metadata with zero rebuilds.
-    Entries are automatically reclaimed when the token is garbage collected.
+    wrapper and storage at `_version == 0` with overwritten bytes). When a varlen
+    wrapper passes a `meta_token` created by `varlen_meta_token(cu_seqlens, ...)`,
+    stacked layers sharing the same SSA `cu_seqlens` and their paired backward ops
+    all reuse the same metadata cache, which is reclaimed automatically when the
+    token is garbage collected.
     """
-    token = empty_dummy(ref, dtype=torch.int8) if save_meta else None
     with contextlib.ExitStack() as stack:
         stack.enter_context(custom_device_ctx(ref.device.index))
         device_type = ref.device.type
@@ -206,9 +249,7 @@ def custom_op_ctx(
         if op_cache is None:
             op_cache = {}
         stack.enter_context(_enter_op_cache(op_cache))
-        yield token
-        if token is not None and op_cache:
-            _bind_op_cache(token, op_cache)
+        yield
 
 
 def register_effectful_op(op: Any) -> None:

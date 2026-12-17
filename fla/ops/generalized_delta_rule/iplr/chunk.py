@@ -19,7 +19,13 @@ from fla.utils import (
     check_shared_mem,
     input_guard,
 )
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    varlen_meta_token,
+)
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 
@@ -453,8 +459,9 @@ def _chunk_iplr_delta_rule_fwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, a, b, initial_state, cu_seqlens = map(
             make_contiguous,
             (q, k, v, a, b, initial_state, cu_seqlens),
@@ -494,6 +501,7 @@ def _chunk_iplr_delta_rule_fwd_fake(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K = k.shape
     V = v.shape[-1]
@@ -606,6 +614,7 @@ def chunk_iplr_delta_rule(
         )
     if chunk_size is None:
         chunk_size = 64
+    meta_token = varlen_meta_token(cu_seqlens, cu_seqlens_cpu)
     o, final_state = call_contiguous_op(
         _chunk_iplr_delta_rule_fwd_op,
         q,
@@ -619,5 +628,6 @@ def chunk_iplr_delta_rule(
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_size,
+        meta_token,
     )
     return o, (final_state if output_final_state else None)
