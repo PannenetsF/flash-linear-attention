@@ -125,6 +125,12 @@ def _segmented_arange(counts: torch.LongTensor) -> tuple[torch.LongTensor, torch
     With CUDA ``counts``, ``repeat_interleave`` reads ``counts.sum()`` on the
     host (one device sync). Pass host-side counts to avoid it.
     """
+    if counts.device.type == 'cuda' and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Dynamic varlen index preparation (`prepare_chunk_indices` / `_segmented_arange`) "
+            "requires host synchronization and cannot run during CUDA Graph capture; "
+            "pass precomputed `chunk_indices` or `use_graph=True`."
+        )
     seg_id = torch.repeat_interleave(
         torch.arange(counts.numel(), device=counts.device, dtype=counts.dtype),
         counts,

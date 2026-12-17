@@ -5252,8 +5252,37 @@ def test_token_payload_global_cap_and_cpu_snapshot_deduplication(monkeypatch):
     assert len(cop._OP_CACHE_STORE) == 0
     assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0
 
-    # 2) 64 separately compiled blocks sharing a 65,536-elem CPU `cu_seqlens` hold 1 bytes snapshot,
+    # 2) 64 separately compiled blocks sharing a 65,536-elem CPU `cu_seqlens` hold 1 bytes snapshot
+    #    across BOTH outer caches AND inner `_OpCache` keys (no duplicate per-helper snapshots),
     #    and lease entries hold only lightweight integer entry IDs (no `bytes` snapshots).
+    def _collect_all_bytes_ids() -> set[int]:
+        ids: set[int] = set()
+
+        def _walk(obj):
+            if isinstance(obj, bytes):
+                ids.add(id(obj))
+            elif isinstance(obj, (tuple, list, set)):
+                for item in obj:
+                    _walk(item)
+            elif isinstance(obj, dict):
+                for dk, dv in obj.items():
+                    _walk(dk)
+                    if isinstance(dv, dict):
+                        _walk(dv)
+
+        _walk(cop._CPU_VARLEN_LIVE)
+        for live_entry in cop._CPU_VARLEN_LIVE.values():
+            _walk(live_entry[0])
+        _walk(cop._CPU_LIVE_KEY_BY_ID)
+        _walk(cop._CPU_VARLEN_CACHE)
+        for recent_cache in cop._CPU_VARLEN_CACHE.values():
+            _walk(recent_cache)
+        for store_entry in cop._OP_CACHE_STORE.values():
+            _walk(store_entry[2])
+            if store_entry[4] is not None:
+                _walk(store_entry[4].entries)
+        return ids
+
     cop._CPU_VARLEN_CACHE.clear()
     cop._CPU_VARLEN_LIVE.clear()
     cop._CPU_LIVE_KEY_BY_ID.clear()
@@ -5264,30 +5293,27 @@ def test_token_payload_global_cap_and_cpu_snapshot_deduplication(monkeypatch):
     h = torch.randn(1, 128, 4, requires_grad=True)
     for _ in range(64):
         h = run(h, cu64)
-    snap_ids = set()
     for entry in cop._OP_CACHE_STORE.values():
         lease = entry[4]
         if lease is not None:
             for kind, ref in lease.entries:
                 if kind == "cpu":
                     assert isinstance(ref, int), f"Lease must store int handle, got {type(ref)}"
-    for k in cop._CPU_VARLEN_LIVE:
-        snap_ids.add(id(k[4]))
-    for k in cop._CPU_LIVE_KEY_BY_ID.values():
-        snap_ids.add(id(k[4]))
-    for k in cop._CPU_VARLEN_CACHE:
-        snap_ids.add(id(k[4]))
+    snap_ids = _collect_all_bytes_ids()
     assert len(cop._OP_CACHE_STORE) == 64
-    assert len(snap_ids) == 1, f"Expected 1 canonical snapshot across 64 leases, got {len(snap_ids)}"
+    assert len(snap_ids) == 1, f"Expected 1 canonical snapshot across outer + inner _OpCache, got {len(snap_ids)}"
     h.sum().backward()
     del h
     gc.collect()
     assert len(cop._CPU_VARLEN_LIVE) == 0
     assert len(cop._CPU_LIVE_KEY_BY_ID) == 0
     assert len(cop._OP_CACHE_STORE) == 0
+    assert len(_collect_all_bytes_ids()) == 1
 
-    # 3) [Round 18 P2-2] 1,280 distinct-content 65,536-elem CPU forwards must not
-    #    retain evicted `bytes` snapshots inside surviving `_VarlenTokenLease` entries.
+    # 3) [Round 18 P2-2 / Round 19 P2-3] 1,280 distinct-content 65,536-elem CPU forwards must not
+    #    retain evicted `bytes` snapshots inside surviving `_VarlenTokenLease` entries or duplicate
+    #    snapshots inside inner `_OpCache` keys.
+    cop._CPU_VARLEN_CACHE.clear()
     outs_cpu = []
     cus_cpu = []
     for i in range(live_limit + 256):
@@ -5300,22 +5326,23 @@ def test_token_payload_global_cap_and_cpu_snapshot_deduplication(monkeypatch):
         cus_cpu.append(cu_d)
     assert len(cop._CPU_VARLEN_LIVE) == live_limit
     assert len(cop._CPU_LIVE_KEY_BY_ID) == live_limit
-    distinct_snaps = {id(k[4]) for k in cop._CPU_VARLEN_LIVE}
-    distinct_snaps.update(id(k[4]) for k in cop._CPU_LIVE_KEY_BY_ID.values())
-    distinct_snaps.update(id(k[4]) for k in cop._CPU_VARLEN_CACHE)
     for entry in cop._OP_CACHE_STORE.values():
         lease = entry[4]
         if lease is not None:
             for kind, ref in lease.entries:
                 if kind == "cpu":
                     assert isinstance(ref, int)
-    assert len(distinct_snaps) <= live_limit
+    distinct_snaps = _collect_all_bytes_ids()
+    assert len(distinct_snaps) <= live_limit, (
+        f"Expected <= {live_limit} distinct bytes snapshots (outer + inner _OpCache), got {len(distinct_snaps)}"
+    )
     outs_cpu.clear()
     cus_cpu.clear()
     gc.collect()
     assert len(cop._CPU_VARLEN_LIVE) == 0
     assert len(cop._CPU_LIVE_KEY_BY_ID) == 0
     assert len(cop._OP_CACHE_STORE) == 0
+    assert len(_collect_all_bytes_ids()) <= 4
 
 
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
@@ -5506,3 +5533,209 @@ def test_varlen_meta_token_preserves_cuda_graph_eligibility(monkeypatch):
         ],
         expect_no_token=True,
     )
+
+
+def test_stateful_normalize_fp64_z_init_and_empty_dense_fake_parity(monkeypatch):
+    """[Round 19 P1 / P2-1] `fla::stateful_normalize_fwd` fake must:
+    1. Promote varlen `z_state_out` dtype to `torch.promote_types(float32, z_init.dtype)`
+       so FP64 `z_init` matches eager under Inductor (and passes `opcheck`) for both
+       `chunk_linear_attn` and `fused_chunk_linear_attn`.
+    2. Match dense `T=0` slice length `0` (not `1`) for both `reverse=False` and
+       `reverse=True` under Inductor and `opcheck`.
+    """
+    import fla.ops.linear_attn.chunk as la_chunk
+    import fla.ops.linear_attn.fused_chunk as la_fused
+    import fla.ops.linear_attn.utils as la_utils
+
+    def _ref_global_cumsum(x, reverse=False, cu_seqlens=None, output_dtype=None, **_kw):
+        dtype = output_dtype if output_dtype is not None else x.dtype
+        out = x.to(dtype).clone()
+        if out.shape[1] == 0:
+            return out
+        if cu_seqlens is None:
+            if reverse:
+                return torch.flip(torch.cumsum(torch.flip(out, [1]), dim=1), [1])
+            return torch.cumsum(out, dim=1)
+        res = torch.empty_like(out)
+        for i in range(len(cu_seqlens) - 1):
+            s, e = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
+            seg = out[:, s:e]
+            if reverse:
+                seg = torch.flip(torch.cumsum(torch.flip(seg, [1]), dim=1), [1])
+            else:
+                seg = torch.cumsum(seg, dim=1)
+            res[:, s:e] = seg
+        return res
+
+    def _fake_simple_gla(q, k, v, scale=None, initial_state=None, output_final_state=False, cu_seqlens=None, **_kw):
+        ht = initial_state.clone() if (output_final_state and initial_state is not None) else None
+        return torch.ones_like(v), ht
+
+    monkeypatch.setattr(la_utils, "chunk_global_cumsum", _ref_global_cumsum)
+    monkeypatch.setattr(la_chunk, "chunk_simple_gla", _fake_simple_gla)
+    monkeypatch.setattr(la_fused, "fused_chunk_simple_gla", _fake_simple_gla)
+
+    # 1) Varlen FP64 `z_init`: `opcheck` + Inductor exact numerical match on both public APIs.
+    q = torch.ones(1, 128, 1, 16, dtype=torch.float16)
+    k = torch.ones(1, 128, 1, 16, dtype=torch.float16)
+    v = torch.ones(1, 128, 1, 16, dtype=torch.float16)
+    kv = torch.zeros(2, 1, 16, 16, dtype=torch.float32)
+    z = torch.ones(2, 1, 1, 16, dtype=torch.float64)
+    cu = torch.tensor([0, 64, 128], dtype=torch.long)
+
+    torch.library.opcheck(
+        la_utils._stateful_normalize_fwd_op,
+        (torch.ones_like(v), q, k, 1.0, z, False, cu, True, None),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+    for fn_op in (la_chunk.chunk_linear_attn, la_fused.fused_chunk_linear_attn):
+        def _run_norm(q_, k_, v_, kv_, z_, cu_, _op=fn_op):
+            _, (_, z_out) = _op(
+                q_, k_, v_, initial_state=(kv_, z_), output_final_state=True, normalize=True, cu_seqlens=cu_,
+            )
+            return z_out * 2
+
+        eager_z = _run_norm(q, k, v, kv, z, cu)
+        torch._dynamo.reset()
+        comp_z = torch.compile(_run_norm, backend="inductor", fullgraph=True)(q, k, v, kv, z, cu)
+        assert eager_z.dtype == comp_z.dtype == torch.float64
+        assert torch.equal(eager_z, comp_z)
+
+    # 2) Dense `T=0` (`reverse=False` and `reverse=True`): `opcheck` + Inductor shape consistency.
+    for rev in (False, True):
+        o0 = torch.empty(1, 0, 1, 16, dtype=torch.float32)
+        q0 = torch.empty(1, 0, 1, 16, dtype=torch.float32)
+        k0 = torch.empty(1, 0, 1, 16, dtype=torch.float32)
+        torch.library.opcheck(
+            la_utils._stateful_normalize_fwd_op,
+            (o0, q0, k0, 1.0, None, rev, None, True, None),
+            test_utils=("test_schema", "test_faketensor"),
+        )
+        torch._dynamo.reset()
+
+        def _run_t0(o_, q_, k_, _r=rev):
+            _, zs, _, _ = la_utils._stateful_normalize_fwd_op(o_, q_, k_, 1.0, None, _r, None, True, None)
+            return zs, zs.shape[1]
+
+        e_zs, e_len = _run_t0(o0, q0, k0)
+        c_zs, c_len = torch.compile(_run_t0, backend="inductor", fullgraph=True)(o0, q0, k0)
+        assert e_zs.shape == c_zs.shape == (1, 0, 1, 16)
+        assert e_len == c_len == 0
+
+
+def test_gdn_kda_retain_graph_toggle_preserves_non_fla_donated_buffers(monkeypatch):
+    """[Round 19 P2-2] FLA custom ops (GDN, KDA, dense & varlen) must preserve `main`-parity
+    `retain_graph=False -> True -> False` transitions under `torch.compile(backend="inductor", dynamic=True)`
+    while non-FLA PyTorch graphs continue to keep donated buffers enabled."""
+    import fla.ops.gated_delta_rule.chunk as gdn_mod
+    import fla.ops.kda.chunk as kda_mod
+
+    def _fake_gdn_fwd(q, k, v, g, beta, scale, initial_state, output_final_state, **kw):
+        B, T, H, _K = q.shape
+        V = v.shape[-1]
+        g_cumsum = torch.zeros_like(g, dtype=torch.float32)
+        o = torch.zeros((B, T, H, V), dtype=v.dtype, device=v.device)
+        A = torch.zeros((B, T, H, 64), dtype=k.dtype, device=q.device)
+        return g_cumsum, o, A, None, None, g, None, None, None
+
+    def _fake_gdn_bwd(q, k, v, g, beta, A, scale, initial_state, do, dht, **kw):
+        return (
+            torch.ones_like(q),
+            torch.ones_like(k),
+            torch.ones_like(v),
+            torch.ones_like(beta),
+            torch.ones_like(g),
+            torch.ones_like(initial_state) if initial_state is not None else None,
+            None,
+            None,
+        )
+
+    def _fake_kda_fwd(q, k, v, g, beta, scale, initial_state, output_final_state, **kw):
+        B, T, H, _K = q.shape
+        V = v.shape[-1]
+        g_cumsum = torch.zeros_like(g, dtype=torch.float32)
+        o = torch.zeros((B, T, H, V), dtype=v.dtype, device=v.device)
+        Aqk = torch.zeros((B, T, H, 64), dtype=q.dtype, device=q.device)
+        Akk = torch.zeros((B, T, H, 64), dtype=q.dtype, device=q.device)
+        return o, None, g_cumsum, Aqk, Akk, None, None, None, None, None, None, None
+
+    def _fake_kda_bwd(q, k, v, g, beta, Aqk, Akk, scale, initial_state, do, dht, **kw):
+        return (
+            torch.ones_like(q),
+            torch.ones_like(k),
+            torch.ones_like(v),
+            torch.ones_like(beta),
+            torch.ones_like(g),
+            torch.ones_like(initial_state) if initial_state is not None else None,
+            None,
+            None,
+        )
+
+    monkeypatch.setattr(gdn_mod, "chunk_gated_delta_rule_fwd", _fake_gdn_fwd)
+    monkeypatch.setattr(gdn_mod, "chunk_gated_delta_rule_bwd", _fake_gdn_bwd)
+    monkeypatch.setattr(kda_mod, "chunk_kda_fwd", _fake_kda_fwd)
+    monkeypatch.setattr(kda_mod, "chunk_kda_bwd", _fake_kda_bwd)
+
+    def _make_gdn_varlen_inputs():
+        return (
+            torch.randn(1, 128, 1, 16, dtype=torch.float16, requires_grad=True),
+            torch.randn(1, 128, 1, 16, dtype=torch.float16, requires_grad=True),
+            torch.randn(1, 128, 1, 16, dtype=torch.float16, requires_grad=True),
+            -torch.rand(1, 128, 1, dtype=torch.float32, requires_grad=True),
+            torch.sigmoid(torch.randn(1, 128, 1, dtype=torch.float16)).detach().requires_grad_(True),
+            torch.tensor([0, 64, 128], dtype=torch.long),
+        )
+
+    def _make_kda_varlen_inputs():
+        return (
+            torch.randn(1, 128, 1, 16, dtype=torch.float16, requires_grad=True),
+            torch.randn(1, 128, 1, 16, dtype=torch.float16, requires_grad=True),
+            torch.randn(1, 128, 1, 16, dtype=torch.float16, requires_grad=True),
+            -torch.rand(1, 128, 1, 16, dtype=torch.float32, requires_grad=True),
+            torch.sigmoid(torch.randn(1, 128, 1, dtype=torch.float16)).detach().requires_grad_(True),
+            torch.tensor([0, 64, 128], dtype=torch.long),
+        )
+
+    for fn, mk in (
+        (lambda q, k, v, g, b, cu: gdn_mod.chunk_gated_delta_rule(q, k, v, g, b, cu_seqlens=cu)[0], _make_gdn_varlen_inputs),
+        (lambda q, k, v, g, b: gdn_mod.chunk_gated_delta_rule(q, k, v, g, b)[0], lambda: _make_gdn_varlen_inputs()[:-1]),
+        (lambda q, k, v, g, b, cu: kda_mod.chunk_kda(q, k, v, g, b, cu_seqlens=cu)[0], _make_kda_varlen_inputs),
+        (lambda q, k, v, g, b: kda_mod.chunk_kda(q, k, v, g, b)[0], lambda: _make_kda_varlen_inputs()[:-1]),
+    ):
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="inductor", dynamic=True)
+        inp1 = mk()
+        compiled(*inp1).sum().backward(retain_graph=False)
+        inp2 = mk()
+        out = compiled(*inp2)
+        out.sum().backward(retain_graph=True)
+        out.sum().backward()
+        assert inp2[0].grad is not None
+
+    # Non-FLA pure-PyTorch graphs must still retain PyTorch's donated-buffer optimization.
+    torch._dynamo.reset()
+
+    def _pure_fn(x, w1, w2):
+        return torch.matmul(torch.matmul(x, w1).relu(), w2)
+
+    compiled_pure = torch.compile(_pure_fn, backend="aot_eager")
+    w1 = torch.randn(16, 16, requires_grad=True)
+    w2 = torch.randn(16, 16, requires_grad=True)
+    compiled_pure(torch.randn(16, 16, requires_grad=True), w1, w2).sum().backward(retain_graph=False)
+    out_pure = compiled_pure(torch.randn(16, 16, requires_grad=True), w1, w2)
+    with pytest.raises(RuntimeError, match="donated buffer"):
+        out_pure.sum().backward(retain_graph=True)
+
+
+def test_segmented_arange_rejects_cuda_graph_capture(monkeypatch):
+    """[Round 19 P2 Risk] `_segmented_arange` (called by implicit varlen `prepare_chunk_indices`)
+    must fail fast with an actionable `RuntimeError` if invoked on CUDA during active CUDA Graph
+    capture rather than triggering an opaque host-synchronization error."""
+    import fla.ops.utils.index as index_mod
+
+    class _FakeCudaCounts:
+        device = torch.device("cuda", 0)
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="CUDA Graph capture"):
+        index_mod._segmented_arange(_FakeCudaCounts())

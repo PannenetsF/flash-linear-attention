@@ -1510,10 +1510,13 @@ def _install_varlen_token_compile_compat() -> None:
        activation checkpointing reuses the exact saved forward token across
        rematerialization and backward.
     2. Wraps `collect_bw_donated_buffer_idxs` (on `jit_compile_runtime_wrappers`
-       for PyTorch 2.7 and `graph_compile` for PyTorch 2.15+) to exclude
-       `fla::varlen_meta_token` outputs from AOTAutograd's `bw_donated_idxs` so
-       saving the token never triggers donated-buffer restrictions on subsequent
-       `backward(retain_graph=True)` calls.
+       for PyTorch 2.7 and `graph_compile` for PyTorch 2.15+) to exclude saved
+       outputs produced by `torch.ops.fla.*` custom ops (including
+       `fla::varlen_meta_token` and internal saved activations like GDN/KDA
+       `g_cumsum`/`A`/`Aqk`/`Akk`) from AOTAutograd's `bw_donated_idxs`,
+       preserving PyTorch's donated-buffer optimization for all non-FLA ops
+       while maintaining `main`-parity `backward(retain_graph=False -> True)`
+       compatibility across FLA ops.
     """
     global _VARLEN_TOKEN_DONATED_COMPAT_INSTALLED
     _install_checkpoint_compat()
@@ -1539,6 +1542,27 @@ def _install_varlen_token_compile_compat() -> None:
             continue
 
         def _make_wrapper(orig: Any) -> Any:
+            _passthrough_targets = (
+                operator.getitem,
+                torch.ops.aten.detach.default,
+                torch.ops.aten.alias.default,
+            )
+
+            def _is_fla_saved_node(node: Any) -> bool:
+                with_effects_op = getattr(torch.ops.higher_order, 'with_effects', None)
+                cur = node
+                for _ in range(6):
+                    target = getattr(cur, 'target', None)
+                    if getattr(target, 'namespace', None) == 'fla':
+                        return True
+                    if target in _passthrough_targets and getattr(cur, 'args', None):
+                        cur = cur.args[0]
+                        continue
+                    if with_effects_op is not None and target is with_effects_op and len(getattr(cur, 'args', ())) >= 2:
+                        return getattr(cur.args[1], 'namespace', None) == 'fla'
+                    break
+                return False
+
             @functools.wraps(orig)
             def _fla_collect_bw_donated_buffer_idxs(
                 fw_module: Any,
@@ -1551,13 +1575,12 @@ def _install_varlen_token_compile_compat() -> None:
                 out_nodes = next(reversed(fw_module.graph.find_nodes(op='output'))).args[0]
                 saved_nodes = out_nodes[fw_metadata.tensors_saved_for_backwards_slice]
                 num_symints = fw_metadata.num_symints_saved_for_bw or 0
-                tok_op = torch.ops.fla.varlen_meta_token.default
                 return [
                     idx
                     for idx in idxs
                     if not (
                         0 <= (idx - num_symints) < len(saved_nodes)
-                        and getattr(saved_nodes[idx - num_symints], 'target', None) is tok_op
+                        and _is_fla_saved_node(saved_nodes[idx - num_symints])
                     )
                 ]
 
@@ -1655,8 +1678,11 @@ def varlen_meta_token(
 
     Compatibility shims:
     - `_install_varlen_token_compile_compat()` (`collect_bw_donated_buffer_idxs`
-      and `cleanup_recompute_tags` for `fla::varlen_meta_token`) installs lazily
-      on `_varlen_meta_token_fake` tracing.
+      excluding saved `torch.ops.fla.*` outputs — including `fla::varlen_meta_token`
+      and internal op intermediates such as `g_cumsum`/`A`/`Aqk`/`Akk` — while
+      preserving PyTorch donated buffers for all non-FLA ops, plus
+      `cleanup_recompute_tags` for `fla::varlen_meta_token`) installs lazily on
+      `_varlen_meta_token_fake` or `empty_dummy` fake tracing.
     - `_install_effectful_op_compat()` (`_sink_tokens` impurity,
       `cleanup_recompute_tags` for `with_effects`, and PyTorch-version-adaptive
       `FunctionalTensorMode.__torch_dispatch__` for `inference_mode` views)
@@ -1890,6 +1916,7 @@ def custom_op_ctx(
 
         op_cache: dict[Any, Any] | None = None
         verified_cu: torch.Tensor | None = None
+        verified_cu_cpu: torch.Tensor | None = None
         publish_cu: torch.Tensor | None = None
         track_token_payload = False
         release_cpu_unscoped_key: tuple[Any, ...] | None = None
@@ -1906,6 +1933,7 @@ def custom_op_ctx(
             if op_cache is not None:
                 _detach_stale_bwd_tid_if_swapped(cu_seqlens)
                 verified_cu = cu_seqlens
+                verified_cu_cpu = cu_seqlens_cpu
                 if for_backward and meta_token is None:
                     release_cpu_unscoped_key = cpu_key
             elif meta_token is not None:
@@ -1938,7 +1966,9 @@ def custom_op_ctx(
 
         if op_cache is None:
             op_cache = _OpCache()
-        stack.enter_context(_enter_op_cache(op_cache, verified_cu=verified_cu))
+        stack.enter_context(
+            _enter_op_cache(op_cache, verified_cu=verified_cu, verified_cu_cpu=verified_cu_cpu)
+        )
         try:
             yield
         finally:
@@ -2158,6 +2188,8 @@ def call_contiguous_op(op: Any, *args: Any) -> Any:
 
 def empty_dummy(ref: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
     """Return a freshly allocated 0-element non-aliasing placeholder tensor."""
+    if not _VARLEN_TOKEN_DONATED_COMPAT_INSTALLED and _is_fake_tensor(ref):
+        _install_varlen_token_compile_compat()
     return ref.new_empty((0,), dtype=dtype if dtype is not None else ref.dtype)
 
 

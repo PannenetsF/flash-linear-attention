@@ -63,20 +63,49 @@ def _prune_expired_op_cache(op_cache: dict[Any, Any]) -> None:
             op_cache.pop(key, None)
 
 
+def _tensor_version_or_none(t: torch.Tensor | None) -> int | None:
+    if t is None or t.is_inference() or _is_fake_tensor(t):
+        return None
+    return t._version
+
+
+def _matches_verified(
+    arg: torch.Tensor,
+    target: torch.Tensor | None,
+    expected_ver: int | None,
+) -> bool:
+    if target is None or arg is not target:
+        return False
+    return expected_ver is None or (not arg.is_inference() and arg._version == expected_ver)
+
+
 @contextlib.contextmanager
 def _enter_op_cache(
     op_cache: dict[Any, Any],
     *,
     verified_cu: torch.Tensor | None = None,
+    verified_cu_cpu: torch.Tensor | None = None,
 ):
     """Bind an invocation-scoped metadata cache for `@tensor_cache` on the current thread."""
     global _ACTIVE_OP_CACHE_DEPTH
     prev_cache = getattr(_OP_CACHE_LOCAL, 'cache', None)
     prev_cu = getattr(_OP_CACHE_LOCAL, 'verified_cu', None)
+    prev_cu_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_ver', None)
     prev_cu_contig = getattr(_OP_CACHE_LOCAL, 'verified_cu_contig', None)
+    prev_cu_contig_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_contig_ver', None)
+    prev_cu_cpu = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu', None)
+    prev_cu_cpu_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_ver', None)
+    prev_cu_cpu_contig = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_contig', None)
+    prev_cu_cpu_contig_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_contig_ver', None)
     _OP_CACHE_LOCAL.cache = op_cache
     _OP_CACHE_LOCAL.verified_cu = verified_cu
+    _OP_CACHE_LOCAL.verified_cu_ver = _tensor_version_or_none(verified_cu)
     _OP_CACHE_LOCAL.verified_cu_contig = None
+    _OP_CACHE_LOCAL.verified_cu_contig_ver = None
+    _OP_CACHE_LOCAL.verified_cu_cpu = verified_cu_cpu
+    _OP_CACHE_LOCAL.verified_cu_cpu_ver = _tensor_version_or_none(verified_cu_cpu)
+    _OP_CACHE_LOCAL.verified_cu_cpu_contig = None
+    _OP_CACHE_LOCAL.verified_cu_cpu_contig_ver = None
     with _OP_CACHE_LOCK:
         _ACTIVE_OP_CACHE_DEPTH += 1
     try:
@@ -84,15 +113,27 @@ def _enter_op_cache(
     finally:
         _OP_CACHE_LOCAL.cache = prev_cache
         _OP_CACHE_LOCAL.verified_cu = prev_cu
+        _OP_CACHE_LOCAL.verified_cu_ver = prev_cu_ver
         _OP_CACHE_LOCAL.verified_cu_contig = prev_cu_contig
+        _OP_CACHE_LOCAL.verified_cu_contig_ver = prev_cu_contig_ver
+        _OP_CACHE_LOCAL.verified_cu_cpu = prev_cu_cpu
+        _OP_CACHE_LOCAL.verified_cu_cpu_ver = prev_cu_cpu_ver
+        _OP_CACHE_LOCAL.verified_cu_cpu_contig = prev_cu_cpu_contig
+        _OP_CACHE_LOCAL.verified_cu_cpu_contig_ver = prev_cu_cpu_contig_ver
         with _OP_CACHE_LOCK:
             _ACTIVE_OP_CACHE_DEPTH -= 1
 
 
 def _note_verified_cu_contig(src: torch.Tensor, contig: torch.Tensor) -> None:
-    """Propagate verified `cu_seqlens` identity across an internal `.contiguous()` copy."""
-    if contig is not src and getattr(_OP_CACHE_LOCAL, 'verified_cu', None) is src:
+    """Propagate verified `cu_seqlens` / `cu_seqlens_cpu` identity across an internal `.contiguous()` copy."""
+    if contig is src:
+        return
+    if getattr(_OP_CACHE_LOCAL, 'verified_cu', None) is src:
         _OP_CACHE_LOCAL.verified_cu_contig = contig
+        _OP_CACHE_LOCAL.verified_cu_contig_ver = _tensor_version_or_none(contig)
+    if getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu', None) is src:
+        _OP_CACHE_LOCAL.verified_cu_cpu_contig = contig
+        _OP_CACHE_LOCAL.verified_cu_cpu_contig_ver = _tensor_version_or_none(contig)
 
 
 def _cpu_int_tensor_snapshot(t: torch.Tensor) -> tuple[int, ...] | bytes | None:
@@ -192,7 +233,13 @@ def _op_cache_call(
         bound = tuple(bound_obj.arguments.values())
 
     verified_cu = getattr(_OP_CACHE_LOCAL, 'verified_cu', None)
+    verified_cu_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_ver', None)
     verified_cu_contig = getattr(_OP_CACHE_LOCAL, 'verified_cu_contig', None)
+    verified_cu_contig_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_contig_ver', None)
+    verified_cu_cpu = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu', None)
+    verified_cu_cpu_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_ver', None)
+    verified_cu_cpu_contig = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_contig', None)
+    verified_cu_cpu_contig_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_contig_ver', None)
     all_tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
     storage_tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
     key_parts: list[Any] = [fn]
@@ -209,27 +256,32 @@ def _op_cache_call(
             except (RuntimeError, NotImplementedError):
                 return fn(*args, **kwargs)
             all_tensors.append((idx, arg, storage))
-            cpu_snap = _cpu_int_tensor_snapshot(arg)
-            if cpu_snap is not None:
-                key_parts.append(("C", arg.dtype, tuple(arg.shape), cpu_snap))
-            elif (verified_cu is not None and arg is verified_cu) or (
-                verified_cu_contig is not None and arg is verified_cu_contig
+            if _matches_verified(arg, verified_cu, verified_cu_ver) or _matches_verified(
+                arg, verified_cu_contig, verified_cu_contig_ver
             ):
                 key_parts.append(("CU", arg.device, arg.dtype, tuple(arg.shape)))
+            elif _matches_verified(arg, verified_cu_cpu, verified_cu_cpu_ver) or _matches_verified(
+                arg, verified_cu_cpu_contig, verified_cu_cpu_contig_ver
+            ):
+                key_parts.append(("CU_CPU", arg.device, arg.dtype, tuple(arg.shape)))
             else:
-                if arg.is_inference():
-                    return fn(*args, **kwargs)
-                storage_tensors.append((idx, arg, storage))
-                key_parts.append((
-                    "T",
-                    storage._cdata,
-                    storage.data_ptr(),
-                    arg.device,
-                    arg.dtype,
-                    tuple(arg.shape),
-                    tuple(arg.stride()),
-                    arg.storage_offset(),
-                ))
+                cpu_snap = _cpu_int_tensor_snapshot(arg)
+                if cpu_snap is not None:
+                    key_parts.append(("C", arg.dtype, tuple(arg.shape), cpu_snap))
+                else:
+                    if arg.is_inference():
+                        return fn(*args, **kwargs)
+                    storage_tensors.append((idx, arg, storage))
+                    key_parts.append((
+                        "T",
+                        storage._cdata,
+                        storage.data_ptr(),
+                        arg.device,
+                        arg.dtype,
+                        tuple(arg.shape),
+                        tuple(arg.stride()),
+                        arg.storage_offset(),
+                    ))
         else:
             try:
                 hash(arg)

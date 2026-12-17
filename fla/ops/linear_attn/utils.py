@@ -9,6 +9,7 @@ import torch
 
 from fla.ops.utils.cumsum import chunk_global_cumsum
 from fla.utils.custom_op import (
+    _install_varlen_token_compile_compat,
     call_contiguous_op,
     custom_op_ctx,
     empty_dummy,
@@ -164,9 +165,15 @@ def _stateful_normalize_fwd_fake(
     save_for_bwd: bool,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    N = k.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    _install_varlen_token_compile_compat()
     o_out = torch.empty_like(o, memory_format=torch.contiguous_format)
-    z_state_out = k.new_empty((N, 1, *k.shape[2:]), dtype=torch.float32)
+    if cu_seqlens is not None:
+        N = cu_seqlens.shape[0] - 1
+        z_dtype = torch.promote_types(torch.float32, z_init.dtype) if z_init is not None else torch.float32
+        z_state_out = k.new_empty((N, 1, *k.shape[2:]), dtype=z_dtype)
+    else:
+        z_slice = k[:, :1] if reverse else k[:, -1:]
+        z_state_out = torch.empty_like(z_slice, dtype=torch.float32, memory_format=torch.contiguous_format)
     k_cum_out = torch.empty_like(k, dtype=torch.float32, memory_format=torch.contiguous_format) if save_for_bwd else empty_dummy(k, torch.float32)
     denom_out = q.new_empty((*q.shape[:-1], 1), dtype=torch.float32) if save_for_bwd else empty_dummy(q, torch.float32)
     return o_out, z_state_out, k_cum_out, denom_out
