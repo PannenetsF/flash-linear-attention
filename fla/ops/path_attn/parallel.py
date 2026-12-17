@@ -24,7 +24,7 @@ from fla.ops.path_attn.transform_q import transform_q_fwd_fn
 from fla.ops.utils.cumsum import chunk_global_cumsum
 from fla.ops.utils.solve_tril import solve_tril
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, check_shared_mem, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 class ParallelPATHAttentionFunction(torch.autograd.Function):
@@ -612,7 +612,8 @@ def parallel_path_attn(
     assert q.shape[-2] % k.shape[-2] == 0, 'the number of query heads should be divisible by the number of key heads'
     if not torch.compiler.is_compiling():
         return ParallelPATHAttentionFunction.apply(q, k, v, w, beta, g, scale, cu_seqlens, use_cache)
-    o, k_cache, *_ = _parallel_path_attn_fwd_op(
+    o, k_cache, *_ = call_contiguous_op(
+        _parallel_path_attn_fwd_op,
         q,
         k,
         v,

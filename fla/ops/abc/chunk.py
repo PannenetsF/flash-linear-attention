@@ -13,7 +13,7 @@ from fla.ops.utils import softmax_bwd, softmax_fwd
 from fla.ops.utils.logcumsumexp import logcumsumexp_fwd_kernel
 from fla.ops.utils.op import exp, unflatten_program_id
 from fla.utils import input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 @triton.jit(do_not_specialize=['T', 'NT'])
@@ -1426,7 +1426,8 @@ def chunk_abc(
         return o, final_state
     h0_k = initial_state[0] if initial_state is not None else None
     h0_v = initial_state[1] if initial_state is not None else None
-    o, ht_k, ht_v, *_ = _chunk_abc_fwd_op(
+    o, ht_k, ht_v, *_ = call_contiguous_op(
+        _chunk_abc_fwd_op,
         q,
         k,
         v,

@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 from fla.utils import IS_AMD, IS_ARM, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 logger = logging.getLogger(__name__)
 
@@ -526,7 +526,12 @@ def _fused_addcmul_rwkv7_backward(ctx, dyr, dyw, dyk, dyv, dya, dyg):
         dyg if ctx.has_xg else None,
         ctx.x_dtype,
     )
-    return dx, ddelta, dxr, dxw, dxk, dxv, dxa, dxg if (ctx.has_xg and dyg is not None) else None
+    dxg_out = (
+        (dxg if dyg is not None else delta.new_zeros((1, 1, delta.shape[-1]), dtype=torch.float32))
+        if ctx.has_xg
+        else None
+    )
+    return dx, ddelta, dxr, dxw, dxk, dxv, dxa, dxg_out
 
 
 _fused_addcmul_rwkv7_fwd_op.register_autograd(
@@ -573,5 +578,5 @@ def fused_addcmul_rwkv7(
         return naive_addcmul_rwkv7(hidden_states=hidden_states, delta=delta, xr=xr, xw=xw, xk=xk, xv=xv, xa=xa, xg=xg)
     if not torch.compiler.is_compiling():
         return FusedAddcmulRWKV7Function.apply(hidden_states, delta, xr, xw, xk, xv, xa, xg)
-    yr, yw, yk, yv, ya, yg = _fused_addcmul_rwkv7_fwd_op(hidden_states, delta, xr, xw, xk, xv, xa, xg)
+    yr, yw, yk, yv, ya, yg = call_contiguous_op(_fused_addcmul_rwkv7_fwd_op, hidden_states, delta, xr, xw, xk, xv, xa, xg)
     return yr, yw, yk, yv, ya, yg if xg is not None else None

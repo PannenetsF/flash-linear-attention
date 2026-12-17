@@ -187,6 +187,19 @@ def make_contiguous(*xs: torch.Tensor | None) -> Any:
     return tuple(x.contiguous() if x is not None else None for x in xs)
 
 
+def call_contiguous_op(op: Any, *args: Any) -> Any:
+    """Invoke a `custom_op` with every tensor argument made contiguous up front.
+
+    Mirroring `@input_guard` on eager `torch.autograd.Function.forward`, making
+    non-contiguous inputs (e.g. `qkv.unbind()`) contiguous before calling the
+    `custom_op` ensures `setup_context` saves contiguous tensors so the backward
+    pass incurs zero redundant contiguous allocations/copies. For already
+    contiguous tensors, `.contiguous()` is a zero-cost identity erased by
+    Inductor.
+    """
+    return op(*(a.contiguous() if isinstance(a, torch.Tensor) else a for a in args))
+
+
 def empty_dummy(ref: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
     """Return a freshly allocated 0-element non-aliasing placeholder tensor."""
     return ref.new_empty((0,), dtype=dtype if dtype is not None else ref.dtype)
@@ -231,6 +244,7 @@ def unpad_varlen_h(h: torch.Tensor | None, chunk_indices: torch.Tensor | None) -
 
 
 __all__ = [
+    'call_contiguous_op',
     'cp_h0_batch_size',
     'custom_op_ctx',
     'empty_dummy',

@@ -37,6 +37,7 @@ from fla.ops.gdn2.chunk_fwd import chunk_gdn2_fwd
 from fla.ops.utils import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 from fla.utils.custom_op import (
+    call_contiguous_op,
     cp_h0_batch_size,
     custom_op_ctx,
     empty_dummy,
@@ -1164,7 +1165,8 @@ def chunk_gdn2(
         )
 
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
-    o, final_state, h, *_ = _chunk_gdn2_fwd_op(
+    o, final_state, h, *_ = call_contiguous_op(
+        _chunk_gdn2_fwd_op,
         q,
         k,
         v,

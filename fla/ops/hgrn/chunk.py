@@ -29,7 +29,7 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp, unflatten_program_id
 from fla.utils import autotune_cache_kwargs, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 
 @triton.autotune(
@@ -434,5 +434,5 @@ def chunk_hgrn(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not torch.compiler.is_compiling():
         return ChunkHGRNFunction.apply(x, g, initial_state, output_final_state)
-    o, final_state = _chunk_hgrn_fwd_op(x, g, initial_state, output_final_state)
+    o, final_state = call_contiguous_op(_chunk_hgrn_fwd_op, x, g, initial_state, output_final_state)
     return o, final_state if output_final_state else None

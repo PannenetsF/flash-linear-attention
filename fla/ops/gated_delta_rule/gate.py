@@ -15,7 +15,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 
 def naive_gdn_gate(
@@ -324,4 +324,4 @@ def fused_gdn_gate(
     """
     if not torch.compiler.is_compiling():
         return GDNGateFunction.apply(g, A_log, dt_bias, output_dtype)
-    return _fused_gdn_gate_fwd_op(g, A_log, dt_bias, output_dtype)
+    return call_contiguous_op(_fused_gdn_gate_fwd_op, g, A_log, dt_bias, output_dtype)

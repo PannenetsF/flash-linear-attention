@@ -14,7 +14,7 @@ from fla.ops.gka.chunk import check_gka_inputs
 from fla.ops.simple_gla import fused_recurrent_simple_gla
 from fla.ops.utils.op import exp
 from fla.utils import assert_inference_only, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 
 @triton.heuristics({
@@ -348,7 +348,8 @@ def fused_recurrent_gka(
         )
         final_state = (h_kk, h_kv) if output_final_state else None
         return o, final_state
-    o, h_kk, h_kv = _fused_recurrent_gka_fwd_op(
+    o, h_kk, h_kv = call_contiguous_op(
+        _fused_recurrent_gka_fwd_op,
         q,
         k,
         v,

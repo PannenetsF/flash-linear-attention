@@ -15,7 +15,7 @@ from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fw
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, solve_tril
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 def chunk_comba_fwd(
@@ -768,7 +768,8 @@ def chunk_comba(
             cu_seqlens,
             cu_seqlens_cpu,
         )
-    o, final_state, *_ = _chunk_comba_fwd_op(
+    o, final_state, *_ = call_contiguous_op(
+        _chunk_comba_fwd_op,
         q,
         k,
         v,

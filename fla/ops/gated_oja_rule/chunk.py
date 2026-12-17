@@ -20,7 +20,7 @@ from fla.ops.gated_oja_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fw
 from fla.ops.utils import chunk_local_cumsum, solve_tril
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 def chunk_oja_fwd(
@@ -677,7 +677,8 @@ def chunk_gated_oja_rule(
             use_k_l2norm,
             chunk_size,
         )
-    o, final_state, *_ = _chunk_gated_oja_rule_fwd_op(
+    o, final_state, *_ = call_contiguous_op(
+        _chunk_gated_oja_rule_fwd_op,
         q,
         k,
         v,

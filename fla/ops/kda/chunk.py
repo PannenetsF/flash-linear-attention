@@ -21,6 +21,7 @@ from fla.ops.kda.chunk_fwd import chunk_kda_fwd
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_indices_static
 from fla.utils import IS_NPU, autocast_custom_bwd, autocast_custom_fwd, input_guard
 from fla.utils.custom_op import (
+    call_contiguous_op,
     cp_h0_batch_size,
     custom_op_ctx,
     empty_dummy,
@@ -510,7 +511,11 @@ def _chunk_kda_fwd_fake(
         q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(k)
         k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
-        beta_post = torch.empty_like(beta, memory_format=torch.contiguous_format) if use_beta_sigmoid_in_kernel else empty_dummy(beta)
+        beta_post = (
+            torch.empty_like(beta, dtype=torch.float32, memory_format=torch.contiguous_format)
+            if use_beta_sigmoid_in_kernel
+            else empty_dummy(beta)
+        )
         cp_n = cp_h0_batch_size(cp_group_name, cp_meta)
         if cp_n > 0:
             cp_h0 = q.new_empty(cp_n, HV, *state_dims, dtype=torch.float32)
@@ -1353,7 +1358,8 @@ def chunk_kda(
             chunk_indices,
         )
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
-    o, final_state, h, *_ = _chunk_kda_fwd_op(
+    o, final_state, h, *_ = call_contiguous_op(
+        _chunk_kda_fwd_op,
         q,
         k,
         v,

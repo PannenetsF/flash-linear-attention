@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp, logaddexp, tanh
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 StateTuple = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
@@ -707,7 +707,8 @@ def fused_recurrent_slstm(
             cu_seqlens,
         )
 
-    y, ht, ct, nt, mt, *_ = _fused_recurrent_slstm_fwd_op(
+    y, ht, ct, nt, mt, *_ = call_contiguous_op(
+        _fused_recurrent_slstm_fwd_op,
         x,
         recurrent_weight,
         h0,

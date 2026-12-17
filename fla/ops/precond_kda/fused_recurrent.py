@@ -416,9 +416,37 @@ def _fused_recurrent_precond_kda_fwd_op(
     log_atk_scale: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     with custom_op_ctx(q):
-        q, k, v, g, g_atk, beta_atk, beta, A_log, dt_bias, cu_seqlens, log_atk_scale = map(
+        (
+            q,
+            k,
+            v,
+            g,
+            g_atk,
+            beta_atk,
+            beta,
+            A_log,
+            dt_bias,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            log_atk_scale,
+        ) = map(
             make_contiguous,
-            (q, k, v, g, g_atk, beta_atk, beta, A_log, dt_bias, cu_seqlens, log_atk_scale),
+            (
+                q,
+                k,
+                v,
+                g,
+                g_atk,
+                beta_atk,
+                beta,
+                A_log,
+                dt_bias,
+                cu_seqlens,
+                ssm_state_indices,
+                num_accepted_tokens,
+                log_atk_scale,
+            ),
         )
         B, _, _, K = k.shape
         HV, V = v.shape[2], v.shape[3]
@@ -541,9 +569,37 @@ def _fused_recurrent_precond_kda_fwd_inplace_op(
     log_atk_scale: torch.Tensor | None,
 ) -> None:
     with custom_op_ctx(q):
-        q, k, v, g, g_atk, beta_atk, beta, A_log, dt_bias, cu_seqlens, log_atk_scale = map(
+        (
+            q,
+            k,
+            v,
+            g,
+            g_atk,
+            beta_atk,
+            beta,
+            A_log,
+            dt_bias,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            log_atk_scale,
+        ) = map(
             make_contiguous,
-            (q, k, v, g, g_atk, beta_atk, beta, A_log, dt_bias, cu_seqlens, log_atk_scale),
+            (
+                q,
+                k,
+                v,
+                g,
+                g_atk,
+                beta_atk,
+                beta,
+                A_log,
+                dt_bias,
+                cu_seqlens,
+                ssm_state_indices,
+                num_accepted_tokens,
+                log_atk_scale,
+            ),
         )
         h0 = final_state if inplace_final_state else initial_state
         a0 = final_A_state if inplace_final_state else initial_A_state
@@ -641,9 +697,37 @@ def fused_recurrent_precond_kda_fwd(
         scale = k.shape[-1] ** -0.5
 
     if not torch.compiler.is_compiling():
-        q, k, v, g, g_atk, beta_atk, beta, A_log, dt_bias, cu_seqlens, log_atk_scale = map(
+        (
+            q,
+            k,
+            v,
+            g,
+            g_atk,
+            beta_atk,
+            beta,
+            A_log,
+            dt_bias,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            log_atk_scale,
+        ) = map(
             make_contiguous,
-            (q, k, v, g, g_atk, beta_atk, beta, A_log, dt_bias, cu_seqlens, log_atk_scale),
+            (
+                q,
+                k,
+                v,
+                g,
+                g_atk,
+                beta_atk,
+                beta,
+                A_log,
+                dt_bias,
+                cu_seqlens,
+                ssm_state_indices,
+                num_accepted_tokens,
+                log_atk_scale,
+            ),
         )
         B, _, _, K = k.shape
         HV, V = v.shape[2], v.shape[3]

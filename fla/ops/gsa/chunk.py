@@ -14,6 +14,7 @@ from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import input_guard
 from fla.utils.custom_op import (
+    call_contiguous_op,
     custom_op_ctx,
     empty_dummy,
     make_contiguous,
@@ -698,7 +699,8 @@ def chunk_gsa(
         return o, final_state
     if chunk_size is None:
         chunk_size = 64
-    o, hkt, hvt, *_ = _chunk_gsa_fwd_op(
+    o, hkt, hvt, *_ = call_contiguous_op(
+        _chunk_gsa_fwd_op,
         q,
         k,
         v,

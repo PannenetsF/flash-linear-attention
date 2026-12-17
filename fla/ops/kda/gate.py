@@ -17,7 +17,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
 from fla.utils import IS_AMD, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 BT_LIST_AUTOTUNE = [32, 64, 128]
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [4, 8, 16, 32]
@@ -485,4 +485,4 @@ def fused_kda_gate(
     """
     if not torch.compiler.is_compiling():
         return KDAGateFunction.apply(g, A_log, dt_bias, lower_bound, output_dtype)
-    return _fused_kda_gate_fwd_op(g, A_log, dt_bias, lower_bound, output_dtype)
+    return call_contiguous_op(_fused_kda_gate_fwd_op, g, A_log, dt_bias, lower_bound, output_dtype)

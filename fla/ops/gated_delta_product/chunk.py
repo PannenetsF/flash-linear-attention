@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import sys
+import weakref
 from collections.abc import Sequence
 
 import torch
@@ -14,8 +16,9 @@ from fla.ops.cp import FLACPContext
 from fla.ops.gated_delta_product.chunk_bwd import chunk_gated_delta_product_bwd
 from fla.ops.gated_delta_product.chunk_fwd import chunk_gated_delta_product_fwd
 from fla.ops.utils.index import prepare_chunk_indices
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, tensor_cache
+from fla.utils import FLA_DISABLE_TENSOR_CACHE, autocast_custom_bwd, autocast_custom_fwd, input_guard
 from fla.utils.custom_op import (
+    call_contiguous_op,
     cp_h0_batch_size,
     custom_op_ctx,
     empty_dummy,
@@ -25,20 +28,71 @@ from fla.utils.custom_op import (
     unpack_cp_context,
 )
 
+# Weakref-backed cache keyed by id(cu_seqlens) so an arbitrary number of in-flight
+# microbatches retain their scaled dp chunk_indices between forward and backward
+# without eviction, while automatically freeing entries once cu_seqlens is GC'd.
+_DP_CHUNK_INDICES_CACHE: dict[
+    int,
+    dict[tuple[int, int], tuple[weakref.ReferenceType, int, weakref.ReferenceType | None, int | None, torch.LongTensor]],
+] = {}
 
-@tensor_cache
+
 def _prepare_dp_chunk_indices(
     cu_seqlens: torch.LongTensor,
     num_householder: int,
     chunk_size: int = 64,
     cu_seqlens_cpu: torch.LongTensor | None = None,
 ) -> torch.LongTensor:
+    utils_module = sys.modules.get('fla.utils')
+    cache_disabled = getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE)
+    can_cache = (
+        not cache_disabled
+        and not cu_seqlens.is_inference()
+        and (cu_seqlens_cpu is None or not cu_seqlens_cpu.is_inference())
+    )
+    cu_id = id(cu_seqlens)
+    subkey = (num_householder, chunk_size)
+    if can_cache:
+        bucket = _DP_CHUNK_INDICES_CACHE.get(cu_id)
+        if bucket is not None:
+            entry = bucket.get(subkey)
+            if entry is not None:
+                cu_ref, cu_ver, cpu_ref, cpu_ver, cached = entry
+                if (
+                    cu_ref() is cu_seqlens
+                    and cu_ver == cu_seqlens._version
+                    and (
+                        (cu_seqlens_cpu is None and cpu_ref is None)
+                        or (
+                            cu_seqlens_cpu is not None
+                            and cpu_ref is not None
+                            and cpu_ref() is cu_seqlens_cpu
+                            and cpu_ver == cu_seqlens_cpu._version
+                        )
+                    )
+                ):
+                    return cached
+
     cu_seqlens_cpu_dp = cu_seqlens_cpu * num_householder if cu_seqlens_cpu is not None else None
-    return prepare_chunk_indices(
+    result = prepare_chunk_indices(
         cu_seqlens=cu_seqlens * num_householder,
         chunk_size=chunk_size,
         cu_seqlens_cpu=cu_seqlens_cpu_dp,
     )
+    if can_cache:
+        bucket = _DP_CHUNK_INDICES_CACHE.get(cu_id)
+        if bucket is None:
+            bucket = {}
+            _DP_CHUNK_INDICES_CACHE[cu_id] = bucket
+            weakref.finalize(cu_seqlens, _DP_CHUNK_INDICES_CACHE.pop, cu_id, None)
+        bucket[subkey] = (
+            weakref.ref(cu_seqlens),
+            cu_seqlens._version,
+            weakref.ref(cu_seqlens_cpu) if cu_seqlens_cpu is not None else None,
+            cu_seqlens_cpu._version if cu_seqlens_cpu is not None else None,
+            result,
+        )
+    return result
 
 
 class ChunkGatedDeltaProductFunction(torch.autograd.Function):
@@ -209,9 +263,9 @@ def _chunk_gated_delta_product_fwd_op(
                     chunk_size=64,
                     cu_seqlens_cpu=cu_seqlens_cpu,
                 )
-        q, k, v, g, beta, initial_state, cu_seqlens = map(
+        q, k, v, g, beta, initial_state, cu_seqlens, chunk_indices, chunk_indices_dp = map(
             make_contiguous,
-            (q, k, v, g, beta, initial_state, cu_seqlens),
+            (q, k, v, g, beta, initial_state, cu_seqlens, chunk_indices, chunk_indices_dp),
         )
         cp_context = unpack_cp_context(
             cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
@@ -360,9 +414,9 @@ def _chunk_gated_delta_product_bwd_op(
                 chunk_size=64,
                 cu_seqlens_cpu=cu_seqlens_cpu,
             )
-        q, q_rstd, k, k_rstd, v, g_interleaved, beta, A, initial_state, do, dht, cu_seqlens = map(
+        q, q_rstd, k, k_rstd, v, g_interleaved, beta, A, initial_state, do, dht, cu_seqlens, chunk_indices_dp = map(
             make_contiguous,
-            (q, q_rstd, k, k_rstd, v, g_interleaved, beta, A, initial_state, do, dht, cu_seqlens),
+            (q, q_rstd, k, k_rstd, v, g_interleaved, beta, A, initial_state, do, dht, cu_seqlens, chunk_indices_dp),
         )
         cp_context = unpack_cp_context(
             cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
@@ -692,7 +746,8 @@ def chunk_gated_delta_product(
             chunk_indices_dp,
         )
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
-    o, final_state, *_ = _chunk_gated_delta_product_fwd_op(
+    o, final_state, *_ = call_contiguous_op(
+        _chunk_gated_delta_product_fwd_op,
         q,
         k,
         v,

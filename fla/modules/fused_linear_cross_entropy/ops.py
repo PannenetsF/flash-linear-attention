@@ -27,6 +27,7 @@ from fla.modules.fused_cross_entropy.ops import cross_entropy_bwd, cross_entropy
 from fla.ops.utils.op import exp, log, tanh
 from fla.utils import IS_AMD, input_guard
 from fla.utils.custom_op import (
+    call_contiguous_op,
     custom_op_ctx,
     empty_dummy,
     make_contiguous,
@@ -521,7 +522,8 @@ def fused_linear_cross_entropy_loss(
         if dev_type != "meta" and torch.is_autocast_enabled(dev_type)
         else None
     )
-    loss, _, _, _ = _fused_linear_cross_entropy_fwd_op(
+    loss, _, _, _ = call_contiguous_op(
+        _fused_linear_cross_entropy_fwd_op,
         x,
         target,
         weight,

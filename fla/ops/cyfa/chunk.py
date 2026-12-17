@@ -34,7 +34,7 @@ from fla.utils import (
     get_multiprocessor_count,
     input_guard,
 )
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 from .qk_norm import qk_rmsnorm_fwd
 from .utils import (
@@ -2283,7 +2283,8 @@ def chunk_cyfa(
         q, k, v, g, delta, beta, readout_table,
         q_norm_weight, k_norm_weight, initial_k, initial_v, initial_lambda,
     )
-    out, fk, fv, fl, *_ = _chunk_cyfa_fwd_op(
+    out, fk, fv, fl, *_ = call_contiguous_op(
+        _chunk_cyfa_fwd_op,
         q,
         k,
         v,

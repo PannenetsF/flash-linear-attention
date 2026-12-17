@@ -12,7 +12,7 @@ from fla.ops.gated_oja_rule2.chunk_bwd import chunk_oja2_bwd
 from fla.ops.gated_oja_rule2.chunk_fwd import chunk_oja2_fwd
 from fla.ops.utils import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 class ChunkOja2Function(torch.autograd.Function):
@@ -542,7 +542,8 @@ def chunk_gated_oja_rule2(
             use_k_l2norm,
             chunk_size,
         )
-    o, final_state, *_ = _chunk_gated_oja_rule2_fwd_op(
+    o, final_state, *_ = call_contiguous_op(
+        _chunk_gated_oja_rule2_fwd_op,
         q,
         k,
         v,

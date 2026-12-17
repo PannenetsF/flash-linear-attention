@@ -13,7 +13,7 @@ from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fw
 from fla.ops.delta_rule.wy_fast import prepare_wy_repr_bwd, prepare_wy_repr_fwd, recompute_w_u_fwd
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 def chunk_delta_rule_fwd(
@@ -606,7 +606,8 @@ def chunk_delta_rule(
             cu_seqlens_cpu,
             chunk_size,
         )
-    o, final_state, *_ = _chunk_delta_rule_fwd_op(
+    o, final_state, *_ = call_contiguous_op(
+        _chunk_delta_rule_fwd_op,
         q,
         k,
         v,

@@ -14,7 +14,7 @@ from fla.ops.simple_gla import chunk_simple_gla
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 @torch.library.custom_op("fla::chunk_gka_solve_fwd", mutates_args=())
@@ -522,7 +522,8 @@ def chunk_gka(
         )
     else:
         save_for_bwd = needs_backward(q, k, gk, h_kk0)
-        x, h_kk_out, _, _ = _chunk_gka_solve_fwd_op(
+        x, h_kk_out, _, _ = call_contiguous_op(
+            _chunk_gka_solve_fwd_op,
             q,
             k,
             gk,

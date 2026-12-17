@@ -20,7 +20,7 @@ from fla.ops.utils import chunk_local_cumsum, solve_tril
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 def chunk_precond_gated_delta_rule_fwd(
@@ -1060,7 +1060,8 @@ def chunk_precond_gated_delta_rule(
             log_atk_scale,
         )
 
-    o, h_final, a_final, *_ = _chunk_precond_gated_delta_rule_fwd_op(
+    o, h_final, a_final, *_ = call_contiguous_op(
+        _chunk_precond_gated_delta_rule_fwd_op,
         q,
         k,
         v,

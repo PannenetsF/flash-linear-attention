@@ -18,7 +18,7 @@ from einops import reduce
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.op import exp, unflatten_program_id
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard, maxnreg_kwargs
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 BLOCK_K = 64
 
@@ -1134,6 +1134,15 @@ class LogLinearAttentionState:
     level_scales_prev: torch.Tensor
 
 
+def _log_linear_num_levels(seq_len: int, chunk_size: int = 64) -> int:
+    nt = ceil_div(seq_len, chunk_size)
+    max_level = ceil_log(nt, 2) - 1
+    completed_chunks = seq_len // chunk_size
+    if completed_chunks > 0:
+        max_level = max(max_level, math.floor(math.log2(completed_chunks)))
+    return max_level + 2
+
+
 class ChunkLogLinearAttentionFunction(torch.autograd.Function):
 
     @staticmethod
@@ -1150,6 +1159,7 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         output_final_state,
         cu_seqlens,
         scale,
+        max_sequence_length=None,
     ):
         B, T, G, K = k.shape
         _, _, H, V = v.shape
@@ -1178,26 +1188,40 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         original_T = T
 
         if cu_seqlens is None:
-            max_sequence_length = T + (offsets.max().item() if offsets is not None else 0)
+            actual_max_seq_len = T + (offsets.max().item() if offsets is not None else 0)
         else:
             if len(cu_seqlens) <= 1:
                 raise ValueError("cu_seqlens must contain at least two entries")
             sequence_lengths = torch.diff(cu_seqlens)
             if offsets is not None:
                 sequence_lengths = sequence_lengths + offsets
-            max_sequence_length = sequence_lengths.max().item()
+            actual_max_seq_len = sequence_lengths.max().item()
             B = len(cu_seqlens) - 1
-        NT = ceil_div(max_sequence_length, BT)
+        if max_sequence_length is not None:
+            if max_sequence_length <= 0:
+                raise ValueError("max_sequence_length must be positive")
+            if actual_max_seq_len > max_sequence_length:
+                raise ValueError(
+                    f"Actual max sequence length ({actual_max_seq_len}) exceeds "
+                    f"max_sequence_length ({max_sequence_length}).",
+                )
+        NT = ceil_div(actual_max_seq_len, BT)
         MAX_LEVEL = ceil_log(NT, 2) - 1
 
         # Exact powers of two need one more level in the serialized state than in the current outputs.
         if output_final_state:
-            completed_chunks = max_sequence_length // BT
+            completed_chunks = actual_max_seq_len // BT
             if completed_chunks > 0:
                 MAX_LEVEL = max(MAX_LEVEL, math.floor(math.log2(completed_chunks)))
 
         if MAX_LEVEL > 10:
             raise ValueError("Sequence length must be less than 2**17")
+
+        ht_num_levels = (
+            _log_linear_num_levels(max_sequence_length, BT)
+            if max_sequence_length is not None
+            else MAX_LEVEL + 2
+        )
 
         S0 = B if cu_seqlens is None else 1
         o = torch.zeros(
@@ -1255,7 +1279,7 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
 
         # Store one extra level (MAX_LEVEL + 2) in case the length is multiple of 2
         ht = (
-            torch.zeros((B, MAX_LEVEL + 2, H, K, V), dtype=torch.float, device=v.device)
+            torch.zeros((B, ht_num_levels, H, K, V), dtype=torch.float, device=v.device)
             if output_final_state
             else None
         )
@@ -1499,7 +1523,7 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
 
         dq = reduce(dq, "b t (g h) k -> b t g k", "sum", g=G, h=H // G)
         dk = reduce(dk, "b t (g h) k -> b t g k", "sum", g=G, h=H // G)
-        return dq, dk, dv, dg, dl, None, None, None, None
+        return dq, dk, dv, dg, dl, None, None, None, None, None
 
 
 @torch.library.custom_op("fla::chunk_log_linear_attn_fwd", mutates_args=())
@@ -1520,6 +1544,7 @@ def _chunk_log_linear_attn_fwd_op(
     cu_seqlens: torch.Tensor | None,
     scale: float,
     save_for_bwd: bool,
+    max_sequence_length: int | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1589,25 +1614,39 @@ def _chunk_log_linear_attn_fwd_op(
         original_T = T
 
         if cu_seqlens is None:
-            max_sequence_length = T + (offsets.max().item() if offsets is not None else 0)
+            actual_max_seq_len = T + (offsets.max().item() if offsets is not None else 0)
         else:
             if len(cu_seqlens) <= 1:
                 raise ValueError("cu_seqlens must contain at least two entries")
             sequence_lengths = torch.diff(cu_seqlens)
             if offsets is not None:
                 sequence_lengths = sequence_lengths + offsets
-            max_sequence_length = sequence_lengths.max().item()
+            actual_max_seq_len = sequence_lengths.max().item()
             B = len(cu_seqlens) - 1
-        NT = ceil_div(max_sequence_length, BT)
+        if max_sequence_length is not None:
+            if max_sequence_length <= 0:
+                raise ValueError("max_sequence_length must be positive")
+            if actual_max_seq_len > max_sequence_length:
+                raise ValueError(
+                    f"Actual max sequence length ({actual_max_seq_len}) exceeds "
+                    f"max_sequence_length ({max_sequence_length}).",
+                )
+        NT = ceil_div(actual_max_seq_len, BT)
         MAX_LEVEL = ceil_log(NT, 2) - 1
 
         if output_final_state:
-            completed_chunks = max_sequence_length // BT
+            completed_chunks = actual_max_seq_len // BT
             if completed_chunks > 0:
                 MAX_LEVEL = max(MAX_LEVEL, math.floor(math.log2(completed_chunks)))
 
         if MAX_LEVEL > 10:
             raise ValueError("Sequence length must be less than 2**17")
+
+        ht_num_levels = (
+            _log_linear_num_levels(max_sequence_length, BT)
+            if max_sequence_length is not None
+            else MAX_LEVEL + 2
+        )
 
         S0 = B if cu_seqlens is None else 1
         o = torch.zeros(
@@ -1664,7 +1703,7 @@ def _chunk_log_linear_attn_fwd_op(
             level_scales = level_scales_new
 
         ht = (
-            torch.zeros((B, MAX_LEVEL + 2, H, K, V), dtype=torch.float, device=v.device)
+            torch.zeros((B, ht_num_levels, H, K, V), dtype=torch.float, device=v.device)
             if output_final_state
             else None
         )
@@ -1773,6 +1812,7 @@ def _chunk_log_linear_attn_fwd_fake(
     cu_seqlens: torch.Tensor | None,
     scale: float,
     save_for_bwd: bool,
+    max_sequence_length: int | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1794,13 +1834,12 @@ def _chunk_log_linear_attn_fwd_fake(
     has_initial_state = h0 is not None
     g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format) if (save_for_bwd and not has_initial_state) else empty_dummy(g, torch.float32)
     if output_final_state:
-        if cu_seqlens is None and offsets is None:
-            NT = ceil_div(T, BT)
-            max_level = ceil_log(NT, 2) - 1
-            completed_chunks = T // BT
-            if completed_chunks > 0:
-                max_level = max(max_level, math.floor(math.log2(completed_chunks)))
-            num_levels = max_level + 2
+        if max_sequence_length is not None:
+            if max_sequence_length <= 0:
+                raise ValueError("max_sequence_length must be positive")
+            num_levels = _log_linear_num_levels(max_sequence_length, BT)
+        elif cu_seqlens is None and offsets is None:
+            num_levels = _log_linear_num_levels(T, BT)
         else:
             num_levels = torch.library.get_ctx().new_dynamic_size()
         ht = v.new_empty(B, num_levels, H, K, V, dtype=torch.float32)
@@ -2021,6 +2060,7 @@ def _chunk_log_linear_attn_setup_context(ctx, inputs, output):
         cu_seqlens,
         scale,
         save_for_bwd,
+        _max_sequence_length,
     ) = inputs
     o, g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev = output
     ctx.mark_non_differentiable(g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev)
@@ -2069,6 +2109,7 @@ def _chunk_log_linear_attn_backward(ctx, do, *_unused):
         None,
         None,
         None,
+        None,
     )
 
 
@@ -2088,6 +2129,7 @@ def chunk_log_linear_attn(
     output_final_state: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     scale: float | None = 1.0,
+    max_sequence_length: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
     Args:
@@ -2112,6 +2154,12 @@ def chunk_log_linear_attn(
             consistent with the FlashAttention API.
         scale (float, Optional):
             Attention score scale. Default: 1.0. Pass `None` to use `K ** -0.5`.
+        max_sequence_length (int, Optional):
+            Optional static upper bound on the maximum per-sequence length (including any
+            ``initial_state.offsets``). When provided with ``output_final_state=True`` in
+            variable-length or stateful mode, ``final_state.ht`` is allocated with a static
+            number of levels so ``torch.compile(fullgraph=True)`` succeeds without
+            ``capture_dynamic_output_shape_ops=True``. Default: `None`.
 
     Returns:
         o (torch.Tensor):
@@ -2141,6 +2189,7 @@ def chunk_log_linear_attn(
             output_final_state,
             cu_seqlens,
             scale,
+            max_sequence_length,
         )
 
     if initial_state is not None:
@@ -2154,7 +2203,8 @@ def chunk_log_linear_attn(
     else:
         h0 = offsets = q_prev_in = k_prev_in = v_prev_in = g_prev_in = level_scales_prev_in = None
 
-    o, _, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev = _chunk_log_linear_attn_fwd_op(
+    o, _, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev = call_contiguous_op(
+        _chunk_log_linear_attn_fwd_op,
         q,
         k,
         v,
@@ -2171,6 +2221,7 @@ def chunk_log_linear_attn(
         cu_seqlens,
         scale,
         needs_backward(q, k, v, g, level_scales),
+        max_sequence_length,
     )
     if output_final_state:
         final_state = LogLinearAttentionState(

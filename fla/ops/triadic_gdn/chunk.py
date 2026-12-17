@@ -12,6 +12,7 @@ from fla.ops.triadic_gdn.chunk_fwd import chunk_triadic_gdn_fwd
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 from fla.utils.custom_op import (
+    call_contiguous_op,
     custom_op_ctx,
     empty_dummy,
     make_contiguous,
@@ -547,7 +548,8 @@ def chunk_triadic_gdn(
             chunk_indices,
             disable_recompute,
         )
-    o, final_state, *_ = _chunk_triadic_gdn_fwd_op(
+    o, final_state, *_ = call_contiguous_op(
+        _chunk_triadic_gdn_fwd_op,
         q,
         k,
         v,

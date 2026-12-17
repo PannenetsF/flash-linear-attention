@@ -31,6 +31,7 @@ from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import TRITON_ABOVE_3_4_0, autocast_custom_bwd, autocast_custom_fwd, input_guard
 from fla.utils.custom_op import (
+    call_contiguous_op,
     cp_h0_batch_size,
     custom_op_ctx,
     empty_dummy,
@@ -1385,7 +1386,8 @@ def chunk_dplr_delta_rule(
     if not safe_gate and lower_bound is not None and gate_bound_is_safe(lower_bound, chunk_size):
         safe_gate = True
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
-    o, final_state, *_ = _chunk_dplr_delta_rule_triton_fwd_op(
+    o, final_state, *_ = call_contiguous_op(
+        _chunk_dplr_delta_rule_triton_fwd_op,
         q,
         k,
         v,

@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp
 from fla.utils import autotune_cache_kwargs, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 
 @triton.heuristics({
@@ -424,7 +424,8 @@ def fused_recurrent_hgrn(
             output_final_state,
             cu_seqlens,
         )
-    o, final_state = _fused_recurrent_hgrn_fwd_op(
+    o, final_state = call_contiguous_op(
+        _fused_recurrent_hgrn_fwd_op,
         x,
         g,
         initial_state,

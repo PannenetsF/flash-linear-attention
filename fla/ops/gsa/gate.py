@@ -12,7 +12,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.utils.op import exp, logaddexp, unflatten_program_id
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 @triton.heuristics({
@@ -423,7 +423,8 @@ def fused_additive_gate(
             raise ValueError(f"initial_state must have shape {expected_shape}, got {tuple(initial_state.shape)}.")
     if not torch.compiler.is_compiling():
         return FusedAdditiveGateFunction.apply(x, initial_state, cu_seqlens, output_dtype, gate_dtype)
-    k, g, final_state, _ = _fused_additive_gate_fwd_op(
+    k, g, final_state, _ = call_contiguous_op(
+        _fused_additive_gate_fwd_op,
         x,
         initial_state,
         cu_seqlens,

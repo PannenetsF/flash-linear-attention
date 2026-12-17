@@ -24,7 +24,7 @@ from fla.utils import (
     check_shared_mem,
     input_guard,
 )
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
@@ -1846,7 +1846,8 @@ def chunk_gla(
             chunk_indices,
         )
     save_for_bwd = (not return_intermediate_states) and needs_backward(q, k, v, g, initial_state)
-    o, ht, h, _, _ = _chunk_gla_fwd_op(
+    o, ht, h, _, _ = call_contiguous_op(
+        _chunk_gla_fwd_op,
         q,
         k,
         v,

@@ -11,7 +11,7 @@ import triton.language as tl
 
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.utils import IS_NVIDIA_HOPPER, assert_inference_only, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 @triton.heuristics({
@@ -792,7 +792,8 @@ def fused_recurrent_delta_rule(
             use_qk_l2norm_in_kernel,
             cu_seqlens,
         )
-    o, final_state, *_ = _fused_recurrent_delta_rule_fwd_op(
+    o, final_state, *_ = call_contiguous_op(
+        _fused_recurrent_delta_rule_fwd_op,
         q,
         k,
         v,

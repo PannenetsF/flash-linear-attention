@@ -11,7 +11,7 @@ from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.momentum_delta_rule.naive import recurrent_momentum_delta_rule_ref
 from fla.utils import assert_inference_only, autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 @torch.library.custom_op("fla::fused_recurrent_momentum_delta_rule_fwd", mutates_args=())
@@ -388,7 +388,8 @@ def fused_recurrent_momentum_delta_rule(q, k, v, log_alpha, log_mu, p=None, beta
     else:
         want_final_state = bool(output_final_state or inplace_final_state)
         save_for_bwd = needs_backward(q, k, v, p, log_alpha, log_mu, beta, eta, initial_S, initial_M)
-        o, final_state_packed, *_ = _fused_recurrent_momentum_delta_rule_fwd_op(
+        o, final_state_packed, *_ = call_contiguous_op(
+            _fused_recurrent_momentum_delta_rule_fwd_op,
             q, k, v, p, log_alpha, log_mu, beta, eta, float(scale), initial_S, initial_M,
             want_final_state, cu_seqlens, bool(use_qk_l2norm_in_kernel), bool(use_p_times_alpha),
             save_for_bwd,

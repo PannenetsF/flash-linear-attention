@@ -11,7 +11,7 @@ from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.momentum_delta_rule.naive import chunk_momentum_delta_rule_ref
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 class ChunkMomentumDeltaRuleFunction(torch.autograd.Function):
@@ -503,7 +503,8 @@ def chunk_momentum_delta_rule(q, k, v, log_alpha, log_mu, p=None, beta=None, eta
         )
         final_state = torch.stack([final_S, final_M], dim=0) if output_final_state else None
         return o, final_state
-    o, final_state, *_ = _chunk_momentum_delta_rule_fwd_op(
+    o, final_state, *_ = call_contiguous_op(
+        _chunk_momentum_delta_rule_fwd_op,
         q,
         k,
         v,

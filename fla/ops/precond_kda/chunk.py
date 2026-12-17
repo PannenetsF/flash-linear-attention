@@ -24,6 +24,7 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 from fla.utils.custom_op import (
+    call_contiguous_op,
     custom_op_ctx,
     empty_dummy,
     make_contiguous,
@@ -1598,7 +1599,8 @@ def chunk_precond_kda(
             return_intermediate_states,
         )
 
-    o, final_state, at, h, *_ = _chunk_precond_kda_fwd_op(
+    o, final_state, at, h, *_ = call_contiguous_op(
+        _chunk_precond_kda_fwd_op,
         q,
         k,
         v,

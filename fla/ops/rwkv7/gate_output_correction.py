@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
-from fla.utils.custom_op import custom_op_ctx
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx
 
 
 @triton.autotune(
@@ -361,4 +361,4 @@ def gate_output_correction(
     """
     if not torch.compiler.is_compiling():
         return GateOutputCorrectionFunction.apply(o, r, k, r_k, v, g)
-    return _gate_output_correction_fwd_op(o, r, k, r_k, v, g)
+    return call_contiguous_op(_gate_output_correction_fwd_op, o, r, k, r_k, v, g)

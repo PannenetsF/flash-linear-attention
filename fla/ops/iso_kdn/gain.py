@@ -12,7 +12,7 @@ import triton.language as tl
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 @triton.jit(do_not_specialize=['NR'])
@@ -848,7 +848,8 @@ def iso_kdn_gain(
             cu_seqlens,
             chunk_indices,
         )
-    beta, final_state, *_ = _iso_kdn_gain_fwd_op(
+    beta, final_state, *_ = call_contiguous_op(
+        _iso_kdn_gain_fwd_op,
         g,
         omega,
         r,

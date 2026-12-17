@@ -8,7 +8,7 @@
 import torch
 
 from fla.ops.utils.cumsum import chunk_global_cumsum
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 class StatefulNormalizeFunction(torch.autograd.Function):
@@ -311,7 +311,8 @@ def normalize_with_z_state(
     """
     if not torch.compiler.is_compiling():
         return StatefulNormalizeFunction.apply(o, q, k, scale, z_init, reverse, cu_seqlens)
-    o_out, z_state_out, _, _ = _stateful_normalize_fwd_op(
+    o_out, z_state_out, _, _ = call_contiguous_op(
+        _stateful_normalize_fwd_op,
         o,
         q,
         k,

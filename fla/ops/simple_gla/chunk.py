@@ -12,7 +12,7 @@ from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv, chunk_fwd_o
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 
 def chunk_simple_gla_fwd(
@@ -613,7 +613,8 @@ def chunk_simple_gla(
             cu_seqlens_cpu,
             chunk_size,
         )
-    o, final_state, _ = _chunk_simple_gla_fwd_op(
+    o, final_state, _ = call_contiguous_op(
+        _chunk_simple_gla_fwd_op,
         q,
         k,
         v,

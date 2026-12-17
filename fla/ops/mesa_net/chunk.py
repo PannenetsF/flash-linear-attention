@@ -17,7 +17,7 @@ from fla.ops.mesa_net.chunk_h_kv_intra_bwd import chunk_mesa_net_h_kv_bwd_intra_
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 def chunk_fwd_mesa_net_fwd(
@@ -834,7 +834,8 @@ def chunk_mesa_net(
             output_final_state,
             use_qk_l2norm_in_kernel,
         )
-    o, final_state_kk, final_state_kv, *_ = _chunk_mesa_net_fwd_op(
+    o, final_state_kk, final_state_kv, *_ = call_contiguous_op(
+        _chunk_mesa_net_fwd_op,
         q,
         k,
         v,

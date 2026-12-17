@@ -16,7 +16,7 @@ import triton.language as tl
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.utils import IS_AMD, IS_NPU, autotune_cache_kwargs, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -456,7 +456,7 @@ def token_shift(
     if not torch.compiler.is_compiling():
         y, cache_out = TokenShift.apply(x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu)
     else:
-        y, cache_out = _token_shift_fwd_op(x, cu_seqlens, cache, bool(output_cache), chunk_indices, cu_seqlens_cpu, 64)
+        y, cache_out = call_contiguous_op(_token_shift_fwd_op, x, cu_seqlens, cache, bool(output_cache), chunk_indices, cu_seqlens_cpu, 64)
     if output_cache:
         return y, cache_out
     return y

@@ -19,7 +19,7 @@ from fla.utils import (
     check_shared_mem,
     input_guard,
 )
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 
@@ -606,7 +606,8 @@ def chunk_iplr_delta_rule(
         )
     if chunk_size is None:
         chunk_size = 64
-    o, final_state = _chunk_iplr_delta_rule_fwd_op(
+    o, final_state = call_contiguous_op(
+        _chunk_iplr_delta_rule_fwd_op,
         q,
         k,
         v,

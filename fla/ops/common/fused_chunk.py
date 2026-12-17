@@ -20,7 +20,7 @@ from fla.utils import (
     check_shared_mem,
     input_guard,
 )
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
@@ -858,7 +858,8 @@ def fused_chunk(
             cu_seqlens,
         )
     chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
-    o, final_state, *_ = _fused_chunk_fwd_op(
+    o, final_state, *_ = call_contiguous_op(
+        _fused_chunk_fwd_op,
         q,
         k,
         v,
