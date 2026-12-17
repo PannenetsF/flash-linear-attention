@@ -337,7 +337,7 @@ def _chunk_gated_oja_rule_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         q, k, v, gv, beta, initial_state, cu_seqlens = map(
             make_contiguous,
             (q, k, v, gv, beta, initial_state, cu_seqlens),
@@ -459,9 +459,8 @@ def _chunk_gated_oja_rule_bwd_op(
     use_q_l2norm: bool,
     use_k_l2norm: bool,
     chunk_size: int,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         q, q_rstd, k, k_rstd, v, gv, beta, A, o, initial_state, do, dht, cu_seqlens = map(
             make_contiguous,
             (q, q_rstd, k, k_rstd, v, gv, beta, A, o, initial_state, do, dht, cu_seqlens),
@@ -515,7 +514,6 @@ def _chunk_gated_oja_rule_bwd_fake(
     use_q_l2norm: bool,
     use_k_l2norm: bool,
     chunk_size: int,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dh0 = (
         torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format)
@@ -548,7 +546,7 @@ def _chunk_gated_oja_rule_setup_context(ctx, inputs, output):
         use_k_l2norm,
         chunk_size,
         save_for_bwd,
-        meta_token,
+        _meta_token,
     ) = inputs
     o, final_state, gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd = output
     non_diff = [gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd]
@@ -569,7 +567,6 @@ def _chunk_gated_oja_rule_setup_context(ctx, inputs, output):
         initial_state,
         cu_seqlens,
         cu_seqlens_cpu,
-        meta_token,
     )
     ctx.scale = scale
     ctx.use_q_l2norm = use_q_l2norm
@@ -580,7 +577,7 @@ def _chunk_gated_oja_rule_setup_context(ctx, inputs, output):
 
 
 def _chunk_gated_oja_rule_backward(ctx, do, dht, *_unused):
-    q, q_rstd, k, k_rstd, v, gv, beta, A, o, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
+    q, q_rstd, k, k_rstd, v, gv, beta, A, o, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(o)
     dq, dk, dv, dg, db, dh0 = _chunk_gated_oja_rule_bwd_op(
@@ -602,7 +599,6 @@ def _chunk_gated_oja_rule_backward(ctx, do, dht, *_unused):
         ctx.use_q_l2norm,
         ctx.use_k_l2norm,
         ctx.chunk_size,
-        meta_token,
     )
     return (
         dq,

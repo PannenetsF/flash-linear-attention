@@ -621,7 +621,7 @@ def _chunk_precond_kda_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         (
             q,
             k,
@@ -909,7 +909,6 @@ def _chunk_precond_kda_bwd_op(
     eps: float,
     lower_bound: float | None,
     disable_recompute: bool,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -924,7 +923,7 @@ def _chunk_precond_kda_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         (
             q,
             q_rstd,
@@ -1121,7 +1120,6 @@ def _chunk_precond_kda_bwd_fake(
     eps: float,
     lower_bound: float | None,
     disable_recompute: bool,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1187,7 +1185,7 @@ def _chunk_precond_kda_setup_context(ctx, inputs, output):
         disable_recompute,
         return_intermediate_states,
         save_for_bwd,
-        meta_token,
+        _meta_token,
     ) = inputs
     (
         o,
@@ -1237,7 +1235,6 @@ def _chunk_precond_kda_setup_context(ctx, inputs, output):
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_indices,
-        meta_token,
     )
     ctx.scale = scale
     ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -1282,7 +1279,6 @@ def _chunk_precond_kda_backward(ctx, do, dht, dat, *_unused):
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_indices,
-        meta_token,
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
@@ -1324,7 +1320,6 @@ def _chunk_precond_kda_backward(ctx, do, dht, dat, *_unused):
         ctx.eps,
         ctx.lower_bound,
         ctx.disable_recompute,
-        meta_token,
     )
     return (
         dq,

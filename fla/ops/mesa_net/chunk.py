@@ -376,7 +376,7 @@ def _chunk_mesa_net_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         q, k, v, g, beta, lamb, cu_seqlens, h_kk_init, h_kv_init = map(
             make_contiguous,
             (q, k, v, g, beta, lamb, cu_seqlens, h_kk_init, h_kv_init),
@@ -502,7 +502,6 @@ def _chunk_mesa_net_bwd_op(
     use_qk_l2norm_in_kernel: bool,
     q_dtype: torch.dtype,
     k_dtype: torch.dtype,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -513,7 +512,7 @@ def _chunk_mesa_net_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, do, dh_kk_final, dh_kv_final, cu_seqlens = map(
             make_contiguous,
             (q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, do, dh_kk_final, dh_kv_final, cu_seqlens),
@@ -579,7 +578,6 @@ def _chunk_mesa_net_bwd_fake(
     use_qk_l2norm_in_kernel: bool,
     q_dtype: torch.dtype,
     k_dtype: torch.dtype,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -620,7 +618,7 @@ def _chunk_mesa_net_setup_context(ctx, inputs, output):
         output_final_state,
         use_qk_l2norm_in_kernel,
         save_for_bwd,
-        meta_token,
+        _meta_token,
     ) = inputs
     o, h_kk_final, h_kv_final, g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd = output
     non_diff = [g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd]
@@ -642,7 +640,6 @@ def _chunk_mesa_net_setup_context(ctx, inputs, output):
         q_star,
         cu_seqlens,
         cu_seqlens_cpu,
-        meta_token,
     )
     ctx.max_CG_iteration = max_CG_iteration
     ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -654,7 +651,7 @@ def _chunk_mesa_net_setup_context(ctx, inputs, output):
 
 
 def _chunk_mesa_net_backward(ctx, do, dh_kk_final, dh_kv_final, *_unused):
-    q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
+    q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v)
     dq, dk, dv, dg, dbeta, dlamb, dh0_kk, dh0_kv = _chunk_mesa_net_bwd_op(
@@ -678,7 +675,6 @@ def _chunk_mesa_net_backward(ctx, do, dh_kk_final, dh_kv_final, *_unused):
         ctx.use_qk_l2norm_in_kernel,
         ctx.q_dtype,
         ctx.k_dtype,
-        meta_token,
     )
     return (
         dq,

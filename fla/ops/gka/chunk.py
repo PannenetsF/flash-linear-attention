@@ -38,7 +38,7 @@ def _chunk_gka_solve_fwd_op(
     save_for_bwd: bool,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         q, k, gk, initial_state, cu_seqlens = make_contiguous(q, k, gk, initial_state, cu_seqlens)
         chunk_size = 64
         chunk_indices = None
@@ -109,9 +109,8 @@ def _chunk_gka_solve_bwd_op(
     num_iter: int,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(k, meta_token=meta_token):
+    with custom_op_ctx(k, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         k, x, fro, gk_cs, initial_state, dx, dht, cu_seqlens = make_contiguous(
             k, x, fro, gk_cs, initial_state, dx, dht, cu_seqlens,
         )
@@ -188,7 +187,7 @@ def _chunk_gka_solve_bwd_op(
 @_chunk_gka_solve_bwd_op.register_fake
 def _chunk_gka_solve_bwd_fake(
     k, x, fro, gk_cs, initial_state, dx, dht,
-    ridge_ratio, num_iter, cu_seqlens, cu_seqlens_cpu, meta_token=None,
+    ridge_ratio, num_iter, cu_seqlens, cu_seqlens_cpu,
 ):
     return (
         torch.empty_like(x, memory_format=torch.contiguous_format),
@@ -202,7 +201,7 @@ def _chunk_gka_solve_setup_context(ctx, inputs, output):
     (
         q, k, gk, ridge_ratio, num_iter, initial_state,
         output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd,
-        meta_token,
+        _meta_token,
     ) = inputs
     x, ht, fro, gk_cs = output
     ctx.set_materialize_grads(False)
@@ -213,7 +212,7 @@ def _chunk_gka_solve_setup_context(ctx, inputs, output):
     ctx.save_for_backward(
         k, x, fro,
         gk_cs if gk is not None else None,
-        initial_state, cu_seqlens, cu_seqlens_cpu, meta_token,
+        initial_state, cu_seqlens, cu_seqlens_cpu,
     )
     ctx.gk_dtype = gk.dtype if gk is not None else None
     ctx.ridge_ratio = ridge_ratio
@@ -223,14 +222,14 @@ def _chunk_gka_solve_setup_context(ctx, inputs, output):
 
 
 def _chunk_gka_solve_backward(ctx, dx, dht, *_unused):
-    k, x, fro, gk_cs, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
+    k, x, fro, gk_cs, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
     if dx is None:
         dx = torch.zeros_like(x)
     if not ctx.output_final_state:
         dht = None
     dq, dk, dgk, dh0 = _chunk_gka_solve_bwd_op(
         k, x, fro, gk_cs, initial_state, dx, dht,
-        ctx.ridge_ratio, ctx.num_iter, cu_seqlens, cu_seqlens_cpu, meta_token,
+        ctx.ridge_ratio, ctx.num_iter, cu_seqlens, cu_seqlens_cpu,
     )
     return (
         dq,

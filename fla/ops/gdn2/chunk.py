@@ -263,7 +263,7 @@ def _chunk_gdn2_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         if return_intermediate_states:
             assert torch.is_inference_mode_enabled(), 'return_intermediate_states is only allowed in inference mode'
         q, k, v, g, b, w, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices = map(
@@ -550,7 +550,6 @@ def _chunk_gdn2_bwd_op(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -562,7 +561,7 @@ def _chunk_gdn2_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         (
             q,
             q_rstd,
@@ -716,7 +715,6 @@ def _chunk_gdn2_bwd_fake(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -777,7 +775,7 @@ def _chunk_gdn2_setup_context(ctx, inputs, output):
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
         save_for_bwd,
-        meta_token,
+        _meta_token,
     ) = inputs
     (
         o,
@@ -844,7 +842,6 @@ def _chunk_gdn2_setup_context(ctx, inputs, output):
         chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
-        meta_token,
     )
     ctx.scale = scale
     ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -888,7 +885,6 @@ def _chunk_gdn2_backward(ctx, do, dht, *_unused):
         chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
-        meta_token,
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
@@ -930,7 +926,6 @@ def _chunk_gdn2_backward(ctx, do, dht, *_unused):
         ctx.cp_meta,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
-        meta_token,
     )
     return (
         dq,

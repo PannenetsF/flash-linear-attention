@@ -449,7 +449,7 @@ def _chunk_precond_gated_delta_rule_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         q, k, v, g_atk, g, beta_atk, beta, initial_state, initial_A_state, cu_seqlens, log_atk_scale = map(
             make_contiguous,
             (q, k, v, g_atk, g, beta_atk, beta, initial_state, initial_A_state, cu_seqlens, log_atk_scale),
@@ -594,7 +594,6 @@ def _chunk_precond_gated_delta_rule_bwd_op(
     transpose_state_layout: bool,
     x: float,
     eps: float,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -607,7 +606,7 @@ def _chunk_precond_gated_delta_rule_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         (
             q,
             q_rstd,
@@ -746,7 +745,6 @@ def _chunk_precond_gated_delta_rule_bwd_fake(
     transpose_state_layout: bool,
     x: float,
     eps: float,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -797,7 +795,7 @@ def _chunk_precond_gated_delta_rule_setup_context(ctx, inputs, output):
         eps,
         log_atk_scale,
         save_for_bwd,
-        meta_token,
+        _meta_token,
     ) = inputs
     o, h_final, at, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd = output
     non_diff = [g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd]
@@ -821,7 +819,6 @@ def _chunk_precond_gated_delta_rule_setup_context(ctx, inputs, output):
         log_atk_scale,
         cu_seqlens,
         cu_seqlens_cpu,
-        meta_token,
     )
     ctx.scale = scale
     ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -851,7 +848,6 @@ def _chunk_precond_gated_delta_rule_backward(ctx, do, dht, dat, *_unused):
         log_atk_scale,
         cu_seqlens,
         cu_seqlens_cpu,
-        meta_token,
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
@@ -879,7 +875,6 @@ def _chunk_precond_gated_delta_rule_backward(ctx, do, dht, dat, *_unused):
         ctx.transpose_state_layout,
         ctx.x,
         ctx.eps,
-        meta_token,
     )
     return (
         dq,

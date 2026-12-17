@@ -461,7 +461,7 @@ def _chunk_iplr_delta_rule_fwd_op(
     chunk_size: int,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         q, k, v, a, b, initial_state, cu_seqlens = map(
             make_contiguous,
             (q, k, v, a, b, initial_state, cu_seqlens),

@@ -604,7 +604,7 @@ def _iso_kdn_gain_fwd_op(
     save_for_bwd: bool,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(g, meta_token=meta_token):
+    with custom_op_ctx(g, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         g, omega, r, initial_state, cu_seqlens = map(
             make_contiguous,
             (g, omega, r, initial_state, cu_seqlens),
@@ -676,9 +676,8 @@ def _iso_kdn_gain_bwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     s: float,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(g, meta_token=meta_token):
+    with custom_op_ctx(g, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         g, a, omega, r, p, initial_state, final_state, dbeta, dht, cu_seqlens = map(
             make_contiguous,
             (g, a, omega, r, p, initial_state, final_state, dbeta, dht, cu_seqlens),
@@ -720,14 +719,13 @@ def _iso_kdn_gain_bwd_fake(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     s: float,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(g, torch.float32)
     return torch.empty_like(g, memory_format=torch.contiguous_format), torch.empty_like(omega, memory_format=torch.contiguous_format), torch.empty_like(r, memory_format=torch.contiguous_format), dh0
 
 
 def _iso_kdn_gain_setup_context(ctx, inputs, output):
-    g, omega, r, s, initial_state, output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd, meta_token = inputs
+    g, omega, r, s, initial_state, output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd, _meta_token = inputs
     beta, final_state, a, p = output
     non_diff = [a, p]
     if not output_final_state:
@@ -744,14 +742,13 @@ def _iso_kdn_gain_setup_context(ctx, inputs, output):
         final_state if output_final_state else None,
         cu_seqlens,
         cu_seqlens_cpu,
-        meta_token,
     )
     ctx.s = s
     ctx.has_initial_state = initial_state is not None
 
 
 def _iso_kdn_gain_backward(ctx, dbeta, dht, *_unused):
-    g, a, omega, r, p, initial_state, final_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
+    g, a, omega, r, p, initial_state, final_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
     if dbeta is None:
         dbeta = torch.zeros_like(a)
     dg, domega, dr, dh0 = _iso_kdn_gain_bwd_op(
@@ -767,7 +764,6 @@ def _iso_kdn_gain_backward(ctx, dbeta, dht, *_unused):
         cu_seqlens,
         cu_seqlens_cpu,
         ctx.s,
-        meta_token,
     )
     return dg, domega, dr, None, (dh0 if ctx.has_initial_state else None), None, None, None, None, None
 

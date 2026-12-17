@@ -253,7 +253,7 @@ def _chunk_gated_delta_rule_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         q, k, v, g, beta, initial_state, cu_seqlens, chunk_indices, A_log, dt_bias = map(
             make_contiguous,
             (q, k, v, g, beta, initial_state, cu_seqlens, chunk_indices, A_log, dt_bias),
@@ -499,7 +499,6 @@ def _chunk_gated_delta_rule_bwd_op(
     cp_post_num_ranks_dev: torch.Tensor | None,
     chunk_size: int,
     use_graph: bool,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -512,7 +511,7 @@ def _chunk_gated_delta_rule_bwd_op(
 ]:
     if use_graph:
         raise NotImplementedError('GDN graph mode supports the forward pass only.')
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         (
             q,
             q_rstd,
@@ -640,7 +639,6 @@ def _chunk_gated_delta_rule_bwd_fake(
     cp_post_num_ranks_dev: torch.Tensor | None,
     chunk_size: int,
     use_graph: bool,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -702,7 +700,7 @@ def _chunk_gated_delta_rule_setup_context(ctx, inputs, output):
         disable_recompute,
         use_graph,
         save_for_bwd,
-        meta_token,
+        _meta_token,
     ) = inputs
     (
         o,
@@ -758,7 +756,6 @@ def _chunk_gated_delta_rule_setup_context(ctx, inputs, output):
         chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
-        meta_token,
     )
     ctx.scale = scale
     ctx.state_v_first = state_v_first
@@ -799,7 +796,6 @@ def _chunk_gated_delta_rule_backward(ctx, do, dht, *_unused):
         chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
-        meta_token,
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
@@ -837,7 +833,6 @@ def _chunk_gated_delta_rule_backward(ctx, do, dht, *_unused):
         cp_post_num_ranks_dev,
         ctx.chunk_size,
         ctx.use_graph,
-        meta_token,
     )
     return (
         dq,

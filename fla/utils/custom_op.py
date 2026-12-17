@@ -11,44 +11,245 @@ from __future__ import annotations
 
 import contextlib
 import sys
+import threading
 import weakref
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from typing import Any
 
 import torch
 
-from fla.utils.decorators import _enter_op_cache
+from fla.utils.decorators import _cpu_int_tensor_snapshot, _enter_op_cache, _is_fake_tensor
 from fla.utils.env import FLA_DISABLE_TENSOR_CACHE, FLA_TENSOR_CACHE_SIZE
 from fla.utils.hardware import custom_device_ctx
 
 # Fallback registry for non-c10d mock ProcessGroup objects used in unit tests.
 _MOCK_PG_REGISTRY: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
 
+_VARLEN_CACHE_LOCK = threading.Lock()
+
 # SSA-scoped metadata cache store keyed by `id(meta_token)` and guarded by
 # weakrefs so entries are reclaimed automatically as soon as `meta_token` dies.
+# Used on CUDA paths where no `cu_seqlens_cpu` mirror is supplied.
 _OP_CACHE_STORE: dict[int, tuple[weakref.ReferenceType[torch.Tensor], dict[Any, Any]]] = {}
+
+# Content-verified caches for CPU `cu_seqlens` and CUDA `cu_seqlens` paired with
+# `cu_seqlens_cpu`:
+# - `_CPU_VARLEN_CACHE`: recent bounded LRU (`<= FLA_TENSOR_CACHE_SIZE`), holds no
+#   references to input tensors so short-lived contiguous temps still share across
+#   stacked inference layers and separately compiled blocks.
+# - `_CPU_VARLEN_LIVE`: weakref-tracked entries for currently live `cu_seqlens`
+#   tensors (e.g. > FLA_TENSOR_CACHE_SIZE in-flight microbatches saved for backward
+#   in gradient accumulation / pipeline parallelism); evicted immediately via
+#   `weakref.finalize` as soon as the owning `cu_seqlens` tensors are freed.
+_CPU_VARLEN_CACHE: OrderedDict[tuple[Any, ...], dict[Any, Any]] = OrderedDict()
+_CPU_VARLEN_LIVE: dict[tuple[Any, ...], tuple[dict[Any, Any], dict[int, weakref.ReferenceType[torch.Tensor]]]] = {}
+
+# Backward-only cache for CUDA `cu_seqlens` without `cu_seqlens_cpu`, populated
+# by forward and read exclusively by `for_backward=True` so backward hits its
+# paired forward's cache without saving `meta_token` in `ctx.save_for_backward`
+# (preventing AOTAutograd donated buffers on implicit-index varlen ops).
+_BWD_CU_CACHE: OrderedDict[tuple[Any, ...], tuple[weakref.ReferenceType[torch.Tensor], dict[Any, Any]]] = OrderedDict()
+
+
+def _tensor_cache_max_size() -> int:
+    utils_module = sys.modules.get('fla.utils')
+    if getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE):
+        return 0
+    return max(0, int(getattr(utils_module, 'FLA_TENSOR_CACHE_SIZE', FLA_TENSOR_CACHE_SIZE)))
 
 
 def _evict_op_cache(tid: int, expected_ref: weakref.ReferenceType[torch.Tensor]) -> None:
-    entry = _OP_CACHE_STORE.get(tid)
-    if entry is not None and entry[0] is expected_ref:
-        _OP_CACHE_STORE.pop(tid, None)
+    with _VARLEN_CACHE_LOCK:
+        entry = _OP_CACHE_STORE.get(tid)
+        if entry is not None and entry[0] is expected_ref:
+            _OP_CACHE_STORE.pop(tid, None)
 
 
 def _bind_op_cache(token: torch.Tensor, op_cache: dict[Any, Any]) -> None:
     tid = id(token)
     ref = weakref.ref(token)
-    _OP_CACHE_STORE[tid] = (ref, op_cache)
+    with _VARLEN_CACHE_LOCK:
+        _OP_CACHE_STORE[tid] = (ref, op_cache)
     weakref.finalize(token, _evict_op_cache, tid, ref)
 
 
 def _lookup_op_cache(token: torch.Tensor | None) -> dict[Any, Any] | None:
-    if token is None:
+    if token is None or _tensor_cache_max_size() <= 0:
         return None
-    entry = _OP_CACHE_STORE.get(id(token))
-    if entry is not None and entry[0]() is token:
-        return entry[1]
+    with _VARLEN_CACHE_LOCK:
+        entry = _OP_CACHE_STORE.get(id(token))
+        if entry is not None and entry[0]() is token:
+            return entry[1]
     return None
+
+
+def _cpu_varlen_key(
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: torch.Tensor | None,
+) -> tuple[Any, ...] | None:
+    if cu_seqlens.device.type == 'cpu':
+        snap = _cpu_int_tensor_snapshot(cu_seqlens)
+        if snap is None:
+            return None
+        if cu_seqlens_cpu is not None and cu_seqlens_cpu is not cu_seqlens:
+            cpu_snap = _cpu_int_tensor_snapshot(cu_seqlens_cpu)
+            if cpu_snap is None:
+                return None
+            return (
+                cu_seqlens.device,
+                cu_seqlens.dtype,
+                tuple(cu_seqlens.shape),
+                snap,
+                cu_seqlens_cpu.dtype,
+                tuple(cu_seqlens_cpu.shape),
+                cpu_snap,
+            )
+        return (cu_seqlens.device, cu_seqlens.dtype, tuple(cu_seqlens.shape), snap)
+    if cu_seqlens_cpu is not None:
+        cpu_snap = _cpu_int_tensor_snapshot(cu_seqlens_cpu)
+        if cpu_snap is None:
+            return None
+        return (
+            cu_seqlens.device,
+            cu_seqlens.dtype,
+            tuple(cu_seqlens.shape),
+            cu_seqlens_cpu.dtype,
+            tuple(cu_seqlens_cpu.shape),
+            cpu_snap,
+        )
+    return None
+
+
+def _release_cpu_varlen_live(
+    key: tuple[Any, ...],
+    expected_cache: dict[Any, Any],
+    owner_id: int,
+    expected_ref: weakref.ReferenceType[torch.Tensor],
+) -> None:
+    with _VARLEN_CACHE_LOCK:
+        entry = _CPU_VARLEN_LIVE.get(key)
+        if entry is None or entry[0] is not expected_cache:
+            return
+        owners = entry[1]
+        if owners.get(owner_id) is expected_ref:
+            owners.pop(owner_id, None)
+        if not owners:
+            _CPU_VARLEN_LIVE.pop(key, None)
+
+
+def _get_cpu_varlen_cache(
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: torch.Tensor | None,
+) -> dict[Any, Any] | None:
+    max_size = _tensor_cache_max_size()
+    if max_size <= 0:
+        return None
+    key = _cpu_varlen_key(cu_seqlens, cu_seqlens_cpu)
+    if key is None:
+        return None
+    owner_id = id(cu_seqlens)
+    new_ref: weakref.ReferenceType[torch.Tensor] | None = None
+    with _VARLEN_CACHE_LOCK:
+        cache = _CPU_VARLEN_CACHE.get(key)
+        live_entry = _CPU_VARLEN_LIVE.get(key)
+        if cache is None:
+            cache = live_entry[0] if live_entry is not None else {}
+            _CPU_VARLEN_CACHE[key] = cache
+        else:
+            _CPU_VARLEN_CACHE.move_to_end(key)
+        while len(_CPU_VARLEN_CACHE) > max_size:
+            _CPU_VARLEN_CACHE.popitem(last=False)
+
+        if live_entry is None or live_entry[0] is not cache:
+            owners: dict[int, weakref.ReferenceType[torch.Tensor]] = {}
+            _CPU_VARLEN_LIVE[key] = (cache, owners)
+        else:
+            owners = live_entry[1]
+        existing_ref = owners.get(owner_id)
+        if existing_ref is None or existing_ref() is not cu_seqlens:
+            try:
+                new_ref = weakref.ref(cu_seqlens)
+            except TypeError:
+                new_ref = None
+            if new_ref is not None:
+                owners[owner_id] = new_ref
+    if new_ref is not None:
+        weakref.finalize(cu_seqlens, _release_cpu_varlen_live, key, cache, owner_id, new_ref)
+    return cache
+
+
+def _cu_storage_key(cu: torch.Tensor) -> tuple[Any, ...] | None:
+    if (
+        cu.is_inference()
+        or _is_fake_tensor(cu)
+        or cu.layout != torch.strided
+        or cu.device.type == 'meta'
+    ):
+        return None
+    try:
+        storage = cu.untyped_storage()
+    except (RuntimeError, NotImplementedError):
+        return None
+    return (
+        id(storage),
+        storage._cdata,
+        storage.data_ptr(),
+        cu.device,
+        cu.dtype,
+        tuple(cu.shape),
+        tuple(cu.stride()),
+        cu.storage_offset(),
+        cu._version,
+    )
+
+
+def _evict_bwd_cu_cache(
+    key: tuple[Any, ...],
+    expected_ref: weakref.ReferenceType[torch.Tensor],
+) -> None:
+    with _VARLEN_CACHE_LOCK:
+        entry = _BWD_CU_CACHE.get(key)
+        if entry is not None and entry[0] is expected_ref:
+            _BWD_CU_CACHE.pop(key, None)
+
+
+def _publish_bwd_cu_cache(cu: torch.Tensor, op_cache: dict[Any, Any]) -> None:
+    max_size = _tensor_cache_max_size()
+    if max_size <= 0 or not op_cache:
+        return
+    key = _cu_storage_key(cu)
+    if key is None:
+        return
+    try:
+        ref = weakref.ref(cu)
+    except TypeError:
+        return
+    bwd_limit = max(64, max_size * 16)
+    with _VARLEN_CACHE_LOCK:
+        _BWD_CU_CACHE[key] = (ref, op_cache)
+        _BWD_CU_CACHE.move_to_end(key)
+        while len(_BWD_CU_CACHE) > bwd_limit:
+            _BWD_CU_CACHE.popitem(last=False)
+    weakref.finalize(cu, _evict_bwd_cu_cache, key, ref)
+
+
+def _lookup_bwd_cu_cache(cu: torch.Tensor) -> dict[Any, Any] | None:
+    if _tensor_cache_max_size() <= 0:
+        return None
+    key = _cu_storage_key(cu)
+    if key is None:
+        return None
+    with _VARLEN_CACHE_LOCK:
+        entry = _BWD_CU_CACHE.get(key)
+        if entry is None:
+            return None
+        ref, op_cache = entry
+        if ref() is not None:
+            _BWD_CU_CACHE.move_to_end(key)
+            return op_cache
+        _BWD_CU_CACHE.pop(key, None)
+        return None
 
 
 @torch.library.custom_op("fla::varlen_meta_token", mutates_args=())
@@ -57,12 +258,7 @@ def _varlen_meta_token_op(
     cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor:
     token = empty_dummy(cu_seqlens, dtype=torch.int8)
-    utils_module = sys.modules.get('fla.utils')
-    disabled = (
-        getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE)
-        or getattr(utils_module, 'FLA_TENSOR_CACHE_SIZE', FLA_TENSOR_CACHE_SIZE) <= 0
-    )
-    if not disabled:
+    if _tensor_cache_max_size() > 0:
         _bind_op_cache(token, {})
     return token
 
@@ -79,18 +275,21 @@ def varlen_meta_token(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Return a 0-byte token scoping `@tensor_cache` to this SSA `cu_seqlens` value.
+    """Return a 0-byte SSA token for device-only `cu_seqlens`, or `None` otherwise.
 
-    Returns `None` on dense paths (`cu_seqlens is None`) so dense compiled graphs
-    never introduce extra saved-tensor intermediates (preserving AOTAutograd's
-    empty donated-buffer set for `retain_graph=True` switching). On varlen paths,
-    FX CSE merges calls with the same SSA `cu_seqlens` across stacked layers
-    (1 forward build + 0 backward rebuilds) while distinct SSA intermediates keep
-    separate tokens, preventing Inductor buffer-reuse aliasing.
+    Returns `None` on dense paths (`cu_seqlens is None`) and whenever `cu_seqlens`
+    is on CPU or paired with `cu_seqlens_cpu` (where `custom_op_ctx` uses the
+    zero-sync, content-verified `_CPU_VARLEN_CACHE` across stacked training
+    layers, inference layers, and separately compiled blocks with zero extra
+    graph nodes). On device-only varlen paths without `cu_seqlens_cpu`, emits
+    `fla::varlen_meta_token` so FX CSE merges stacked forward layers while
+    distinct SSA intermediates keep separate tokens (preventing Inductor
+    buffer-reuse aliasing). Tokens are never saved in `ctx.save_for_backward`,
+    so AOTAutograd never adds donated buffers.
     """
-    if cu_seqlens is None:
+    if cu_seqlens is None or cu_seqlens.device.type == 'cpu' or cu_seqlens_cpu is not None:
         return None
-    return _varlen_meta_token_op(make_contiguous(cu_seqlens), make_contiguous(cu_seqlens_cpu))
+    return _varlen_meta_token_op(make_contiguous(cu_seqlens), None)
 
 
 def pack_process_group(group: Any) -> str | None:
@@ -224,32 +423,57 @@ def custom_op_ctx(
     *,
     disable_autocast: bool = True,
     meta_token: torch.Tensor | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+    for_backward: bool = False,
 ) -> Iterator[None]:
     """Enter the input tensor's device context, optionally disabling autocast, and
-    scope `@tensor_cache` lookups to this custom_op invocation (or to the shared
-    SSA cache bound to `meta_token` from `varlen_meta_token`).
+    scope `@tensor_cache` lookups to a safe varlen metadata cache.
 
     Mirrors the runtime behavior of `@input_guard` + `@autocast_custom_fwd` /
     `@autocast_custom_bwd` inside `torch.library.custom_op` implementations.
 
-    Scoping `@tensor_cache` per invocation isolates compiled custom_op calls from
-    Inductor buffer reuse (where consecutive ops can receive the same Python tensor
-    wrapper and storage at `_version == 0` with overwritten bytes). When a varlen
-    wrapper passes a `meta_token` created by `varlen_meta_token(cu_seqlens, ...)`,
-    stacked layers sharing the same SSA `cu_seqlens` and their paired backward ops
-    all reuse the same metadata cache, which is reclaimed automatically when the
-    token is garbage collected.
+    When `cu_seqlens` is on CPU or paired with `cu_seqlens_cpu`, metadata is
+    shared across stacked training layers, forward-only inference layers, and
+    separately compiled blocks via a content-verified bounded LRU cache
+    (`_CPU_VARLEN_CACHE`, zero device sync, immune to Inductor buffer reuse and
+    in-place mutation). When `cu_seqlens` is device-only without `cu_seqlens_cpu`,
+    forward ops use the SSA-scoped `meta_token` cache and publish it to the
+    backward-only `_BWD_CU_CACHE` so backward ops reuse it without saving
+    `meta_token` in `ctx.save_for_backward` (keeping AOTAutograd's donated-buffer
+    set untouched for `retain_graph=True` switching). Dense ops receive a fresh
+    per-invocation cache isolated from Inductor buffer reuse.
     """
     with contextlib.ExitStack() as stack:
         stack.enter_context(custom_device_ctx(ref.device.index))
         device_type = ref.device.type
         if disable_autocast and device_type != 'meta':
             stack.enter_context(torch.amp.autocast(device_type=device_type, enabled=False))
-        op_cache = _lookup_op_cache(meta_token)
+
+        op_cache: dict[Any, Any] | None = None
+        verified_cu: torch.Tensor | None = None
+        publish_cu: torch.Tensor | None = None
+
+        if cu_seqlens is not None:
+            op_cache = _get_cpu_varlen_cache(cu_seqlens, cu_seqlens_cpu)
+            if op_cache is not None:
+                verified_cu = cu_seqlens
+            elif for_backward:
+                op_cache = _lookup_bwd_cu_cache(cu_seqlens)
+            else:
+                op_cache = _lookup_op_cache(meta_token)
+                publish_cu = cu_seqlens
+        elif meta_token is not None:
+            op_cache = _lookup_op_cache(meta_token)
+
         if op_cache is None:
             op_cache = {}
-        stack.enter_context(_enter_op_cache(op_cache))
-        yield
+        stack.enter_context(_enter_op_cache(op_cache, verified_cu=verified_cu))
+        try:
+            yield
+        finally:
+            if publish_cu is not None and op_cache:
+                _publish_bwd_cu_cache(publish_cu, op_cache)
 
 
 def register_effectful_op(op: Any) -> None:

@@ -31,19 +31,49 @@ _OP_CACHE_LOCAL = threading.local()
 
 
 @contextlib.contextmanager
-def _enter_op_cache(op_cache: dict[Any, Any]):
+def _enter_op_cache(
+    op_cache: dict[Any, Any],
+    *,
+    verified_cu: torch.Tensor | None = None,
+):
     """Bind an invocation-scoped metadata cache for `@tensor_cache` on the current thread."""
     global _ACTIVE_OP_CACHE_DEPTH
-    prev = getattr(_OP_CACHE_LOCAL, 'cache', None)
+    prev_cache = getattr(_OP_CACHE_LOCAL, 'cache', None)
+    prev_cu = getattr(_OP_CACHE_LOCAL, 'verified_cu', None)
     _OP_CACHE_LOCAL.cache = op_cache
+    _OP_CACHE_LOCAL.verified_cu = verified_cu
     with _OP_CACHE_LOCK:
         _ACTIVE_OP_CACHE_DEPTH += 1
     try:
         yield op_cache
     finally:
-        _OP_CACHE_LOCAL.cache = prev
+        _OP_CACHE_LOCAL.cache = prev_cache
+        _OP_CACHE_LOCAL.verified_cu = prev_cu
         with _OP_CACHE_LOCK:
             _ACTIVE_OP_CACHE_DEPTH -= 1
+
+
+def _cpu_int_tensor_snapshot(t: torch.Tensor) -> tuple[int, ...] | bytes | None:
+    """Return an immutable content snapshot for small strided CPU non-float tensors.
+
+    Zero device sync: only inspects CPU tensors. Returns `None` for non-CPU,
+    floating-point, complex, fake, or oversized tensors.
+    """
+    if (
+        t.device.type != 'cpu'
+        or t.is_floating_point()
+        or t.is_complex()
+        or _is_fake_tensor(t)
+        or t.layout != torch.strided
+        or t.numel() > 65536
+    ):
+        return None
+    if t.numel() <= 32:
+        return tuple(t.detach().reshape(-1).tolist())
+    try:
+        return t.detach().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+    except (ImportError, RuntimeError):
+        return tuple(t.detach().reshape(-1).tolist())
 
 
 class _SelfResultRef:
@@ -118,13 +148,14 @@ def _op_cache_call(
         bound_obj.apply_defaults()
         bound = tuple(bound_obj.arguments.values())
 
-    tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
+    verified_cu = getattr(_OP_CACHE_LOCAL, 'verified_cu', None)
+    all_tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
+    storage_tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
     key_parts: list[Any] = [fn]
     for idx, arg in enumerate(bound):
         if isinstance(arg, torch.Tensor):
             if (
-                arg.is_inference()
-                or _is_fake_tensor(arg)
+                _is_fake_tensor(arg)
                 or arg.layout != torch.strided
                 or arg.device.type == 'meta'
             ):
@@ -133,18 +164,27 @@ def _op_cache_call(
                 storage = arg.untyped_storage()
             except (RuntimeError, NotImplementedError):
                 return fn(*args, **kwargs)
-            tensors.append((idx, arg, storage))
-            key_parts.append((
-                "T",
-                id(storage),
-                storage._cdata,
-                storage.data_ptr(),
-                arg.device,
-                arg.dtype,
-                tuple(arg.shape),
-                tuple(arg.stride()),
-                arg.storage_offset(),
-            ))
+            all_tensors.append((idx, arg, storage))
+            cpu_snap = _cpu_int_tensor_snapshot(arg)
+            if cpu_snap is not None:
+                key_parts.append(("C", arg.dtype, tuple(arg.shape), cpu_snap))
+            elif verified_cu is not None and arg is verified_cu:
+                key_parts.append(("CU", arg.device, arg.dtype, tuple(arg.shape)))
+            else:
+                if arg.is_inference():
+                    return fn(*args, **kwargs)
+                storage_tensors.append((idx, arg, storage))
+                key_parts.append((
+                    "T",
+                    id(storage),
+                    storage._cdata,
+                    storage.data_ptr(),
+                    arg.device,
+                    arg.dtype,
+                    tuple(arg.shape),
+                    tuple(arg.stride()),
+                    arg.storage_offset(),
+                ))
         else:
             try:
                 hash(arg)
@@ -152,17 +192,17 @@ def _op_cache_call(
                 return fn(*args, **kwargs)
             key_parts.append(("V", type(arg), arg))
 
-    if not tensors:
+    if not all_tensors:
         return fn(*args, **kwargs)
 
     key = tuple(key_parts)
-    versions = tuple(t._version for _, t, _ in tensors)
+    versions = tuple(t._version for _, t, _ in storage_tensors)
 
     entry = op_cache.get(key)
     if entry is not None:
         refs, cached_versions, cached_result = entry
         if cached_versions == versions and all(
-            ref() is s for ref, (_, _, s) in zip(refs, tensors, strict=True)
+            ref() is s for ref, (_, _, s) in zip(refs, storage_tensors, strict=True)
         ):
             if isinstance(cached_result, _SelfResultRef):
                 return bound[cached_result.index]
@@ -170,8 +210,9 @@ def _op_cache_call(
 
     result = fn(*args, **kwargs)
 
+    all_storage_ids = {id(s) for _, _, s in all_tensors}
     unique_storages: dict[int, torch.UntypedStorage] = {}
-    for _, _, s in tensors:
+    for _, _, s in storage_tensors:
         unique_storages.setdefault(id(s), s)
     try:
         unique_refs = {sid: weakref.ref(s) for sid, s in unique_storages.items()}
@@ -179,15 +220,15 @@ def _op_cache_call(
         return result
 
     stored_result: Any = result
-    for idx, t, _ in tensors:
+    for idx, t, _ in all_tensors:
         if result is t:
             stored_result = _SelfResultRef(idx)
             break
     else:
-        if _aliases_any_storage(stored_result, set(unique_storages)):
+        if _aliases_any_storage(stored_result, all_storage_ids):
             return result
 
-    refs = tuple(unique_refs[id(s)] for _, _, s in tensors)
+    refs = tuple(unique_refs[id(s)] for _, _, s in storage_tensors)
     op_cache[key] = (refs, versions, stored_result)
     return result
 

@@ -1738,7 +1738,7 @@ def _chunk_cyfa_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         (
             q_input, k_input, v, g, delta, beta, readout_table,
             q_norm_weight, k_norm_weight, initial_k, initial_v, initial_lambda, cu_seqlens,
@@ -1903,7 +1903,6 @@ def _chunk_cyfa_bwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     needs_readout_grad: bool,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1918,7 +1917,7 @@ def _chunk_cyfa_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q_saved, meta_token=meta_token):
+    with custom_op_ctx(q_saved, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         (
             q_saved, k_saved, v, q_norm_weight, k_norm_weight, delta, beta, g,
             lambdas, readout_table, raw_logits, weights,
@@ -2098,7 +2097,7 @@ def _chunk_cyfa_bwd_fake(
     lambdas, readout_table, raw_logits, weights,
     initial_k, initial_v, initial_lambda, q_rstd, k_rstd,
     do, dhkt, dhvt, dlt, q_norm_eps, k_norm_eps, scale,
-    cu_seqlens, cu_seqlens_cpu, needs_readout_grad, meta_token=None,
+    cu_seqlens, cu_seqlens_cpu, needs_readout_grad,
 ):
     return (
         torch.empty_like(q_saved, memory_format=torch.contiguous_format),
@@ -2122,7 +2121,7 @@ def _chunk_cyfa_setup_context(ctx, inputs, output):
         q_norm_weight, k_norm_weight, q_norm_eps, k_norm_eps, scale,
         initial_k, initial_v, initial_lambda, output_final_state,
         cu_seqlens, cu_seqlens_cpu, checkpoint_level, save_for_bwd,
-        meta_token,
+        _meta_token,
     ) = inputs
     out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd = output
     ctx.set_materialize_grads(False)
@@ -2136,7 +2135,7 @@ def _chunk_cyfa_setup_context(ctx, inputs, output):
         g_cs, lambdas, readout_table,
         raw_logits if has_raw_logits else None,
         weights, initial_k, initial_v, initial_lambda,
-        q_rstd, k_rstd, cu_seqlens, cu_seqlens_cpu, meta_token,
+        q_rstd, k_rstd, cu_seqlens, cu_seqlens_cpu,
     )
     ctx.g_dtype = g.dtype
     ctx.q_norm_eps = float(q_norm_eps)
@@ -2153,7 +2152,7 @@ def _chunk_cyfa_backward(ctx, do, dhkt, dhvt, dlt, *_unused):
         q_saved, k_saved, v, q_norm_weight, k_norm_weight, delta, beta,
         g_cs, lambdas, readout_table, raw_logits, weights,
         initial_k, initial_v, initial_lambda,
-        q_rstd, k_rstd, cu_seqlens, cu_seqlens_cpu, meta_token,
+        q_rstd, k_rstd, cu_seqlens, cu_seqlens_cpu,
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q_saved.dtype)
@@ -2171,7 +2170,7 @@ def _chunk_cyfa_backward(ctx, do, dhkt, dhvt, dlt, *_unused):
         initial_k, initial_v, initial_lambda, q_rstd, k_rstd,
         do, dhkt, dhvt, dlt,
         ctx.q_norm_eps, ctx.k_norm_eps, ctx.scale,
-        cu_seqlens, cu_seqlens_cpu, needs_readout_grad, meta_token,
+        cu_seqlens, cu_seqlens_cpu, needs_readout_grad,
     )
     return (
         dq,

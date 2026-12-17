@@ -314,8 +314,10 @@ def _chunk_kda_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         q, k, v, g, beta, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices = map(
             make_contiguous,
             (q, k, v, g, beta, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices),
@@ -403,6 +405,9 @@ def _chunk_kda_fwd_op(
             qg_out = empty_dummy(q)
             kg_out = empty_dummy(k)
             v_new_out = empty_dummy(v)
+        save_static_schedule = save_for_bwd and not return_intermediate_states and use_graph and cu_seqlens is not None
+        static_chunk_indices_out = chunk_indices_eff if save_static_schedule else empty_dummy(q, torch.long)
+        static_chunk_offsets_out = chunk_offsets if save_static_schedule else empty_dummy(q, torch.long)
         return (
             o,
             final_state_out,
@@ -421,6 +426,8 @@ def _chunk_kda_fwd_op(
             qg_out,
             kg_out,
             v_new_out,
+            static_chunk_indices_out,
+            static_chunk_offsets_out,
         )
 
 
@@ -458,6 +465,8 @@ def _chunk_kda_fwd_fake(
     save_for_bwd: bool,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -544,6 +553,14 @@ def _chunk_kda_fwd_fake(
         qg = empty_dummy(q)
         kg = empty_dummy(k)
         v_new = empty_dummy(v)
+    if save_for_bwd and not return_intermediate_states and use_graph and cu_seqlens is not None:
+        n_seqs = max_num_seqs if max_num_seqs is not None else cu_seqlens.shape[0] - 1
+        nt_max = (T + chunk_size - 1) // chunk_size + n_seqs - 1
+        static_chunk_indices = cu_seqlens.new_empty(nt_max, 2)
+        static_chunk_offsets = cu_seqlens.new_empty(cu_seqlens.shape[0])
+    else:
+        static_chunk_indices = empty_dummy(q, torch.long)
+        static_chunk_offsets = empty_dummy(q, torch.long)
     return (
         o,
         final_state,
@@ -562,6 +579,8 @@ def _chunk_kda_fwd_fake(
         qg,
         kg,
         v_new,
+        static_chunk_indices,
+        static_chunk_offsets,
     )
 
 
@@ -608,7 +627,7 @@ def _chunk_kda_bwd_op(
     cp_post_num_ranks_dev: torch.Tensor | None,
     use_graph: bool,
     max_num_seqs: int | None,
-    meta_token: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -619,7 +638,7 @@ def _chunk_kda_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         (
             q,
             q_rstd,
@@ -645,6 +664,7 @@ def _chunk_kda_bwd_op(
             dht,
             cu_seqlens,
             chunk_indices,
+            chunk_offsets,
         ) = map(
             make_contiguous,
             (
@@ -672,14 +692,18 @@ def _chunk_kda_bwd_op(
                 dht,
                 cu_seqlens,
                 chunk_indices,
+                chunk_offsets,
             ),
         )
         cp_context = unpack_cp_context(
             cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
         )
-        chunk_indices_eff, chunk_offsets = _prepare_kda_chunk_indices(
-            q.shape[1], cu_seqlens, cu_seqlens_cpu, chunk_size, use_graph, max_num_seqs, chunk_indices,
-        )
+        if use_graph and cu_seqlens is not None and chunk_indices is not None and chunk_offsets is not None:
+            chunk_indices_eff, chunk_offsets_eff = chunk_indices, chunk_offsets
+        else:
+            chunk_indices_eff, chunk_offsets_eff = _prepare_kda_chunk_indices(
+                q.shape[1], cu_seqlens, cu_seqlens_cpu, chunk_size, use_graph, max_num_seqs, chunk_indices,
+            )
         if not use_graph:
             h = unpad_varlen_h(h, chunk_indices_eff)
         dq, dk, dv, db, dg, dh0, dA, dbias = chunk_kda_bwd(
@@ -712,7 +736,7 @@ def _chunk_kda_bwd_op(
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices_eff,
-            chunk_offsets=chunk_offsets,
+            chunk_offsets=chunk_offsets_eff,
             chunk_size=chunk_size,
             cp_context=cp_context,
             use_graph=use_graph,
@@ -780,7 +804,7 @@ def _chunk_kda_bwd_fake(
     cp_post_num_ranks_dev: torch.Tensor | None,
     use_graph: bool,
     max_num_seqs: int | None,
-    meta_token: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -842,7 +866,7 @@ def _chunk_kda_setup_context(ctx, inputs, output):
         use_graph,
         max_num_seqs,
         save_for_bwd,
-        meta_token,
+        _meta_token,
     ) = inputs
     (
         o,
@@ -862,6 +886,8 @@ def _chunk_kda_setup_context(ctx, inputs, output):
         qg,
         kg,
         v_new,
+        static_chunk_indices,
+        static_chunk_offsets,
     ) = output
     non_diff = [
         h,
@@ -879,12 +905,15 @@ def _chunk_kda_setup_context(ctx, inputs, output):
         qg,
         kg,
         v_new,
+        static_chunk_indices,
+        static_chunk_offsets,
     ]
     if not output_final_state:
         non_diff.append(final_state)
     ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     has_g_cumsum = disable_recompute or not use_gate_in_kernel
+    has_static_schedule = save_for_bwd and not return_intermediate_states and use_graph and cu_seqlens is not None
     ctx.save_for_backward(
         q_norm if use_qk_l2norm_in_kernel else q,
         q_rstd if use_qk_l2norm_in_kernel else None,
@@ -908,10 +937,10 @@ def _chunk_kda_setup_context(ctx, inputs, output):
         cp_h0 if cp_h0_batch_size(cp_group_name, cp_meta) > 0 else initial_state,
         cu_seqlens,
         cu_seqlens_cpu,
-        chunk_indices,
+        static_chunk_indices if has_static_schedule else chunk_indices,
+        static_chunk_offsets if has_static_schedule else None,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
-        meta_token,
     )
     ctx.scale = scale
     ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -957,9 +986,9 @@ def _chunk_kda_backward(ctx, do, dht, *_unused):
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_indices,
+        chunk_offsets,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
-        meta_token,
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
@@ -1005,7 +1034,7 @@ def _chunk_kda_backward(ctx, do, dht, *_unused):
         cp_post_num_ranks_dev,
         ctx.use_graph,
         ctx.max_num_seqs,
-        meta_token,
+        chunk_offsets,
     )
     return (
         dq,

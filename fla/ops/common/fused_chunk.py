@@ -20,7 +20,14 @@ from fla.utils import (
     check_shared_mem,
     input_guard,
 )
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
@@ -623,8 +630,9 @@ def _fused_chunk_fwd_op(
     cu_seqlens: torch.Tensor | None,
     chunk_size: int,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens):
         q, k, v, g, g_gamma, initial_state, cu_seqlens = make_contiguous(
             q, k, v, g, g_gamma, initial_state, cu_seqlens,
         )
@@ -671,6 +679,7 @@ def _fused_chunk_fwd_fake(
     cu_seqlens: torch.Tensor | None,
     chunk_size: int,
     save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K = q.shape
     V = v.shape[-1]
@@ -696,7 +705,7 @@ def _fused_chunk_bwd_op(
     scale: float,
     chunk_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, for_backward=True):
         q, k, v, g, g_gamma, do, initial_state, dht, cu_seqlens = make_contiguous(
             q, k, v, g, g_gamma, do, initial_state, dht, cu_seqlens,
         )
@@ -733,12 +742,12 @@ def _fused_chunk_bwd_fake(
     chunk_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dg = torch.empty_like(g, memory_format=torch.contiguous_format) if g is not None else empty_dummy(q, torch.float32)
-    dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(q, torch.float32)
+    dh0 = torch.empty_like(initial_state, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(q, torch.float32)
     return torch.empty_like(q, memory_format=torch.contiguous_format), torch.empty_like(k, memory_format=torch.contiguous_format), torch.empty_like(v, memory_format=torch.contiguous_format), dg, dh0
 
 
 def _fused_chunk_setup_context(ctx, inputs, output):
-    q, k, v, g, g_gamma, scale, initial_state, output_final_state, cu_seqlens, chunk_size, save_for_bwd = inputs
+    q, k, v, g, g_gamma, scale, initial_state, output_final_state, cu_seqlens, chunk_size, save_for_bwd, _meta_token = inputs
     o, ht, g_cumsum, g_gamma_scaled = output
     non_diff = [g_cumsum, g_gamma_scaled]
     if not output_final_state:
@@ -786,6 +795,7 @@ def _fused_chunk_backward(ctx, do, dht, *_unused):
         None,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -871,5 +881,6 @@ def fused_chunk(
         cu_seqlens,
         chunk_size,
         needs_backward(q, k, v, g, initial_state),
+        varlen_meta_token(cu_seqlens) if g is not None else None,
     )
     return o, (final_state if output_final_state else None)

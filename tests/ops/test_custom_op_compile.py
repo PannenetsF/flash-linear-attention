@@ -1268,6 +1268,12 @@ def test_varlen_multi_microbatch_zero_backward_index_rebuilds(monkeypatch, backe
             o, _ = kda_chunk.chunk_kda(q, k, v, g, beta, cu_seqlens=cu)
             return o.sum()
 
+    import gc
+
+    from fla.utils.custom_op import _CPU_VARLEN_CACHE, _CPU_VARLEN_LIVE
+
+    _CPU_VARLEN_CACHE.clear()
+    _CPU_VARLEN_LIVE.clear()
     compiled = torch.compile(fn, backend=backend, fullgraph=True)
     losses = []
     # 9 distinct microbatches exceeds FLA_TENSOR_CACHE_SIZE (default 4).
@@ -1278,15 +1284,19 @@ def test_varlen_multi_microbatch_zero_backward_index_rebuilds(monkeypatch, backe
         v = torch.randn(1, T, 2, 4, requires_grad=True)
         g = torch.randn(1, T, 2, 4, requires_grad=True) if op_name == "kda" else torch.randn(1, T, 2, requires_grad=True)
         beta = torch.randn(1, T, 2, requires_grad=True)
-        cu = torch.tensor([0, 4 + (i % 5), T], dtype=torch.int32)
+        cu = torch.tensor([0, 2 + i, T], dtype=torch.int32)
         losses.append(compiled(q, k, v, g, beta, cu))
 
     stage["phase"] = "bwd"
     for loss in reversed(losses):
         loss.backward()
+    losses.clear()
+    del cu, loss
+    gc.collect()
 
     assert segmented_calls.count("fwd") == 9
     assert "bwd" not in segmented_calls, f"Unexpected backward _segmented_arange rebuilds: {segmented_calls}"
+    assert len(_CPU_VARLEN_LIVE) == 0
 
 
 def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
@@ -1297,10 +1307,23 @@ def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
 
     from fla import utils
     from fla.utils import tensor_cache
-    from fla.utils.custom_op import _OP_CACHE_STORE, custom_op_ctx, varlen_meta_token
+    from fla.utils.custom_op import (
+        _BWD_CU_CACHE,
+        _CPU_VARLEN_CACHE,
+        _CPU_VARLEN_LIVE,
+        _OP_CACHE_STORE,
+        _lookup_bwd_cu_cache,
+        _publish_bwd_cu_cache,
+        _varlen_meta_token_op,
+        custom_op_ctx,
+        varlen_meta_token,
+    )
     from fla.utils.decorators import _enter_op_cache
 
     assert varlen_meta_token(None) is None
+    # On CPU (or whenever cu_seqlens_cpu is provided), varlen_meta_token returns None
+    # so zero extra graph nodes are emitted and _CPU_VARLEN_CACHE handles sharing.
+    assert varlen_meta_token(torch.tensor([0, 4], dtype=torch.int32)) is None
 
     calls = {"n": 0}
 
@@ -1321,12 +1344,12 @@ def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
 
     ref = torch.empty(1)
 
-    # 9 distinct tokens each carry their own op_cache without evicting one another.
+    # 9 distinct tokens from _varlen_meta_token_op each carry their own op_cache without evicting one another.
     tensors = [torch.tensor([0, i + 1], dtype=torch.int32) for i in range(9)]
     tokens = []
     outs = []
     for t in tensors:
-        token = varlen_meta_token(t)
+        token = _varlen_meta_token_op(t)
         with custom_op_ctx(ref, meta_token=token):
             outs.append(compute(t, 64))
             tokens.append(token)
@@ -1339,7 +1362,7 @@ def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
     assert calls["n"] == 9
 
     # Separate tokens are strictly isolated (never share op_cache across tokens).
-    token_iso = varlen_meta_token(tensors[0])
+    token_iso = _varlen_meta_token_op(tensors[0])
     with custom_op_ctx(ref, meta_token=token_iso):
         assert compute(tensors[0], 64) is not outs[0]
     assert calls["n"] == 10
@@ -1351,7 +1374,7 @@ def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
     v1 = base[1:4]
     v2 = base[1:4]
     v_other = base[0:3]
-    view_token = varlen_meta_token(v1)
+    view_token = _varlen_meta_token_op(v1)
     with custom_op_ctx(ref, meta_token=view_token):
         out1 = compute(v1, 64)
     with custom_op_ctx(ref, meta_token=view_token):
@@ -1364,9 +1387,36 @@ def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
         assert compute(v2, 64) is not out1
         assert calls["n"] == 13
 
+    # Backward-only cache (_BWD_CU_CACHE) shares without saving meta_token and evicts on GC.
+    bwd_cu = torch.tensor([0, 8, 16], dtype=torch.int32)
+    bwd_cache = {"k": "v"}
+    _publish_bwd_cu_cache(bwd_cu, bwd_cache)
+    assert _lookup_bwd_cu_cache(bwd_cu) is bwd_cache
+    bwd_cu[1] = 10  # version bump invalidates immediately
+    assert _lookup_bwd_cu_cache(bwd_cu) is None
+    _publish_bwd_cu_cache(bwd_cu, bwd_cache)
+    del bwd_cu
+    gc.collect()
+    assert len(_BWD_CU_CACHE) == 0
+
+    # _CPU_VARLEN_CACHE stays strictly bounded by FLA_TENSOR_CACHE_SIZE and never pins inputs.
+    _CPU_VARLEN_CACHE.clear()
+    _CPU_VARLEN_LIVE.clear()
+    cpu_cu_refs = []
+    for i in range(16):
+        cu_tmp = torch.tensor([0, i + 1, 32], dtype=torch.int32)
+        cpu_cu_refs.append(weakref.ref(cu_tmp))
+        with custom_op_ctx(ref, cu_seqlens=cu_tmp):
+            compute(cu_tmp, 64)
+        del cu_tmp
+    gc.collect()
+    assert all(r() is None for r in cpu_cu_refs)
+    assert len(_CPU_VARLEN_CACHE) <= utils.FLA_TENSOR_CACHE_SIZE
+    assert len(_CPU_VARLEN_LIVE) == 0
+
     # Self-returning and aliasing-view-returning helpers must not pin input storage past GC.
     storage_ref = weakref.ref(base.untyped_storage())
-    alias_token = varlen_meta_token(v1)
+    alias_token = _varlen_meta_token_op(v1)
     with custom_op_ctx(ref, meta_token=alias_token):
         returning_view(v1)
     del out1, out_other, v1, v2, v_other, base, view_token, alias_token
@@ -1375,7 +1425,7 @@ def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
 
     t_self = torch.tensor([0, 16], dtype=torch.int32)
     ref_self = weakref.ref(t_self)
-    self_token = varlen_meta_token(t_self)
+    self_token = _varlen_meta_token_op(t_self)
     with custom_op_ctx(ref, meta_token=self_token):
         assert identity_on_cpu(t_self) is t_self
     del t_self, self_token
@@ -1402,7 +1452,7 @@ def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
     # FLA_TENSOR_CACHE_SIZE <= 0 disables invocation-scoped caching and never crashes decoration.
     t = torch.tensor([0, 8], dtype=torch.int32)
     monkeypatch.setattr(utils, "FLA_TENSOR_CACHE_SIZE", 0)
-    disabled_token = varlen_meta_token(t)
+    disabled_token = _varlen_meta_token_op(t)
     with custom_op_ctx(ref, meta_token=disabled_token):
         out_a = compute(t, 64)
         out_b = compute(t, 64)
@@ -2173,6 +2223,35 @@ def test_compiled_retain_graph_switch_no_donated_meta_token(monkeypatch, backend
             out.sum().backward(retain_graph=False)
         assert x.grad is not None
 
+    # 4) Implicit-index varlen token_shift (no explicit chunk_indices)
+    fn_ts_implicit = torch.compile(
+        lambda x_in: ts_ops.token_shift(x_in, cu_seqlens=cu),
+        backend=backend,
+        fullgraph=True,
+    )
+    for retain in (False, True):
+        x = torch.randn(1, 96, 8, requires_grad=True)
+        out = fn_ts_implicit(x)
+        out.sum().backward(retain_graph=retain)
+        if retain:
+            out.sum().backward(retain_graph=False)
+        assert x.grad is not None
+
+    # 5) Implicit-index causal_conv1d_cp (no explicit chunk_indices)
+    fn_cp_implicit = torch.compile(
+        lambda x_in, w_in: conv_cp.causal_conv1d_cp(x_in, w_in, cp_context=cp_ctx),
+        backend=backend,
+        fullgraph=True,
+    )
+    for retain in (False, True):
+        x = torch.randn(1, 96, 8, requires_grad=True)
+        w = torch.randn(8, 3, requires_grad=True)
+        out = fn_cp_implicit(x, w)
+        out.sum().backward(retain_graph=retain)
+        if retain:
+            out.sum().backward(retain_graph=False)
+        assert x.grad is not None
+
 
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
 @pytest.mark.parametrize("dynamic", [False, True])
@@ -2262,6 +2341,10 @@ def test_compiled_stacked_varlen_layers_share_metadata(
     beta = torch.sigmoid(torch.randn(1, 96, 2)).detach().requires_grad_(True)
     cu = torch.tensor([0, 36, 96], dtype=torch.long)
 
+    from fla.utils.custom_op import _CPU_VARLEN_CACHE, _CPU_VARLEN_LIVE
+
+    _CPU_VARLEN_CACHE.clear()
+    _CPU_VARLEN_LIVE.clear()
     counts["phase"] = "fwd"
     out = fn(q, k, v, g, beta, cu)
     counts["phase"] = "bwd"
@@ -2284,7 +2367,7 @@ def test_causal_conv1d_cp_noncontiguous_cu_seqlens_no_bwd_rebuild(monkeypatch, b
     import fla.modules.causal_conv1d.ops as conv_ops
     import fla.ops.utils.index as index_mod
     from fla.ops.cp.context import FLACPContext
-    from fla.utils.custom_op import _OP_CACHE_STORE
+    from fla.utils.custom_op import _CPU_VARLEN_CACHE, _CPU_VARLEN_LIVE, _OP_CACHE_STORE
 
     orig_seg = index_mod._segmented_arange
     counts = {"fwd": 0, "bwd": 0, "phase": "fwd"}
@@ -2317,6 +2400,8 @@ def test_causal_conv1d_cp_noncontiguous_cu_seqlens_no_bwd_rebuild(monkeypatch, b
     cu = torch.tensor([0, 1, 36, 2, 96, 3], dtype=torch.long)[::2]
     assert not cu.is_contiguous()
 
+    _CPU_VARLEN_CACHE.clear()
+    _CPU_VARLEN_LIVE.clear()
     counts["phase"] = "fwd"
     out = fn(x, w, cu)
     counts["phase"] = "bwd"
@@ -2328,3 +2413,316 @@ def test_causal_conv1d_cp_noncontiguous_cu_seqlens_no_bwd_rebuild(monkeypatch, b
     assert counts["bwd"] == 0, f"Expected 0 backward rebuilds for non-contiguous cu_seqlens, got {counts['bwd']}"
     assert x_layouts == [(False, True), (False, True)], f"Expected non-contiguous x preserved, got {x_layouts}"
     assert len(_OP_CACHE_STORE) == 0
+
+
+@pytest.mark.parametrize("h0_dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_fused_chunk_bwd_dh0_dtype_opcheck_and_inductor(monkeypatch, h0_dtype: torch.dtype):
+    """_fused_chunk_bwd_fake must preserve initial_state.dtype (matching concrete
+    fused_chunk_bwd's torch.empty_like(initial_state)) so Inductor never misinterprets
+    FP16/BF16 dh0 storage as float32."""
+    import fla.ops.common.fused_chunk as fc_mod
+
+    def fake_fwd(q, k, v, g=None, g_gamma=None, scale=1.0, initial_state=None, output_final_state=False, **_kw):
+        B, T, H, K = q.shape
+        V = v.shape[-1]
+        o = v.clone()
+        ht = q.new_zeros(B, H, K, V, dtype=torch.float32) if output_final_state else None
+        if initial_state is not None and ht is not None:
+            ht = initial_state.float() * 2.0
+        return o, ht
+
+    def fake_bwd(q, k, v, g, g_gamma, do, scale, initial_state, dht, **_kw):
+        dq = torch.zeros_like(q)
+        dk = torch.zeros_like(k)
+        dv = do.clone()
+        dg = torch.zeros_like(g) if g is not None else None
+        # Mirror real fused_chunk_bwd line 505: torch.empty_like(initial_state)
+        dh0 = None
+        if initial_state is not None:
+            dh0 = torch.empty_like(initial_state)
+            dh0.copy_((dht * 2.0).to(initial_state.dtype) if dht is not None else torch.ones_like(initial_state))
+        return dq, dk, dv, dg, dh0
+
+    monkeypatch.setattr(fc_mod, "fused_chunk_fwd", fake_fwd)
+    monkeypatch.setattr(fc_mod, "fused_chunk_bwd", fake_bwd)
+
+    B, T, H, K, V = 2, 16, 2, 8, 8
+    q = torch.randn(B, T, H, K, dtype=h0_dtype)
+    k = torch.randn(B, T, H, K, dtype=h0_dtype)
+    v = torch.randn(B, T, H, V, dtype=h0_dtype)
+    do = torch.randn(B, T, H, V, dtype=h0_dtype)
+    h0 = torch.randn(B, H, K, V, dtype=h0_dtype)
+    dht = torch.randn(B, H, K, V, dtype=torch.float32)
+
+    # 1) opcheck validates concrete vs fake dtype/shape/stride agreement directly.
+    torch.library.opcheck(
+        torch.ops.fla.fused_chunk_bwd,
+        (q, k, v, None, None, do, h0, dht, None, 1.0, 16),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+
+    # 2) End-to-end Inductor backward must produce exact finite dh0 (never NaN).
+    def run_fc(q_in, k_in, v_in, h0_in):
+        o, ht = fc_mod.fused_chunk(q_in, k_in, v_in, initial_state=h0_in, output_final_state=True)
+        return o.float().sum() + (ht * dht).sum()
+
+    compiled = torch.compile(run_fc, backend="inductor", fullgraph=True)
+    q_c = q.clone().requires_grad_(True)
+    k_c = k.clone().requires_grad_(True)
+    v_c = v.clone().requires_grad_(True)
+    h0_c = h0.clone().requires_grad_(True)
+    loss = compiled(q_c, k_c, v_c, h0_c)
+    loss.backward()
+    assert h0_c.grad is not None
+    assert h0_c.grad.dtype == h0_dtype
+    assert torch.isfinite(h0_c.grad).all(), f"Non-finite dh0 for {h0_dtype}: {h0_c.grad}"
+    torch.testing.assert_close(h0_c.grad, (dht * 2.0).to(h0_dtype))
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("op_kind", ["gdn", "kda"])
+def test_compiled_stacked_varlen_inference_and_separate_blocks_share_metadata(
+    monkeypatch, backend: str, dynamic: bool, op_kind: str
+):
+    """Stacked forward-only inference layers (no_grad & inference_mode) AND separately
+    compiled layer blocks sharing cu_seqlens must build metadata only once."""
+    import fla.ops.gated_delta_rule.chunk as gdn_chunk
+    import fla.ops.kda.chunk as kda_chunk
+    import fla.ops.utils.index as index_mod
+    from fla import utils
+    from fla.utils.custom_op import _CPU_VARLEN_CACHE, _CPU_VARLEN_LIVE, _OP_CACHE_STORE
+
+    orig_seg = index_mod._segmented_arange
+    counts = {"fwd": 0, "bwd": 0, "phase": "fwd"}
+
+    def counted_seg(*args, **kwargs):
+        counts[counts["phase"]] += 1
+        return orig_seg(*args, **kwargs)
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counted_seg)
+
+    if op_kind == "gdn":
+        def fake_fwd(q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, **_kw):
+            if cu_seqlens is not None and chunk_indices is None:
+                index_mod.prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None:
+                index_mod.prepare_chunk_offsets(cu_seqlens, 64)
+            B, T, _H, _K = q.shape
+            return g.float().clone(), v * 2.0, k.new_zeros(B, T, v.shape[2], 64), None, None, None, None, None, None
+
+        def fake_bwd(q, k, v, g, beta, A, scale, initial_state, do, dht, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, **_kw):
+            if cu_seqlens is not None and chunk_indices is None:
+                index_mod.prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None:
+                index_mod.prepare_chunk_offsets(cu_seqlens, 64)
+            return torch.zeros_like(q), torch.zeros_like(k), do * 2.0, torch.zeros_like(beta), torch.zeros_like(g), None, None, None
+
+        monkeypatch.setattr(gdn_chunk, "chunk_gated_delta_rule_fwd", fake_fwd)
+        monkeypatch.setattr(gdn_chunk, "chunk_gated_delta_rule_bwd", fake_bwd)
+
+        def one_layer(q, k, v, g, beta, cu):
+            return gdn_chunk.chunk_gated_delta_rule(q, k, v, g, beta, cu_seqlens=cu)[0]
+
+        g_shape = (1, 96, 2)
+    else:
+        def fake_fwd(q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, **_kw):
+            if cu_seqlens is not None and chunk_indices is None:
+                index_mod.prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None:
+                index_mod.prepare_chunk_offsets(cu_seqlens, 64)
+            B, T, _H, _K = q.shape
+            z = k.new_zeros(B, T, v.shape[2], 64)
+            return v * 2.0, None, g.float().clone(), z, z.clone(), None, None, None, None, None, None, None
+
+        def fake_bwd(q, k, v, g, beta, Aqk, Akk, scale, initial_state, do, dht, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, **_kw):
+            if cu_seqlens is not None and chunk_indices is None:
+                index_mod.prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None:
+                index_mod.prepare_chunk_offsets(cu_seqlens, 64)
+            return torch.zeros_like(q), torch.zeros_like(k), do * 2.0, torch.zeros_like(beta), torch.zeros_like(g), None, None, None
+
+        monkeypatch.setattr(kda_chunk, "chunk_kda_fwd", fake_fwd)
+        monkeypatch.setattr(kda_chunk, "chunk_kda_bwd", fake_bwd)
+
+        def one_layer(q, k, v, g, beta, cu):
+            return kda_chunk.chunk_kda(q, k, v, g, beta, cu_seqlens=cu)[0]
+
+        g_shape = (1, 96, 2, 16)
+
+    def stacked(q, k, v, g, beta, cu):
+        x = v
+        for _ in range(4):
+            x = one_layer(q, k, x, g, beta, cu)
+        return x
+
+    q = torch.randn(1, 96, 2, 16)
+    k = torch.randn(1, 96, 2, 16)
+    v = torch.randn(1, 96, 2, 16)
+    g = -torch.rand(*g_shape)
+    beta = torch.sigmoid(torch.randn(1, 96, 2))
+    cu = torch.tensor([0, 36, 96], dtype=torch.long)
+
+    # 1) 4 stacked inference layers under torch.no_grad() and torch.inference_mode().
+    compiled_stacked = torch.compile(stacked, backend=backend, fullgraph=True, dynamic=dynamic)
+    for ctx_mgr in (torch.no_grad, torch.inference_mode):
+        _CPU_VARLEN_CACHE.clear()
+        _CPU_VARLEN_LIVE.clear()
+        counts["fwd"] = 0
+        counts["phase"] = "fwd"
+        with ctx_mgr():
+            compiled_stacked(q, k, v, g, beta, cu)
+        assert counts["fwd"] == 1, f"Expected 1 inference build for {op_kind} ({ctx_mgr.__name__}), got {counts['fwd']}"
+
+    # 2) 4 separately compiled blocks sharing cu_seqlens in training.
+    compiled_blocks = [
+        torch.compile(one_layer, backend=backend, fullgraph=True, dynamic=dynamic)
+        for _ in range(4)
+    ]
+    q_t = q.clone().requires_grad_(True)
+    k_t = k.clone().requires_grad_(True)
+    v_t = v.clone().requires_grad_(True)
+    g_t = g.clone().requires_grad_(True)
+    beta_t = beta.clone().requires_grad_(True)
+
+    _CPU_VARLEN_CACHE.clear()
+    _CPU_VARLEN_LIVE.clear()
+    counts["fwd"] = 0
+    counts["bwd"] = 0
+    counts["phase"] = "fwd"
+    x = v_t
+    for blk in compiled_blocks:
+        x = blk(q_t, k_t, x, g_t, beta_t, cu)
+    counts["phase"] = "bwd"
+    x.sum().backward()
+
+    assert counts["fwd"] == 1, f"Expected 1 build across 4 separately compiled {op_kind} blocks, got {counts['fwd']}"
+    assert counts["bwd"] == 0, f"Expected 0 bwd rebuilds across 4 separately compiled {op_kind} blocks, got {counts['bwd']}"
+    assert len(_CPU_VARLEN_CACHE) <= utils.FLA_TENSOR_CACHE_SIZE
+    assert len(_OP_CACHE_STORE) == 0
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_compiled_fused_chunk_simple_gla_stacked_varlen_shares_metadata(monkeypatch, backend: str):
+    """4 stacked fused_chunk_simple_gla varlen layers (training & inference) must share
+    chunk_local_cumsum varlen metadata and build chunk indices only once."""
+    import fla.ops.common.fused_chunk as fc_mod
+    import fla.ops.simple_gla.fused_chunk as sgla_fc
+    import fla.ops.utils.index as index_mod
+    from fla.utils.custom_op import _CPU_VARLEN_CACHE, _CPU_VARLEN_LIVE
+
+    orig_seg = index_mod._segmented_arange
+    counts = {"fwd": 0, "bwd": 0, "phase": "fwd"}
+
+    def counted_seg(*args, **kwargs):
+        counts[counts["phase"]] += 1
+        return orig_seg(*args, **kwargs)
+
+    def fake_cumsum(g, chunk_size, scale=None, cu_seqlens=None, **_kw):
+        if cu_seqlens is not None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size)
+        return g.float().clone()
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counted_seg)
+    monkeypatch.setattr(fc_mod, "chunk_local_cumsum", fake_cumsum)
+    monkeypatch.setattr(fc_mod, "fused_chunk_fwd", lambda q, k, v, **_kw: (v * 2.0, None))
+    monkeypatch.setattr(
+        fc_mod,
+        "fused_chunk_bwd",
+        lambda q, k, v, g, g_gamma, do, **_kw: (
+            torch.zeros_like(q), torch.zeros_like(k), do * 2.0,
+            torch.zeros_like(g) if g is not None else None, None,
+        ),
+    )
+
+    def stacked(q, k, v, g, cu):
+        x = v
+        for _ in range(4):
+            x, _ = sgla_fc.fused_chunk_simple_gla(q, k, x, g=g, cu_seqlens=cu)
+        return x
+
+    compiled = torch.compile(stacked, backend=backend, fullgraph=True)
+    cu = torch.tensor([0, 36, 96], dtype=torch.long)
+
+    # Training
+    q = torch.randn(1, 96, 2, 16, requires_grad=True)
+    k = torch.randn(1, 96, 2, 16, requires_grad=True)
+    v = torch.randn(1, 96, 2, 16, requires_grad=True)
+    g = -torch.rand(1, 96, 2, requires_grad=True)
+    _CPU_VARLEN_CACHE.clear()
+    _CPU_VARLEN_LIVE.clear()
+    counts["fwd"] = 0
+    counts["bwd"] = 0
+    counts["phase"] = "fwd"
+    out = compiled(q, k, v, g, cu)
+    counts["phase"] = "bwd"
+    out.sum().backward()
+    assert counts["fwd"] == 1, f"Expected 1 training fwd build across 4 fused_chunk layers, got {counts['fwd']}"
+    assert counts["bwd"] == 0
+
+    # Inference
+    _CPU_VARLEN_CACHE.clear()
+    _CPU_VARLEN_LIVE.clear()
+    counts["fwd"] = 0
+    counts["phase"] = "fwd"
+    with torch.no_grad():
+        compiled(q.detach(), k.detach(), v.detach(), g.detach(), cu)
+    assert counts["fwd"] == 1, f"Expected 1 inference fwd build across 4 fused_chunk layers, got {counts['fwd']}"
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_compiled_kda_use_graph_static_schedule_no_bwd_rebuild(monkeypatch, backend: str, dynamic: bool):
+    """chunk_kda(..., use_graph=True) must save its static (chunk_indices, chunk_offsets)
+    schedule from forward to backward so prepare_chunk_indices_static runs once in forward
+    and zero times in backward (matching eager ChunkKDAFunction)."""
+    import fla.ops.kda.chunk as kda_chunk
+
+    orig_static = kda_chunk.prepare_chunk_indices_static
+    counts = {"fwd": 0, "bwd": 0, "phase": "fwd"}
+    bwd_received: dict[str, torch.Tensor | None] = {}
+
+    def counted_static(*args, **kwargs):
+        counts[counts["phase"]] += 1
+        return orig_static(*args, **kwargs)
+
+    def fake_kda_fwd(q, k, v, g, beta, **_kw):
+        B, T, _H, _K = q.shape
+        z = k.new_zeros(B, T, v.shape[2], 64)
+        return v * 2.0, None, g.float().clone(), z, z.clone(), None, None, None, None, None, None, None
+
+    def fake_kda_bwd(q, k, v, beta, Aqk, Akk, scale, initial_state, do, dht, g, chunk_indices=None, chunk_offsets=None, **_kw):
+        bwd_received["chunk_indices"] = chunk_indices
+        bwd_received["chunk_offsets"] = chunk_offsets
+        return torch.zeros_like(q), torch.zeros_like(k), do * 2.0, torch.zeros_like(beta), torch.zeros_like(g), None, None, None
+
+    monkeypatch.setattr(kda_chunk, "prepare_chunk_indices_static", counted_static)
+    monkeypatch.setattr(kda_chunk, "chunk_kda_fwd", fake_kda_fwd)
+    monkeypatch.setattr(kda_chunk, "chunk_kda_bwd", fake_kda_bwd)
+
+    def run_kda(q_in, k_in, v_in, g_in, beta_in, cu_in):
+        return kda_chunk.chunk_kda(
+            q_in, k_in, v_in, g_in, beta_in,
+            cu_seqlens=cu_in,
+            use_graph=True,
+            max_num_seqs=2,
+        )[0]
+
+    compiled = torch.compile(run_kda, backend=backend, fullgraph=True, dynamic=dynamic)
+    q = torch.randn(1, 96, 2, 16, requires_grad=True)
+    k = torch.randn(1, 96, 2, 16, requires_grad=True)
+    v = torch.randn(1, 96, 2, 16, requires_grad=True)
+    g = -torch.rand(1, 96, 2, 16, requires_grad=True)
+    beta = torch.sigmoid(torch.randn(1, 96, 2)).detach().requires_grad_(True)
+    cu = torch.tensor([0, 36, 96], dtype=torch.int32)
+
+    counts["phase"] = "fwd"
+    out = compiled(q, k, v, g, beta, cu)
+    counts["phase"] = "bwd"
+    out.sum().backward()
+
+    assert counts["fwd"] == 1, f"Expected 1 prepare_chunk_indices_static call in fwd, got {counts['fwd']}"
+    assert counts["bwd"] == 0, f"Expected 0 prepare_chunk_indices_static calls in bwd, got {counts['bwd']}"
+    expected_idx, expected_off = orig_static(cu, 64, (96 + 63) // 64 + 2 - 1)
+    torch.testing.assert_close(bwd_received["chunk_indices"], expected_idx)
+    torch.testing.assert_close(bwd_received["chunk_offsets"], expected_off)

@@ -691,7 +691,7 @@ def _chunk_dplr_delta_rule_triton_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
         q, k, v, a, b, gk, initial_state, cu_seqlens, chunk_indices = map(
             make_contiguous,
             (q, k, v, a, b, gk, initial_state, cu_seqlens, chunk_indices),
@@ -900,7 +900,6 @@ def _chunk_dplr_delta_rule_triton_bwd_op(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -910,7 +909,7 @@ def _chunk_dplr_delta_rule_triton_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
         (
             q,
             k,
@@ -1033,7 +1032,6 @@ def _chunk_dplr_delta_rule_triton_bwd_fake(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
-    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1081,7 +1079,7 @@ def _chunk_dplr_delta_rule_triton_setup_context(ctx, inputs, output):
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
         save_for_bwd,
-        meta_token,
+        _meta_token,
     ) = inputs
     o, final_state, cp_h0, gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv = output
     non_diff = [cp_h0, gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv]
@@ -1117,7 +1115,6 @@ def _chunk_dplr_delta_rule_triton_setup_context(ctx, inputs, output):
             chunk_indices,
             cp_pre_num_ranks_dev,
             cp_post_num_ranks_dev,
-            meta_token,
         )
     else:
         ctx.save_for_backward(
@@ -1146,7 +1143,6 @@ def _chunk_dplr_delta_rule_triton_setup_context(ctx, inputs, output):
             chunk_indices,
             cp_pre_num_ranks_dev,
             cp_post_num_ranks_dev,
-            meta_token,
         )
     ctx.scale = scale
     ctx.safe_gate = safe_gate
@@ -1184,7 +1180,6 @@ def _chunk_dplr_delta_rule_triton_backward(ctx, do, dht, *_unused):
         chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
-        meta_token,
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
@@ -1222,7 +1217,6 @@ def _chunk_dplr_delta_rule_triton_backward(ctx, do, dht, *_unused):
         ctx.cp_meta,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
-        meta_token,
     )
     return (
         dq,
