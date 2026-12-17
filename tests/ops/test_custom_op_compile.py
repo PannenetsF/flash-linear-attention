@@ -2726,3 +2726,482 @@ def test_compiled_kda_use_graph_static_schedule_no_bwd_rebuild(monkeypatch, back
     expected_idx, expected_off = orig_static(cu, 64, (96 + 63) // 64 + 2 - 1)
     torch.testing.assert_close(bwd_received["chunk_indices"], expected_idx)
     torch.testing.assert_close(bwd_received["chunk_offsets"], expected_off)
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_fused_recurrent_delta_rule_initial_state_grad_modes_opcheck_and_compile(
+    monkeypatch, backend: str, dynamic: bool,
+):
+    """fused_recurrent_delta_rule_bwd must use explicit needs_initial_state_grad (not
+    initial_state.requires_grad) so opcheck passes for frozen initial_state and
+    AOTAutograd/Inductor passes for non-leaf/chained initial_state."""
+    import fla.ops.delta_rule.fused_recurrent as dr_fr
+
+    def fake_fwd(q, k, v, beta, scale, initial_state, output_final_state, cu_seqlens=None):
+        o = v * 2.0
+        if initial_state is not None:
+            o = o + initial_state.sum(dim=-2).unsqueeze(1).to(v.dtype)
+        u = v.clone()
+        ht = initial_state * 3.0 if (output_final_state and initial_state is not None) else (
+            q.new_zeros(q.shape[0], q.shape[2], q.shape[3], v.shape[-1], dtype=torch.float32) if output_final_state else None
+        )
+        return o, u, ht
+
+    def fake_bwd(
+        q, k, v, beta, dht, do, scale, initial_state, cu_seqlens=None, needs_initial_state_grad=None,
+    ):
+        if needs_initial_state_grad is None:
+            needs_initial_state_grad = initial_state is not None and initial_state.requires_grad
+        dh0 = (
+            torch.full_like(initial_state, 2.5, dtype=torch.float32)
+            if (initial_state is not None and needs_initial_state_grad)
+            else None
+        )
+        return torch.zeros_like(q), torch.zeros_like(k), do * 2.0, torch.zeros_like(beta), dh0
+
+    monkeypatch.setattr(dr_fr, "fused_recurrent_delta_rule_fwd", fake_fwd)
+    monkeypatch.setattr(dr_fr, "fused_recurrent_delta_rule_bwd", fake_bwd)
+
+    q = torch.randn(2, 8, 2, 16)
+    k = torch.randn(2, 8, 2, 16)
+    v = torch.randn(2, 8, 2, 16)
+    beta = torch.sigmoid(torch.randn(2, 8, 2))
+    do = torch.randn_like(v)
+    h0_frozen = torch.randn(2, 2, 16, 16, requires_grad=False)
+    h0_grad = torch.randn(2, 2, 16, 16, requires_grad=True)
+
+    # 1) opcheck fake-tensor consistency for both frozen & active initial_state flags.
+    for h0_sample in (h0_frozen, h0_grad):
+        for needs_h0_grad in (False, True):
+            torch.library.opcheck(
+                torch.ops.fla.fused_recurrent_delta_rule_bwd,
+                (q, None, k, None, v, beta, h0_sample, do, None, 0.25, False, None, needs_h0_grad),
+                test_utils=("test_schema", "test_faketensor"),
+            )
+
+    # 2) Compiled forward+backward with frozen, leaf, and non-leaf (1.5 * h) initial_state.
+    def run_frozen(q_i, k_i, v_i, b_i, h_i):
+        return dr_fr.fused_recurrent_delta_rule(q_i, k_i, v_i, b_i, initial_state=h_i)[0].sum()
+
+    def run_intermediate(q_i, k_i, v_i, b_i, h_i):
+        h_mid = 1.5 * h_i
+        return dr_fr.fused_recurrent_delta_rule(q_i, k_i, v_i, b_i, initial_state=h_mid)[0].sum()
+
+    c_frozen = torch.compile(run_frozen, backend=backend, fullgraph=True, dynamic=dynamic)
+    c_mid = torch.compile(run_intermediate, backend=backend, fullgraph=True, dynamic=dynamic)
+
+    # Frozen initial_state
+    qf, kf, vf, bf = [t.clone().requires_grad_(True) for t in (q, k, v, beta)]
+    c_frozen(qf, kf, vf, bf, h0_frozen).backward()
+    assert vf.grad is not None and h0_frozen.grad is None
+
+    # Leaf initial_state
+    ql, kl, vl, bl, hl = [t.clone().requires_grad_(True) for t in (q, k, v, beta, h0_frozen)]
+    c_frozen(ql, kl, vl, bl, hl).backward()
+    assert hl.grad is not None
+    torch.testing.assert_close(hl.grad, torch.full_like(hl, 2.5))
+
+    # Non-leaf / intermediate initial_state = 1.5 * h (AOTAutograd strips requires_grad on saved tensor)
+    qm, km, vm, bm, hm = [t.clone().requires_grad_(True) for t in (q, k, v, beta, h0_frozen)]
+    c_mid(qm, km, vm, bm, hm).backward()
+    assert hm.grad is not None
+    torch.testing.assert_close(hm.grad, torch.full_like(hm, 3.75))
+
+
+def test_cpu_varlen_live_in_place_mutation_bounded_entries_and_finalizers():
+    """In-place mutation of a persistent cu_seqlens must retire its prior live key
+    immediately and keep at most 1 live entry and 1 weakref.finalize per tensor."""
+    import gc
+    import weakref
+
+    import fla.utils as utils
+    from fla.utils.custom_op import (
+        _CPU_LIVE_OWNERS,
+        _CPU_VARLEN_CACHE,
+        _CPU_VARLEN_LIVE,
+        custom_op_ctx,
+    )
+
+    _CPU_VARLEN_CACHE.clear()
+    _CPU_VARLEN_LIVE.clear()
+    _CPU_LIVE_OWNERS.clear()
+    gc.collect()
+
+    def _count_finalizers_for(obj) -> int:
+        return sum(1 for info in weakref.finalize._registry.values() if info.weakref() is obj)
+
+    ref = torch.empty(1)
+    cu = torch.tensor([0, 32, 64], dtype=torch.long)
+
+    with torch.no_grad():
+        for i in range(1, 257):
+            cu.copy_(torch.tensor([0, i, i + 32], dtype=torch.long))
+            with custom_op_ctx(ref, cu_seqlens=cu):
+                pass
+
+    assert len(_CPU_VARLEN_CACHE) <= utils.FLA_TENSOR_CACHE_SIZE
+    assert len(_CPU_VARLEN_LIVE) == 1, f"Expected 1 live key after in-place mutations, got {len(_CPU_VARLEN_LIVE)}"
+    assert len(_CPU_LIVE_OWNERS) == 1
+    assert _count_finalizers_for(cu) == 1, f"Expected 1 finalizer on cu, got {_count_finalizers_for(cu)}"
+
+    # Second tensor sharing the same value keeps the entry alive when the first mutates.
+    cu2 = cu.clone()
+    with custom_op_ctx(ref, cu_seqlens=cu2):
+        pass
+    assert len(_CPU_VARLEN_LIVE) == 1
+    cu.copy_(torch.tensor([0, 5, 10], dtype=torch.long))
+    with custom_op_ctx(ref, cu_seqlens=cu):
+        pass
+    assert len(_CPU_VARLEN_LIVE) == 2
+    assert _count_finalizers_for(cu) == 1
+    assert _count_finalizers_for(cu2) == 1
+
+    del cu, cu2
+    gc.collect()
+    assert len(_CPU_VARLEN_LIVE) == 0
+    assert len(_CPU_LIVE_OWNERS) == 0
+
+
+def test_bwd_cu_cache_bounded_finalizers_on_repeated_publish_and_eviction():
+    """_publish_bwd_cu_cache must keep at most 1 weakref.finalize per live cu tensor
+    and detach finalizers immediately on LRU eviction."""
+    import gc
+    import weakref
+
+    import fla.utils as utils
+    from fla.utils.custom_op import (
+        _BWD_CU_CACHE,
+        _BWD_LIVE_OWNERS,
+        _lookup_bwd_cu_cache,
+        _publish_bwd_cu_cache,
+    )
+
+    _BWD_CU_CACHE.clear()
+    _BWD_LIVE_OWNERS.clear()
+    gc.collect()
+
+    def _count_finalizers_for(obj) -> int:
+        return sum(1 for info in weakref.finalize._registry.values() if info.weakref() is obj)
+
+    cu = torch.tensor([0, 32, 64], dtype=torch.long)
+    for i in range(500):
+        _publish_bwd_cu_cache(cu, {"step": i})
+    assert len(_BWD_CU_CACHE) == 1
+    assert len(_BWD_LIVE_OWNERS) == 1
+    assert _count_finalizers_for(cu) == 1
+    assert _lookup_bwd_cu_cache(cu) == {"step": 499}
+
+    # In-place mutation changes _version/key -> retires old key & keeps 1 finalizer.
+    for i in range(100):
+        cu[1] = 10 + (i % 20)
+        _publish_bwd_cu_cache(cu, {"mut": i})
+    assert len(_BWD_CU_CACHE) == 1
+    assert len(_BWD_LIVE_OWNERS) == 1
+    assert _count_finalizers_for(cu) == 1
+
+    # Exceeding bwd_limit detaches evicted tensors' finalizers immediately.
+    bwd_limit = max(64, utils.FLA_TENSOR_CACHE_SIZE * 16)
+    tensors = [torch.tensor([0, i + 1, i + 2], dtype=torch.long) for i in range(bwd_limit + 20)]
+    for idx, t in enumerate(tensors):
+        _publish_bwd_cu_cache(t, {"idx": idx})
+    assert len(_BWD_CU_CACHE) <= bwd_limit
+    assert len(_BWD_LIVE_OWNERS) <= bwd_limit
+    assert _count_finalizers_for(cu) == 0
+    assert _count_finalizers_for(tensors[0]) == 0
+    assert _count_finalizers_for(tensors[-1]) == 1
+
+    del cu, tensors, t
+    gc.collect()
+    assert len(_BWD_CU_CACHE) == 0
+    assert len(_BWD_LIVE_OWNERS) == 0
+
+
+def test_cpu_int_tensor_snapshot_preserves_storage_resizability():
+    """Snapshotting a contiguous CPU cu_seqlens (> 32 elems) must never mark its
+    underlying storage non-resizable (calling .numpy() directly on caller storage would)."""
+    import fla.ops.utils.index as index_mod
+    from fla.utils.custom_op import custom_op_ctx
+    from fla.utils.decorators import _cpu_int_tensor_snapshot
+
+    ref = torch.empty(1)
+    for dtype in (torch.int64, torch.int32):
+        cu = torch.arange(0, 64 * 16, 16, dtype=dtype)
+        assert cu.untyped_storage().resizable()
+        snap = _cpu_int_tensor_snapshot(cu)
+        assert isinstance(snap, bytes)
+        with custom_op_ctx(ref, cu_seqlens=cu):
+            index_mod.prepare_chunk_indices(cu, 64)
+        assert cu.untyped_storage().resizable()
+        cu.resize_(70)
+        assert cu.shape == (70,)
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("op_kind", ["gdn", "kda"])
+@pytest.mark.parametrize("non_contiguous", [False, True])
+def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
+    monkeypatch, backend: str, op_kind: str, non_contiguous: bool,
+):
+    """Exercise the exact device-only / oversized fallback path (_varlen_meta_token_op,
+    _OP_CACHE_STORE, _BWD_CU_CACHE) across stacked training, no_grad, inference_mode,
+    and retain_graph=False -> True -> False switching for both contiguous and
+    non-contiguous cu_seqlens."""
+    import gc
+
+    import fla.ops.gated_delta_rule.chunk as gdn_chunk
+    import fla.ops.kda.chunk as kda_chunk
+    import fla.ops.utils.index as index_mod
+    import fla.utils.custom_op as custom_op_mod
+    import fla.utils.decorators as dec_mod
+
+    # Force CPU tensors through the exact device-only fallback path (`varlen_meta_token`
+    # -> `_OP_CACHE_STORE` -> `_BWD_CU_CACHE`).
+    monkeypatch.setattr(dec_mod, "_CPU_SNAPSHOT_MAX_NUMEL", 0)
+    monkeypatch.setattr(custom_op_mod, "_CPU_SNAPSHOT_MAX_NUMEL", 0)
+
+    orig_seg = index_mod._segmented_arange
+    counts = {"fwd": 0, "bwd": 0, "phase": "fwd"}
+
+    def counted_seg(*args, **kwargs):
+        counts[counts["phase"]] += 1
+        return orig_seg(*args, **kwargs)
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counted_seg)
+
+    if op_kind == "gdn":
+        def fake_gdn_fwd(q, k, v, g, beta, **_kw):
+            return (
+                g.float().clone(), v * 2.0, k.new_zeros(q.shape[0], q.shape[1], v.shape[2], 64),
+                None, None, None, None, None, None,
+            )
+
+        def fake_gdn_bwd(q, k, v, g, beta, A, scale, initial_state, do, dht, **_kw):
+            return (
+                torch.zeros_like(q), torch.zeros_like(k), do * 2.0,
+                torch.zeros_like(beta), torch.zeros_like(g), None, None, None,
+            )
+
+        monkeypatch.setattr(gdn_chunk, "chunk_gated_delta_rule_fwd", fake_gdn_fwd)
+        monkeypatch.setattr(gdn_chunk, "chunk_gated_delta_rule_bwd", fake_gdn_bwd)
+
+        def one_layer(q, k, v, g, beta, cu):
+            return gdn_chunk.chunk_gated_delta_rule(q, k, v, g, beta, cu_seqlens=cu)[0]
+
+        g_shape = (1, 96, 2)
+    else:
+        def fake_kda_fwd(q, k, v, g, beta, **_kw):
+            z = k.new_zeros(q.shape[0], q.shape[1], v.shape[2], 64)
+            return v * 2.0, None, g.float().clone(), z, z.clone(), None, None, None, None, None, None, None
+
+        def fake_kda_bwd(q, k, v, beta, Aqk, Akk, scale, initial_state, do, dht, g, **_kw):
+            return (
+                torch.zeros_like(q), torch.zeros_like(k), do * 2.0,
+                torch.zeros_like(beta), torch.zeros_like(g), None, None, None,
+            )
+
+        monkeypatch.setattr(kda_chunk, "chunk_kda_fwd", fake_kda_fwd)
+        monkeypatch.setattr(kda_chunk, "chunk_kda_bwd", fake_kda_bwd)
+
+        def one_layer(q, k, v, g, beta, cu):
+            return kda_chunk.chunk_kda(q, k, v, g, beta, cu_seqlens=cu)[0]
+
+        g_shape = (1, 96, 2, 16)
+
+    def stacked(q, k, v, g, beta, cu):
+        x = v
+        for _ in range(4):
+            x = one_layer(q, k, x, g, beta, cu)
+        return x
+
+    compiled = torch.compile(stacked, backend=backend, fullgraph=True)
+    cu = (
+        torch.tensor([0, 1, 36, 2, 96, 3], dtype=torch.long)[::2]
+        if non_contiguous
+        else torch.tensor([0, 36, 96], dtype=torch.long)
+    )
+    assert cu.is_contiguous() is (not non_contiguous)
+
+    q = torch.randn(1, 96, 2, 16)
+    k = torch.randn(1, 96, 2, 16)
+    v = torch.randn(1, 96, 2, 16)
+    g = -torch.rand(*g_shape)
+    beta = torch.sigmoid(torch.randn(1, 96, 2))
+
+    # 1) Training (4 stacked layers: 1 fwd build, 0 bwd rebuilds, 1 finalizer on cu).
+    import weakref
+
+    custom_op_mod._BWD_CU_CACHE.clear()
+    custom_op_mod._BWD_LIVE_OWNERS.clear()
+    for _ in range(3):
+        q_t, k_t, v_t, g_t, b_t = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta)]
+        counts["fwd"] = 0
+        counts["bwd"] = 0
+        counts["phase"] = "fwd"
+        out = compiled(q_t, k_t, v_t, g_t, b_t, cu)
+        counts["phase"] = "bwd"
+        out.sum().backward()
+        assert counts["fwd"] == 1, f"Expected 1 device-only fwd build ({op_kind}), got {counts['fwd']}"
+        assert counts["bwd"] == 0, f"Expected 0 device-only bwd rebuilds ({op_kind}), got {counts['bwd']}"
+    fin_count = sum(1 for info in weakref.finalize._registry.values() if info.weakref() is cu)
+    assert fin_count == 1, f"Expected 1 finalizer on cu across repeated runs, got {fin_count}"
+
+    # 2) Stacked inference under torch.no_grad() and torch.inference_mode() runs cleanly
+    #    without aliasing or cache leaks (PyTorch's inference AOT path does not run
+    #    joint-graph fx_graph_cse, so device-only sharing across inference stacks uses
+    #    cu_seqlens_cpu or precomputed chunk_indices).
+    for ctx_mgr in (torch.no_grad, torch.inference_mode):
+        counts["fwd"] = 0
+        counts["phase"] = "fwd"
+        with ctx_mgr():
+            out_inf = compiled(q, k, v, g, beta, cu)
+        assert out_inf.shape == v.shape
+        assert counts["fwd"] >= 1
+
+    # 3) Zero donated buffers on device-only varlen_meta_token path (retain_graph=False -> True -> False).
+    if op_kind == "gdn":
+        import fla.modules.token_shift.ops as ts_ops
+
+        def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+            if cu_seqlens is not None and chunk_indices is None:
+                index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            return x * 2.0, None
+
+        def fake_ts_bwd(dy, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+            if cu_seqlens is not None and chunk_indices is None:
+                index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            return dy * 2.0, None
+
+        monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+        monkeypatch.setattr(ts_ops, "token_shift_bwd", fake_ts_bwd)
+        c_ts = torch.compile(
+            lambda x_i, cu_i: ts_ops.token_shift(x_i, cu_seqlens=cu_i),
+            backend=backend,
+            fullgraph=True,
+        )
+        for retain in (False, True, False):
+            x_t = torch.randn(1, 96, 16, requires_grad=True)
+            counts["fwd"] = 0
+            counts["bwd"] = 0
+            counts["phase"] = "fwd"
+            y_t = c_ts(x_t, cu)
+            counts["phase"] = "bwd"
+            y_t.sum().backward(retain_graph=retain)
+            assert x_t.grad is not None
+            assert counts["fwd"] == 1
+            assert counts["bwd"] == 0
+
+    del cu
+    gc.collect()
+    assert len(custom_op_mod._OP_CACHE_STORE) == 0
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("fullgraph", [True, False])
+def test_compiled_non_contiguous_varlen_metadata_retain_graph_switch(
+    monkeypatch, backend: str, dynamic: bool, fullgraph: bool,
+):
+    """Non-contiguous cu_seqlens / cu_seqlens_cpu must not create AOTAutograd donated
+    buffers on token_shift or causal_conv1d_cp (retain_graph=False -> True -> False
+    must pass across static/dynamic and fullgraph/non-fullgraph compilation) and must
+    incur 0 backward chunk-index rebuilds."""
+    import fla.modules.causal_conv1d.ops as conv_ops
+    import fla.modules.token_shift.ops as ts_ops
+    import fla.ops.utils.index as index_mod
+    from fla.modules.causal_conv1d.cp import causal_conv1d_cp
+    from fla.ops.cp.context import FLACPContext
+    from fla.utils.custom_op import _CPU_LIVE_OWNERS, _CPU_VARLEN_CACHE, _CPU_VARLEN_LIVE
+
+    orig_seg = index_mod._segmented_arange
+    counts = {"fwd": 0, "bwd": 0, "phase": "fwd"}
+
+    def counted_seg(*args, **kwargs):
+        counts[counts["phase"]] += 1
+        return orig_seg(*args, **kwargs)
+
+    def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return x * 2.0, None
+
+    def fake_ts_bwd(dy, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return dy * 2.0, None
+
+    def fake_conv_fwd(x, **_kw):
+        return x * 3.0, None
+
+    def fake_conv_bwd(x, dy, weight=None, bias=None, residual=None, initial_state=None, **_kw):
+        return (
+            dy * 3.0,
+            torch.zeros_like(weight) if weight is not None else None,
+            torch.zeros_like(bias) if bias is not None else None,
+            None,
+            torch.zeros_like(initial_state) if initial_state is not None else None,
+        )
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counted_seg)
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+    monkeypatch.setattr(ts_ops, "token_shift_bwd", fake_ts_bwd)
+    monkeypatch.setattr(conv_ops, "causal_conv1d_fwd", fake_conv_fwd)
+    monkeypatch.setattr(conv_ops, "causal_conv1d_bwd", fake_conv_bwd)
+
+    cu = torch.tensor([0, 1, 36, 2, 96, 3], dtype=torch.long)[::2]
+    cu_cpu = torch.tensor([0, 9, 36, 9, 96, 9], dtype=torch.long)[::2]
+    assert not cu.is_contiguous() and not cu_cpu.is_contiguous()
+
+    # 1) token_shift with non-contiguous cu_seqlens & cu_seqlens_cpu
+    def run_ts(x_i, cu_i, cu_cpu_i):
+        return ts_ops.token_shift(x_i, cu_seqlens=cu_i, cu_seqlens_cpu=cu_cpu_i)
+
+    c_ts = torch.compile(run_ts, backend=backend, fullgraph=fullgraph, dynamic=dynamic)
+    _CPU_VARLEN_CACHE.clear()
+    _CPU_VARLEN_LIVE.clear()
+    _CPU_LIVE_OWNERS.clear()
+    for step, retain in enumerate((False, True, False)):
+        x = torch.randn(1, 96, 16, requires_grad=True)
+        counts["fwd"] = 0
+        counts["bwd"] = 0
+        counts["phase"] = "fwd"
+        y = c_ts(x, cu, cu_cpu)
+        counts["phase"] = "bwd"
+        y.sum().backward(retain_graph=retain)
+        assert x.grad is not None
+        assert counts["fwd"] == (1 if step == 0 else 0)
+        assert counts["bwd"] == 0
+
+    # 2) causal_conv1d_cp with non-contiguous cu_seqlens & cu_seqlens_cpu
+    cp_ctx = FLACPContext(
+        group=None,
+        cu_seqlens=cu,
+        cu_seqlens_cpu=cu_cpu,
+        layout="contiguous",
+        is_first_rank=True,
+        is_last_rank=True,
+        pre_num_ranks=0,
+        post_num_ranks=0,
+        conv1d_kernel_size=4,
+        pre_num_conv_tokens=0,
+    )
+
+    def run_conv_cp(x_i, w_i):
+        return causal_conv1d_cp(x_i, w_i, cp_context=cp_ctx)
+
+    c_conv = torch.compile(run_conv_cp, backend=backend, fullgraph=fullgraph, dynamic=dynamic)
+    _CPU_VARLEN_CACHE.clear()
+    _CPU_VARLEN_LIVE.clear()
+    _CPU_LIVE_OWNERS.clear()
+    for step, retain in enumerate((False, True, False)):
+        x = torch.randn(1, 96, 16, requires_grad=True)
+        w = torch.randn(16, 4, requires_grad=True)
+        counts["fwd"] = 0
+        counts["bwd"] = 0
+        counts["phase"] = "fwd"
+        y = c_conv(x, w)
+        counts["phase"] = "bwd"
+        y.sum().backward(retain_graph=retain)
+        assert x.grad is not None and w.grad is not None
+        assert counts["fwd"] == (1 if step == 0 else 0)
+        assert counts["bwd"] == 0

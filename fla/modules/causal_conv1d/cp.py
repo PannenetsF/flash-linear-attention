@@ -290,12 +290,6 @@ def causal_conv1d_cp(
         )
         return y
 
-    if cu_seqlens is not None:
-        cu_seqlens = cu_seqlens.contiguous()
-    if cu_seqlens_cpu is not None:
-        cu_seqlens_cpu = cu_seqlens_cpu.contiguous()
-    if chunk_indices is not None:
-        chunk_indices = chunk_indices.contiguous()
     meta_token = varlen_meta_token(cu_seqlens, cu_seqlens_cpu) if chunk_indices is None else None
     return _causal_conv1d_cp_fwd_op(
         x,

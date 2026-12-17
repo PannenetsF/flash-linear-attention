@@ -988,6 +988,10 @@ def chunk_gated_delta_rule(
             with entries ordered by sequence and then chunk. The final state is returned separately.
             With `use_graph=True`, `NT` is the static chunk capacity;
             only entries corresponding to actual chunks contain valid states.
+            Under `torch.compile(fullgraph=True)` with `cu_seqlens` and `return_intermediate_states=True`,
+            `NT` is data-dependent when `chunk_indices` is omitted and `use_graph=False`, so either pass
+            precomputed `chunk_indices` (or `use_graph=True`) or enable
+            `torch._dynamo.config.capture_dynamic_output_shape_ops = True`.
 
     Examples::
         >>> import torch

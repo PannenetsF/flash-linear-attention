@@ -28,6 +28,7 @@ from fla.utils.hardware import custom_device_ctx
 _OP_CACHE_LOCK = threading.Lock()
 _ACTIVE_OP_CACHE_DEPTH = 0
 _OP_CACHE_LOCAL = threading.local()
+_CPU_SNAPSHOT_MAX_NUMEL = 65536
 
 
 @contextlib.contextmanager
@@ -40,8 +41,10 @@ def _enter_op_cache(
     global _ACTIVE_OP_CACHE_DEPTH
     prev_cache = getattr(_OP_CACHE_LOCAL, 'cache', None)
     prev_cu = getattr(_OP_CACHE_LOCAL, 'verified_cu', None)
+    prev_cu_contig = getattr(_OP_CACHE_LOCAL, 'verified_cu_contig', None)
     _OP_CACHE_LOCAL.cache = op_cache
     _OP_CACHE_LOCAL.verified_cu = verified_cu
+    _OP_CACHE_LOCAL.verified_cu_contig = None
     with _OP_CACHE_LOCK:
         _ACTIVE_OP_CACHE_DEPTH += 1
     try:
@@ -49,8 +52,15 @@ def _enter_op_cache(
     finally:
         _OP_CACHE_LOCAL.cache = prev_cache
         _OP_CACHE_LOCAL.verified_cu = prev_cu
+        _OP_CACHE_LOCAL.verified_cu_contig = prev_cu_contig
         with _OP_CACHE_LOCK:
             _ACTIVE_OP_CACHE_DEPTH -= 1
+
+
+def _note_verified_cu_contig(src: torch.Tensor, contig: torch.Tensor) -> None:
+    """Propagate verified `cu_seqlens` identity across an internal `.contiguous()` copy."""
+    if contig is not src and getattr(_OP_CACHE_LOCAL, 'verified_cu', None) is src:
+        _OP_CACHE_LOCAL.verified_cu_contig = contig
 
 
 def _cpu_int_tensor_snapshot(t: torch.Tensor) -> tuple[int, ...] | bytes | None:
@@ -65,13 +75,14 @@ def _cpu_int_tensor_snapshot(t: torch.Tensor) -> tuple[int, ...] | bytes | None:
         or t.is_complex()
         or _is_fake_tensor(t)
         or t.layout != torch.strided
-        or t.numel() > 65536
+        or t.numel() > _CPU_SNAPSHOT_MAX_NUMEL
     ):
         return None
     if t.numel() <= 32:
         return tuple(t.detach().reshape(-1).tolist())
     try:
-        return t.detach().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+        # Clone before `.numpy()` so we never mark the caller's CPU storage non-resizable.
+        return t.detach().clone(memory_format=torch.contiguous_format).reshape(-1).view(torch.uint8).numpy().tobytes()
     except (ImportError, RuntimeError):
         return tuple(t.detach().reshape(-1).tolist())
 
@@ -149,6 +160,7 @@ def _op_cache_call(
         bound = tuple(bound_obj.arguments.values())
 
     verified_cu = getattr(_OP_CACHE_LOCAL, 'verified_cu', None)
+    verified_cu_contig = getattr(_OP_CACHE_LOCAL, 'verified_cu_contig', None)
     all_tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
     storage_tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
     key_parts: list[Any] = [fn]
@@ -168,7 +180,9 @@ def _op_cache_call(
             cpu_snap = _cpu_int_tensor_snapshot(arg)
             if cpu_snap is not None:
                 key_parts.append(("C", arg.dtype, tuple(arg.shape), cpu_snap))
-            elif verified_cu is not None and arg is verified_cu:
+            elif (verified_cu is not None and arg is verified_cu) or (
+                verified_cu_contig is not None and arg is verified_cu_contig
+            ):
                 key_parts.append(("CU", arg.device, arg.dtype, tuple(arg.shape)))
             else:
                 if arg.is_inference():

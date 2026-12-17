@@ -337,6 +337,7 @@ def fused_recurrent_delta_rule_bwd(
     scale: float,
     initial_state: torch.Tensor,
     cu_seqlens: torch.LongTensor | None = None,
+    needs_initial_state_grad: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -357,7 +358,9 @@ def fused_recurrent_delta_rule_bwd(
         db = q.new_empty(NV, B, T, H)
     grid = (NV * NK * N * H,)
 
-    if initial_state is not None and initial_state.requires_grad:
+    if needs_initial_state_grad is None:
+        needs_initial_state_grad = initial_state is not None and initial_state.requires_grad
+    if initial_state is not None and needs_initial_state_grad:
         dh0 = torch.empty_like(initial_state, dtype=torch.float32)
     else:
         dh0 = None
@@ -574,6 +577,7 @@ def _fused_recurrent_delta_rule_bwd_op(
     scale: float,
     use_qk_l2norm_in_kernel: bool,
     cu_seqlens: torch.Tensor | None,
+    needs_initial_state_grad: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     with custom_op_ctx(q):
         q, q_rstd, k, k_rstd, u, beta, initial_state, do, dht, cu_seqlens = map(
@@ -590,6 +594,7 @@ def _fused_recurrent_delta_rule_bwd_op(
             scale=scale,
             initial_state=initial_state,
             cu_seqlens=cu_seqlens,
+            needs_initial_state_grad=needs_initial_state_grad,
         )
         if use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)
@@ -612,10 +617,11 @@ def _fused_recurrent_delta_rule_bwd_fake(
     scale: float,
     use_qk_l2norm_in_kernel: bool,
     cu_seqlens: torch.Tensor | None,
+    needs_initial_state_grad: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dh0 = (
         torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format)
-        if initial_state is not None
+        if initial_state is not None and needs_initial_state_grad
         else empty_dummy(q, torch.float32)
     )
     return (
@@ -659,6 +665,7 @@ def _fused_recurrent_delta_rule_backward(ctx, do, dht, _du, _dqn, _dqr, _dkn, _d
     q, q_rstd, k, k_rstd, u, beta, initial_state, cu_seqlens = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(u, dtype=q.dtype)
+    needs_initial_state_grad = bool(ctx.has_initial_state and ctx.needs_input_grad[5])
     dq, dk, dv, db, dh0 = _fused_recurrent_delta_rule_bwd_op(
         q,
         q_rstd,
@@ -672,6 +679,7 @@ def _fused_recurrent_delta_rule_backward(ctx, do, dht, _du, _dqn, _dqr, _dkn, _d
         ctx.scale,
         ctx.use_qk_l2norm_in_kernel,
         cu_seqlens,
+        needs_initial_state_grad,
     )
     return (
         dq,
@@ -679,7 +687,7 @@ def _fused_recurrent_delta_rule_backward(ctx, do, dht, _du, _dqn, _dqr, _dkn, _d
         dv,
         db,
         None,
-        dh0 if ctx.has_initial_state else None,
+        dh0 if needs_initial_state_grad else None,
         None,
         None,
         None,
