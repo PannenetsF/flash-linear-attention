@@ -124,8 +124,9 @@ def _chunk_triadic_gdn_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, save_meta=True) as meta_token:
         q, k, v, k2, q2, g, beta, initial_state, cu_seqlens, chunk_indices = map(
             make_contiguous,
             (q, k, v, k2, q2, g, beta, initial_state, cu_seqlens, chunk_indices),
@@ -174,7 +175,7 @@ def _chunk_triadic_gdn_fwd_op(
             Aqk_out = empty_dummy(k)
             h_out = empty_dummy(k)
             v_new_out = empty_dummy(v)
-        return o, final_state_out, g_out, Ai_out, Aqk_out, h_out, v_new_out
+        return o, final_state_out, g_out, Ai_out, Aqk_out, h_out, v_new_out, meta_token
 
 
 @_chunk_triadic_gdn_fwd_op.register_fake
@@ -195,6 +196,7 @@ def _chunk_triadic_gdn_fwd_fake(
     chunk_size: int,
     save_for_bwd: bool,
 ) -> tuple[
+    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -235,7 +237,7 @@ def _chunk_triadic_gdn_fwd_fake(
         Aqk = empty_dummy(k)
         h = empty_dummy(k)
         v_new = empty_dummy(v)
-    return o, final_state, g_out, Ai, Aqk, h, v_new
+    return o, final_state, g_out, Ai, Aqk, h, v_new, empty_dummy(q, torch.int8)
 
 
 @torch.library.custom_op("fla::chunk_triadic_gdn_bwd", mutates_args=())
@@ -258,6 +260,7 @@ def _chunk_triadic_gdn_bwd_op(
     chunk_indices: torch.Tensor | None,
     scale: float,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -268,7 +271,7 @@ def _chunk_triadic_gdn_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, do, dht, cu_seqlens, chunk_indices = map(
             make_contiguous,
             (q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, do, dht, cu_seqlens, chunk_indices),
@@ -320,6 +323,7 @@ def _chunk_triadic_gdn_bwd_fake(
     chunk_indices: torch.Tensor | None,
     scale: float,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -365,8 +369,8 @@ def _chunk_triadic_gdn_setup_context(ctx, inputs, output):
         chunk_size,
         save_for_bwd,
     ) = inputs
-    o, final_state, g_cumsum, Ai, Aqk, h, v_new = output
-    non_diff = [g_cumsum, Ai, Aqk, h, v_new]
+    o, final_state, g_cumsum, Ai, Aqk, h, v_new, meta_token = output
+    non_diff = [g_cumsum, Ai, Aqk, h, v_new, meta_token]
     if not output_final_state:
         non_diff.append(final_state)
     ctx.mark_non_differentiable(*non_diff)
@@ -386,6 +390,7 @@ def _chunk_triadic_gdn_setup_context(ctx, inputs, output):
         initial_state,
         cu_seqlens,
         chunk_indices,
+        meta_token,
     )
     ctx.scale = scale
     ctx.chunk_size = chunk_size
@@ -394,7 +399,7 @@ def _chunk_triadic_gdn_setup_context(ctx, inputs, output):
 
 
 def _chunk_triadic_gdn_backward(ctx, do, dht, *_unused):
-    q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, cu_seqlens, chunk_indices = ctx.saved_tensors
+    q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, cu_seqlens, chunk_indices, meta_token = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v)
     dq, dk, dv, dk2, dq2, dg, dbeta, dh0 = _chunk_triadic_gdn_bwd_op(
@@ -416,6 +421,7 @@ def _chunk_triadic_gdn_backward(ctx, do, dht, *_unused):
         chunk_indices,
         ctx.scale,
         ctx.chunk_size,
+        meta_token,
     )
     return (
         dq,

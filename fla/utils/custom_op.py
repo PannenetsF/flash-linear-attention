@@ -11,15 +11,42 @@ from __future__ import annotations
 
 import contextlib
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import torch
 
+from fla.utils.decorators import _enter_op_cache
 from fla.utils.hardware import custom_device_ctx
 
 # Fallback registry for non-c10d mock ProcessGroup objects used in unit tests.
 _MOCK_PG_REGISTRY: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
+
+# Per-invocation metadata cache store keyed by `id(meta_token)` and guarded by
+# weakrefs so entries are reclaimed automatically as soon as `meta_token` dies.
+_OP_CACHE_STORE: dict[int, tuple[weakref.ReferenceType[torch.Tensor], dict[Any, Any]]] = {}
+
+
+def _evict_op_cache(tid: int, expected_ref: weakref.ReferenceType[torch.Tensor]) -> None:
+    entry = _OP_CACHE_STORE.get(tid)
+    if entry is not None and entry[0] is expected_ref:
+        _OP_CACHE_STORE.pop(tid, None)
+
+
+def _bind_op_cache(token: torch.Tensor, op_cache: dict[Any, Any]) -> None:
+    tid = id(token)
+    ref = weakref.ref(token)
+    _OP_CACHE_STORE[tid] = (ref, op_cache)
+    weakref.finalize(token, _evict_op_cache, tid, ref)
+
+
+def _lookup_op_cache(token: torch.Tensor | None) -> dict[Any, Any] | None:
+    if token is None:
+        return None
+    entry = _OP_CACHE_STORE.get(id(token))
+    if entry is not None and entry[0]() is token:
+        return entry[1]
+    return None
 
 
 def pack_process_group(group: Any) -> str | None:
@@ -147,18 +174,41 @@ def cp_h0_batch_size(group_name: str | None, meta: Sequence[int] | None) -> int:
     return 2 if meta[0] == 1 else 1
 
 
-def custom_op_ctx(ref: torch.Tensor, *, disable_autocast: bool = True) -> contextlib.AbstractContextManager:
-    """Enter the input tensor's device context, optionally disabling autocast.
+@contextlib.contextmanager
+def custom_op_ctx(
+    ref: torch.Tensor,
+    *,
+    disable_autocast: bool = True,
+    meta_token: torch.Tensor | None = None,
+    save_meta: bool = False,
+) -> Iterator[torch.Tensor | None]:
+    """Enter the input tensor's device context, optionally disabling autocast, and
+    scope `@tensor_cache` lookups to this custom_op invocation.
 
     Mirrors the runtime behavior of `@input_guard` + `@autocast_custom_fwd` /
     `@autocast_custom_bwd` inside `torch.library.custom_op` implementations.
+
+    Scoping `@tensor_cache` per invocation isolates compiled custom_op calls from
+    Inductor buffer reuse (where consecutive ops can receive the same Python tensor
+    wrapper and storage at `_version == 0` with overwritten bytes). When
+    `save_meta=True`, yields a 0-byte `torch.int8` token tensor bound to this
+    invocation's metadata cache so the paired backward custom_op can pass it via
+    `meta_token=` and reuse forward-computed varlen metadata with zero rebuilds.
+    Entries are automatically reclaimed when the token is garbage collected.
     """
-    stack = contextlib.ExitStack()
-    stack.enter_context(custom_device_ctx(ref.device.index))
-    device_type = ref.device.type
-    if disable_autocast and device_type != 'meta':
-        stack.enter_context(torch.amp.autocast(device_type=device_type, enabled=False))
-    return stack
+    token = empty_dummy(ref, dtype=torch.int8) if save_meta else None
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(custom_device_ctx(ref.device.index))
+        device_type = ref.device.type
+        if disable_autocast and device_type != 'meta':
+            stack.enter_context(torch.amp.autocast(device_type=device_type, enabled=False))
+        op_cache = _lookup_op_cache(meta_token)
+        if op_cache is None:
+            op_cache = {}
+        stack.enter_context(_enter_op_cache(op_cache))
+        yield token
+        if token is not None and op_cache:
+            _bind_op_cache(token, op_cache)
 
 
 def register_effectful_op(op: Any) -> None:

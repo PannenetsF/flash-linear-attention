@@ -1729,8 +1729,9 @@ def _chunk_cyfa_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, save_meta=True) as meta_token:
         (
             q_input, k_input, v, g, delta, beta, readout_table,
             q_norm_weight, k_norm_weight, initial_k, initial_v, initial_lambda, cu_seqlens,
@@ -1824,6 +1825,7 @@ def _chunk_cyfa_fwd_op(
             weights if save_for_bwd else empty_dummy(q_input),
             q_rstd if save_for_bwd else empty_dummy(q_input, dtype=torch.float32),
             k_rstd if save_for_bwd else empty_dummy(q_input, dtype=torch.float32),
+            meta_token,
         )
 
 
@@ -1862,7 +1864,7 @@ def _chunk_cyfa_fwd_fake(
         weights = empty_dummy(q)
         q_rstd = empty_dummy(q, dtype=torch.float32)
         k_rstd = empty_dummy(q, dtype=torch.float32)
-    return out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd
+    return out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd, empty_dummy(q, torch.int8)
 
 
 @torch.library.custom_op("fla::chunk_cyfa_bwd", mutates_args=())
@@ -1894,6 +1896,7 @@ def _chunk_cyfa_bwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     needs_readout_grad: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1908,7 +1911,7 @@ def _chunk_cyfa_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q_saved):
+    with custom_op_ctx(q_saved, meta_token=meta_token):
         (
             q_saved, k_saved, v, q_norm_weight, k_norm_weight, delta, beta, g,
             lambdas, readout_table, raw_logits, weights,
@@ -2088,7 +2091,7 @@ def _chunk_cyfa_bwd_fake(
     lambdas, readout_table, raw_logits, weights,
     initial_k, initial_v, initial_lambda, q_rstd, k_rstd,
     do, dhkt, dhvt, dlt, q_norm_eps, k_norm_eps, scale,
-    cu_seqlens, cu_seqlens_cpu, needs_readout_grad,
+    cu_seqlens, cu_seqlens_cpu, needs_readout_grad, meta_token=None,
 ):
     return (
         torch.empty_like(q_saved, memory_format=torch.contiguous_format),
@@ -2113,9 +2116,9 @@ def _chunk_cyfa_setup_context(ctx, inputs, output):
         initial_k, initial_v, initial_lambda, output_final_state,
         cu_seqlens, cu_seqlens_cpu, checkpoint_level, save_for_bwd,
     ) = inputs
-    out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd = output
+    out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd, meta_token = output
     ctx.set_materialize_grads(False)
-    non_diff = [g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd]
+    non_diff = [g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd, meta_token]
     if not output_final_state:
         non_diff.extend([hkt, hvt, flt])
     ctx.mark_non_differentiable(*non_diff)
@@ -2125,7 +2128,7 @@ def _chunk_cyfa_setup_context(ctx, inputs, output):
         g_cs, lambdas, readout_table,
         raw_logits if has_raw_logits else None,
         weights, initial_k, initial_v, initial_lambda,
-        q_rstd, k_rstd, cu_seqlens, cu_seqlens_cpu,
+        q_rstd, k_rstd, cu_seqlens, cu_seqlens_cpu, meta_token,
     )
     ctx.g_dtype = g.dtype
     ctx.q_norm_eps = float(q_norm_eps)
@@ -2142,7 +2145,7 @@ def _chunk_cyfa_backward(ctx, do, dhkt, dhvt, dlt, *_unused):
         q_saved, k_saved, v, q_norm_weight, k_norm_weight, delta, beta,
         g_cs, lambdas, readout_table, raw_logits, weights,
         initial_k, initial_v, initial_lambda,
-        q_rstd, k_rstd, cu_seqlens, cu_seqlens_cpu,
+        q_rstd, k_rstd, cu_seqlens, cu_seqlens_cpu, meta_token,
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q_saved.dtype)
@@ -2160,7 +2163,7 @@ def _chunk_cyfa_backward(ctx, do, dhkt, dhvt, dlt, *_unused):
         initial_k, initial_v, initial_lambda, q_rstd, k_rstd,
         do, dhkt, dhvt, dlt,
         ctx.q_norm_eps, ctx.k_norm_eps, ctx.scale,
-        cu_seqlens, cu_seqlens_cpu, needs_readout_grad,
+        cu_seqlens, cu_seqlens_cpu, needs_readout_grad, meta_token,
     )
     return (
         dq,

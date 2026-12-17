@@ -123,8 +123,9 @@ def _chunk_gated_oja_rule2_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, save_meta=True) as meta_token:
         q, k, v, gv, b, c, initial_state, cu_seqlens = map(
             make_contiguous,
             (q, k, v, gv, b, c, initial_state, cu_seqlens),
@@ -171,7 +172,7 @@ def _chunk_gated_oja_rule2_fwd_op(
             q_rstd_out = empty_dummy(q, torch.float32)
             k_norm_out = empty_dummy(k)
             k_rstd_out = empty_dummy(k, torch.float32)
-        return o, final_state_out, gv_out, A_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out
+        return o, final_state_out, gv_out, A_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out, meta_token
 
 
 @_chunk_gated_oja_rule2_fwd_op.register_fake
@@ -192,6 +193,7 @@ def _chunk_gated_oja_rule2_fwd_fake(
     chunk_size: int,
     save_for_bwd: bool,
 ) -> tuple[
+    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -224,7 +226,7 @@ def _chunk_gated_oja_rule2_fwd_fake(
         q_rstd = empty_dummy(q, torch.float32)
         k_norm = empty_dummy(k)
         k_rstd = empty_dummy(k, torch.float32)
-    return o, final_state, gv_out, A, q_norm, q_rstd, k_norm, k_rstd
+    return o, final_state, gv_out, A, q_norm, q_rstd, k_norm, k_rstd, empty_dummy(q, torch.int8)
 
 
 @torch.library.custom_op("fla::chunk_gated_oja_rule2_bwd", mutates_args=())
@@ -248,6 +250,7 @@ def _chunk_gated_oja_rule2_bwd_op(
     use_q_l2norm: bool,
     use_k_l2norm: bool,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -257,7 +260,7 @@ def _chunk_gated_oja_rule2_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, meta_token=meta_token):
         q, q_rstd, k, k_rstd, v, gv, b, c, A, o, initial_state, do, dht, cu_seqlens = map(
             make_contiguous,
             (q, q_rstd, k, k_rstd, v, gv, b, c, A, o, initial_state, do, dht, cu_seqlens),
@@ -313,6 +316,7 @@ def _chunk_gated_oja_rule2_bwd_fake(
     use_q_l2norm: bool,
     use_k_l2norm: bool,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -356,8 +360,8 @@ def _chunk_gated_oja_rule2_setup_context(ctx, inputs, output):
         chunk_size,
         save_for_bwd,
     ) = inputs
-    o, final_state, gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd = output
-    non_diff = [gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd]
+    o, final_state, gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, meta_token = output
+    non_diff = [gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, meta_token]
     if not output_final_state:
         non_diff.append(final_state)
     ctx.mark_non_differentiable(*non_diff)
@@ -376,6 +380,7 @@ def _chunk_gated_oja_rule2_setup_context(ctx, inputs, output):
         initial_state,
         cu_seqlens,
         cu_seqlens_cpu,
+        meta_token,
     )
     ctx.scale = scale
     ctx.use_q_l2norm = use_q_l2norm
@@ -386,7 +391,7 @@ def _chunk_gated_oja_rule2_setup_context(ctx, inputs, output):
 
 
 def _chunk_gated_oja_rule2_backward(ctx, do, dht, *_unused):
-    q, q_rstd, k, k_rstd, v, gv, b, c, A, o, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    q, q_rstd, k, k_rstd, v, gv, b, c, A, o, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(o)
     dq, dk, dv, dgv, db, dc, dh0 = _chunk_gated_oja_rule2_bwd_op(
@@ -409,6 +414,7 @@ def _chunk_gated_oja_rule2_backward(ctx, do, dht, *_unused):
         ctx.use_q_l2norm,
         ctx.use_k_l2norm,
         ctx.chunk_size,
+        meta_token,
     )
     return (
         dq,

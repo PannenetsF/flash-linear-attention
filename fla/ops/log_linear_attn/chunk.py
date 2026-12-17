@@ -23,7 +23,7 @@ from fla.utils import (
     autotune_cache_kwargs,
     input_guard,
     maxnreg_kwargs,
-    weak_tensor_cache,
+    tensor_cache,
 )
 from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
@@ -1150,7 +1150,7 @@ def _log_linear_num_levels(seq_len: int, chunk_size: int = 64) -> int:
     return max_level + 2
 
 
-@weak_tensor_cache
+@tensor_cache
 def _prepare_max_sequence_length(cu_seqlens: torch.Tensor) -> int:
     return int(torch.diff(cu_seqlens).max().item())
 
@@ -1567,8 +1567,9 @@ def _chunk_log_linear_attn_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, save_meta=True) as meta_token:
         (
             q,
             k,
@@ -1791,7 +1792,7 @@ def _chunk_log_linear_attn_fwd_op(
                 L=L,
                 BT=BT,
             )
-            return o_out, g_out, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev
+            return o_out, g_out, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev, meta_token
 
         return (
             o_out,
@@ -1803,6 +1804,7 @@ def _chunk_log_linear_attn_fwd_op(
             empty_dummy(v),
             empty_dummy(g, torch.float32),
             empty_dummy(level_scales),
+            meta_token,
         )
 
 
@@ -1826,6 +1828,7 @@ def _chunk_log_linear_attn_fwd_fake(
     save_for_bwd: bool,
     max_sequence_length: int | None = None,
 ) -> tuple[
+    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -1861,7 +1864,7 @@ def _chunk_log_linear_attn_fwd_fake(
         v_prev = v.new_empty(B, BT, H, V)
         g_prev = g.new_empty(B, BT, H, dtype=torch.float32)
         level_scales_prev = level_scales.new_empty(B, BT, H, L)
-        return o, g_out, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev
+        return o, g_out, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev, empty_dummy(q, torch.int8)
     return (
         o,
         g_out,
@@ -1872,6 +1875,7 @@ def _chunk_log_linear_attn_fwd_fake(
         empty_dummy(v),
         empty_dummy(g, torch.float32),
         empty_dummy(level_scales),
+        empty_dummy(q, torch.int8),
     )
 
 
@@ -1885,8 +1889,9 @@ def _chunk_log_linear_attn_bwd_op(
     do: torch.Tensor,
     cu_seqlens: torch.Tensor | None,
     scale: float,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, g, level_scales, do, cu_seqlens = map(
             make_contiguous,
             (q, k, v, g, level_scales, do, cu_seqlens),
@@ -2044,6 +2049,7 @@ def _chunk_log_linear_attn_bwd_fake(
     do: torch.Tensor,
     cu_seqlens: torch.Tensor | None,
     scale: float,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
         torch.empty_like(q, dtype=v.dtype, memory_format=torch.contiguous_format),
@@ -2074,10 +2080,10 @@ def _chunk_log_linear_attn_setup_context(ctx, inputs, output):
         save_for_bwd,
         _max_sequence_length,
     ) = inputs
-    o, g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev = output
-    ctx.mark_non_differentiable(g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev)
+    o, g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev, meta_token = output
+    ctx.mark_non_differentiable(g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev, meta_token)
     ctx.set_materialize_grads(False)
-    ctx.save_for_backward(q, k, v, g_cumsum, level_scales, cu_seqlens)
+    ctx.save_for_backward(q, k, v, g_cumsum, level_scales, cu_seqlens, meta_token)
     ctx.has_initial_state = h0 is not None
     ctx.scale = scale
     ctx.q_dtype = q.dtype
@@ -2091,7 +2097,7 @@ def _chunk_log_linear_attn_backward(ctx, do, *_unused):
         raise NotImplementedError(
             "Backward pass is not implemented for log-linear attention with a prefilled kernel.",
         )
-    q, k, v, g, level_scales, cu_seqlens = ctx.saved_tensors
+    q, k, v, g, level_scales, cu_seqlens, meta_token = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v)
     dq, dk, dv, dg, dl = _chunk_log_linear_attn_bwd_op(
@@ -2103,6 +2109,7 @@ def _chunk_log_linear_attn_backward(ctx, do, *_unused):
         do,
         cu_seqlens,
         ctx.scale,
+        meta_token,
     )
     return (
         dq.to(ctx.q_dtype),
@@ -2215,7 +2222,7 @@ def chunk_log_linear_attn(
     else:
         h0 = offsets = q_prev_in = k_prev_in = v_prev_in = g_prev_in = level_scales_prev_in = None
 
-    o, _, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev = call_contiguous_op(
+    o, _, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev, _ = call_contiguous_op(
         _chunk_log_linear_attn_fwd_op,
         q,
         k,

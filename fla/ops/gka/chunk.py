@@ -29,8 +29,8 @@ def _chunk_gka_solve_fwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q):
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q, save_meta=True) as meta_token:
         q, k, gk, initial_state, cu_seqlens = make_contiguous(q, k, gk, initial_state, cu_seqlens)
         chunk_size = 64
         chunk_indices = None
@@ -70,6 +70,7 @@ def _chunk_gka_solve_fwd_op(
             ht if ht is not None else empty_dummy(q, dtype=torch.float32),
             fro if save_for_bwd else empty_dummy(q, dtype=torch.float32),
             gk_cs if (gk_cs is not None and save_for_bwd) else empty_dummy(q, dtype=torch.float32),
+            meta_token,
         )
 
 
@@ -84,7 +85,7 @@ def _chunk_gka_solve_fwd_fake(
     ht = q.new_empty(N, H, K, K, dtype=torch.float32) if output_final_state else empty_dummy(q, dtype=torch.float32)
     fro = q.new_empty(B, T, H, dtype=torch.float32) if save_for_bwd else empty_dummy(q, dtype=torch.float32)
     gk_cs = gk.new_empty(gk.shape, dtype=torch.float32) if (gk is not None and save_for_bwd) else empty_dummy(q, dtype=torch.float32)
-    return x, ht, fro, gk_cs
+    return x, ht, fro, gk_cs, empty_dummy(q, torch.int8)
 
 
 @torch.library.custom_op("fla::chunk_gka_solve_bwd", mutates_args=())
@@ -100,8 +101,9 @@ def _chunk_gka_solve_bwd_op(
     num_iter: int,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(k):
+    with custom_op_ctx(k, meta_token=meta_token):
         k, x, fro, gk_cs, initial_state, dx, dht, cu_seqlens = make_contiguous(
             k, x, fro, gk_cs, initial_state, dx, dht, cu_seqlens,
         )
@@ -178,7 +180,7 @@ def _chunk_gka_solve_bwd_op(
 @_chunk_gka_solve_bwd_op.register_fake
 def _chunk_gka_solve_bwd_fake(
     k, x, fro, gk_cs, initial_state, dx, dht,
-    ridge_ratio, num_iter, cu_seqlens, cu_seqlens_cpu,
+    ridge_ratio, num_iter, cu_seqlens, cu_seqlens_cpu, meta_token=None,
 ):
     return (
         torch.empty_like(x, memory_format=torch.contiguous_format),
@@ -193,16 +195,16 @@ def _chunk_gka_solve_setup_context(ctx, inputs, output):
         q, k, gk, ridge_ratio, num_iter, initial_state,
         output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd,
     ) = inputs
-    x, ht, fro, gk_cs = output
+    x, ht, fro, gk_cs, meta_token = output
     ctx.set_materialize_grads(False)
-    non_diff = [fro, gk_cs]
+    non_diff = [fro, gk_cs, meta_token]
     if not output_final_state:
         non_diff.append(ht)
     ctx.mark_non_differentiable(*non_diff)
     ctx.save_for_backward(
         k, x, fro,
         gk_cs if gk is not None else None,
-        initial_state, cu_seqlens, cu_seqlens_cpu,
+        initial_state, cu_seqlens, cu_seqlens_cpu, meta_token,
     )
     ctx.gk_dtype = gk.dtype if gk is not None else None
     ctx.ridge_ratio = ridge_ratio
@@ -212,14 +214,14 @@ def _chunk_gka_solve_setup_context(ctx, inputs, output):
 
 
 def _chunk_gka_solve_backward(ctx, dx, dht, *_unused):
-    k, x, fro, gk_cs, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    k, x, fro, gk_cs, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
     if dx is None:
         dx = torch.zeros_like(x)
     if not ctx.output_final_state:
         dht = None
     dq, dk, dgk, dh0 = _chunk_gka_solve_bwd_op(
         k, x, fro, gk_cs, initial_state, dx, dht,
-        ctx.ridge_ratio, ctx.num_iter, cu_seqlens, cu_seqlens_cpu,
+        ctx.ridge_ratio, ctx.num_iter, cu_seqlens, cu_seqlens_cpu, meta_token,
     )
     return (
         dq,
@@ -522,7 +524,7 @@ def chunk_gka(
         )
     else:
         save_for_bwd = needs_backward(q, k, gk, h_kk0)
-        x, h_kk_out, _, _ = call_contiguous_op(
+        x, h_kk_out, *_ = call_contiguous_op(
             _chunk_gka_solve_fwd_op,
             q,
             k,

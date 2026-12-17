@@ -1289,45 +1289,130 @@ def test_varlen_multi_microbatch_zero_backward_index_rebuilds(monkeypatch, backe
     assert "bwd" not in segmented_calls, f"Unexpected backward _segmented_arange rebuilds: {segmented_calls}"
 
 
-def test_weak_tensor_cache_lifetime_canonicalization_and_gc():
+def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
     import gc
     import weakref
 
-    from fla.utils import weak_tensor_cache
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from fla import utils
+    from fla.utils import tensor_cache
+    from fla.utils.custom_op import _OP_CACHE_STORE, custom_op_ctx
+    from fla.utils.decorators import _enter_op_cache
 
     calls = {"n": 0}
 
-    @weak_tensor_cache
+    @tensor_cache
     def compute(cu, chunk_size=64, cu_cpu=None):
         calls["n"] += 1
         return cu + chunk_size
 
-    @weak_tensor_cache
+    @tensor_cache
     def identity_on_cpu(cu):
         calls["n"] += 1
         return cu
 
-    # 9 live tensors must all remain cached without eviction.
+    @tensor_cache
+    def returning_view(cu):
+        calls["n"] += 1
+        return cu.view(-1)
+
+    ref = torch.empty(1)
+
+    # 9 distinct invocations each carry their own meta_token without evicting one another.
     tensors = [torch.tensor([0, i + 1], dtype=torch.int32) for i in range(9)]
-    outs = [compute(t, 64) for t in tensors]
-    assert calls["n"] == 9
-    for t, out in zip(tensors, outs, strict=True):
-        # Canonicalized positional vs keyword arguments share the same entry.
-        assert compute(cu=t, chunk_size=64, cu_cpu=None) is out
+    tokens = []
+    outs = []
+    for t in tensors:
+        with custom_op_ctx(ref, save_meta=True) as token:
+            outs.append(compute(t, 64))
+            tokens.append(token)
     assert calls["n"] == 9
 
-    # In-place mutation invalidates immediately.
-    tensors[0].add_(1)
-    assert compute(tensors[0], 64) is not outs[0]
+    # Paired backward contexts hit canonicalized positional/keyword arguments via meta_token.
+    for t, out, token in zip(tensors, outs, tokens, strict=True):
+        with custom_op_ctx(ref, meta_token=token):
+            assert compute(cu=t, chunk_size=64, cu_cpu=None) is out
+    assert calls["n"] == 9
+
+    # Separate invocations are strictly isolated (never share op_cache across invocations).
+    with custom_op_ctx(ref, save_meta=True) as token_iso:
+        assert compute(tensors[0], 64) is not outs[0]
     assert calls["n"] == 10
+    del token_iso
 
-    # Self-returning function must not keep the input tensor alive past GC.
+    # Distinct view wrappers over the same storage share an entry within a paired fwd/bwd,
+    # different offsets miss, and in-place base mutations invalidate immediately.
+    base = torch.tensor([-1, 0, 6, 16, -1], dtype=torch.int32)
+    v1 = base[1:4]
+    v2 = base[1:4]
+    v_other = base[0:3]
+    with custom_op_ctx(ref, save_meta=True) as view_token:
+        out1 = compute(v1, 64)
+    with custom_op_ctx(ref, meta_token=view_token):
+        assert compute(v2, 64) is out1
+        assert calls["n"] == 11
+        out_other = compute(v_other, 64)
+        assert out_other is not out1
+        assert calls["n"] == 12
+        base[2] = 9
+        assert compute(v2, 64) is not out1
+        assert calls["n"] == 13
+
+    # Self-returning and aliasing-view-returning helpers must not pin input storage past GC.
+    storage_ref = weakref.ref(base.untyped_storage())
+    with custom_op_ctx(ref, save_meta=True) as alias_token:
+        returning_view(v1)
+    del out1, out_other, v1, v2, v_other, base, view_token, alias_token
+    gc.collect()
+    assert storage_ref() is None
+
     t_self = torch.tensor([0, 16], dtype=torch.int32)
     ref_self = weakref.ref(t_self)
-    assert identity_on_cpu(t_self) is t_self
-    del t_self
+    with custom_op_ctx(ref, save_meta=True) as self_token:
+        assert identity_on_cpu(t_self) is t_self
+    del t_self, self_token
     gc.collect()
     assert ref_self() is None
+
+    # Dropping tokens immediately evicts _OP_CACHE_STORE entries via refcounting even with gc disabled.
+    gc.disable()
+    try:
+        del token
+        tokens.clear()
+        assert len(_OP_CACHE_STORE) == 0
+    finally:
+        gc.enable()
+
+    # FakeTensor inputs bypass invocation-scoped caching.
+    prev_calls = calls["n"]
+    with _enter_op_cache({}), FakeTensorMode():
+        ft = torch.tensor([0, 6, 16], dtype=torch.int32)
+        compute(ft, 64)
+        compute(ft, 64)
+    assert calls["n"] == prev_calls + 2
+
+    # FLA_TENSOR_CACHE_SIZE <= 0 disables invocation-scoped caching and never crashes decoration.
+    t = torch.tensor([0, 8], dtype=torch.int32)
+    monkeypatch.setattr(utils, "FLA_TENSOR_CACHE_SIZE", 0)
+    with custom_op_ctx(ref, save_meta=True) as disabled_token:
+        out_a = compute(t, 64)
+        out_b = compute(t, 64)
+    assert out_a is not out_b
+    assert len(_OP_CACHE_STORE) == 0
+    del disabled_token
+
+    import fla.utils.decorators as dec_mod
+
+    monkeypatch.setattr(dec_mod, "FLA_TENSOR_CACHE_SIZE", -1)
+
+    @tensor_cache
+    def neg_size_fn(x):
+        return x + 1
+
+    r1 = neg_size_fn(t)
+    r2 = neg_size_fn(t)
+    assert r1 is not r2
 
 
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
@@ -1739,70 +1824,139 @@ def test_varlen_contiguous_view_zero_backward_rebuilds(monkeypatch, backend: str
     assert bwd_rebuilds[0] == 0, f"Expected 0 backward metadata rebuilds for {op_name} ({view_kind}), got {bwd_rebuilds[0]}"
 
 
-def test_weak_tensor_cache_views_fake_bypass_and_token_cache_bound(monkeypatch):
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("train", [False, True])
+def test_inductor_buffer_reuse_no_stale_chunk_indices(monkeypatch, dynamic: bool, train: bool):
+    """Inductor may reuse a dead intermediate cu_seqlens buffer (same storage and
+    _version == 0, overwritten bytes) across consecutive custom_op calls.
+    Invocation-scoped caching must never return stale chunk indices from the earlier call."""
     import gc
-    import weakref
 
-    from torch._subclasses.fake_tensor import FakeTensorMode
+    import fla.modules.causal_conv1d.cp as conv_cp
+    import fla.modules.causal_conv1d.ops as conv_ops
+    from fla.ops.cp.context import FLACPContext
+    from fla.utils.custom_op import _OP_CACHE_STORE
 
+    seen_num_chunks: list[int] = []
+
+    class _PoisonedFwdKernel:
+        def __getitem__(self, _grid):
+            def _launch(*, x, y, weight, cu_seqlens, chunk_indices, BT, **_kw):
+                y.fill_(float("nan"))
+                seen_num_chunks.append(len(chunk_indices))
+                for idx_n, idx_t in chunk_indices.tolist():
+                    bos = int(cu_seqlens[idx_n].item())
+                    eos = int(cu_seqlens[idx_n + 1].item())
+                    start = bos + idx_t * BT
+                    end = min(start + BT, eos)
+                    y[:, start:end, :] = x[:, start:end, :] * weight[:, 0].view(1, 1, -1)
+            return _launch
+
+    class _PoisonedBwdKernel:
+        def __getitem__(self, _grid):
+            def _launch(*, dy, dx, dw, weight, cu_seqlens, chunk_indices, BT, **_kw):
+                dx.fill_(float("nan"))
+                for idx_n, idx_t in chunk_indices.tolist():
+                    bos = int(cu_seqlens[idx_n].item())
+                    eos = int(cu_seqlens[idx_n + 1].item())
+                    start = bos + idx_t * BT
+                    end = min(start + BT, eos)
+                    dx[:, start:end, :] = dy[:, start:end, :] * weight[:, 0].view(1, 1, -1)
+                if dw is not None:
+                    dw.zero_()
+            return _launch
+
+    monkeypatch.setattr(conv_ops, "causal_conv1d_fwd_kernel", _PoisonedFwdKernel())
+    monkeypatch.setattr(conv_ops, "causal_conv1d_bwd_kernel", _PoisonedBwdKernel())
+
+    def fn(x1, x2, w, cu_raw1, cu_raw2):
+        cu1 = cu_raw1 - 1
+        cp1 = FLACPContext(
+            cu_seqlens=cu1,
+            pre_num_ranks=0,
+            post_num_ranks=0,
+            pre_num_conv_tokens=0,
+            is_last_rank=True,
+            is_first_rank=True,
+            conv1d_kernel_size=3,
+            group=None,
+        )
+        y1 = conv_cp.causal_conv1d_cp(x=x1, weight=w, cp_context=cp1, chunk_size=64)
+        cu2 = cu_raw2 - 1
+        cp2 = FLACPContext(
+            cu_seqlens=cu2,
+            pre_num_ranks=0,
+            post_num_ranks=0,
+            pre_num_conv_tokens=0,
+            is_last_rank=True,
+            is_first_rank=True,
+            conv1d_kernel_size=3,
+            group=None,
+        )
+        y2 = conv_cp.causal_conv1d_cp(x=x2, weight=w, cp_context=cp2, chunk_size=64)
+        return y1 + y2
+
+    torch.manual_seed(0)
+    x1 = torch.randn(1, 128, 8, requires_grad=train)
+    x2 = torch.randn(1, 128, 8, requires_grad=train)
+    w = torch.randn(8, 3, requires_grad=train)
+    cu_raw1 = torch.tensor([1, 65, 129], dtype=torch.int32)  # cu1=[0, 64, 128] -> 2 chunks
+    cu_raw2 = torch.tensor([1, 66, 129], dtype=torch.int32)  # cu2=[0, 65, 128] -> 3 chunks
+
+    compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=dynamic)
+
+    gc.disable()
+    try:
+        seen_num_chunks.clear()
+        with torch.set_grad_enabled(train):
+            out = compiled(x1, x2, w, cu_raw1, cu_raw2)
+        assert seen_num_chunks == [2, 3], f"Expected [2, 3] chunks, got {seen_num_chunks}"
+        assert not torch.isnan(out).any(), "Stale chunk indices left unwritten NaN tokens in output"
+        expected = (x1.detach() + x2.detach()) * w.detach()[:, 0].view(1, 1, -1)
+        torch.testing.assert_close(out.detach(), expected)
+        if train:
+            out.sum().backward()
+            assert not torch.isnan(x1.grad).any()
+            assert not torch.isnan(x2.grad).any()
+            torch.testing.assert_close(x1.grad, w.detach()[:, 0].view(1, 1, -1).expand_as(x1))
+            torch.testing.assert_close(x2.grad, w.detach()[:, 0].view(1, 1, -1).expand_as(x2))
+        del out
+        assert len(_OP_CACHE_STORE) == 0
+    finally:
+        gc.enable()
+
+
+def test_eager_tensor_cache_set_storage_aliasing_safe():
+    """Eager tensor_cache uses tensor object identity so .set_() storage aliases with
+    independent version counters cannot return stale chunk indices."""
+    from fla.ops.utils.index import prepare_chunk_indices
+
+    base = torch.tensor([0, 64, 128], dtype=torch.long)
+    other = torch.empty(0, dtype=base.dtype).set_(base)
+
+    assert len(prepare_chunk_indices(other, 64)) == 2
+    base[1] = 65
+    assert len(prepare_chunk_indices(base, 64)) == 3
+
+
+def test_tensor_cache_shared_storage_views_bounded_retention():
+    """1,024 distinct views of one long-lived cu_seqlens storage must stay bounded by
+    FLA_TENSOR_CACHE_SIZE (matching main) and leave _OP_CACHE_STORE empty."""
     import fla.ops.utils.index as index_mod
     from fla import utils
-    from fla.utils import weak_tensor_cache
+    from fla.utils.custom_op import _OP_CACHE_STORE
 
-    calls = {"n": 0}
+    backing = torch.arange(0, 1030, dtype=torch.long) * 64
+    for i in range(1024):
+        view = backing[i : i + 3] - backing[i]
+        index_mod.prepare_chunk_indices(view, 64)
+        index_mod.prepare_chunk_offsets(view, 64)
+        index_mod.prepare_lens(view)
 
-    @weak_tensor_cache
-    def compute(cu):
-        calls["n"] += 1
-        return cu + 1
-
-    @weak_tensor_cache
-    def returning_view(cu):
-        calls["n"] += 1
-        return cu.view(-1)
-
-    # Different Python view wrappers over the same storage slice share a cache entry.
-    base = torch.tensor([-1, 0, 6, 16, -1], dtype=torch.int32)
-    v1 = base[1:4]
-    v2 = base[1:4]
-    v_other = base[0:3]
-    out1 = compute(v1)
-    assert compute(v2) is out1
-    assert calls["n"] == 1
-    # Different storage offset misses cleanly.
-    out_other = compute(v_other)
-    assert out_other is not out1
-    assert calls["n"] == 2
-    # In-place mutation of base invalidates views via shared version counter.
-    base[2] = 9
-    assert compute(v2) is not out1
-    assert calls["n"] == 3
-
-    # Returning a distinct view aliasing input storage must not pin storage past GC.
-    storage_ref = weakref.ref(base.untyped_storage())
-    returning_view(v1)
-    del out1, out_other, v1, v2, v_other, base
-    gc.collect()
-    assert storage_ref() is None
-
-    # FakeTensor inputs must bypass weak_tensor_cache completely (even outside torch.compile).
-    prev_calls = calls["n"]
-    with FakeTensorMode():
-        ft = torch.tensor([0, 6, 16], dtype=torch.int32)
-        compute(ft)
-        compute(ft)
-    assert calls["n"] == prev_calls + 2
-
-    # FLA_TENSOR_CACHE_SIZE <= 0 disables weak_tensor_cache.
-    t = torch.tensor([0, 8], dtype=torch.int32)
-    out_enabled = compute(t)
-    assert compute(t) is out_enabled
-    monkeypatch.setattr(utils, "FLA_TENSOR_CACHE_SIZE", 0)
-    assert compute(t) is not out_enabled
-
-    # Token-level helpers remain bounded by tensor_cache (FLA_TENSOR_CACHE_SIZE).
-    monkeypatch.setattr(utils, "FLA_TENSOR_CACHE_SIZE", 4)
     for helper in (
+        index_mod.prepare_chunk_indices,
+        index_mod.prepare_chunk_offsets,
+        index_mod.prepare_lens,
         index_mod.prepare_position_ids,
         index_mod.prepare_sequence_ids,
         index_mod.prepare_token_indices,
@@ -1812,4 +1966,118 @@ def test_weak_tensor_cache_views_fake_bypass_and_token_cache_bound(monkeypatch):
             for cell in (helper.__closure__ or ())
             if hasattr(cell.cell_contents, "maxlen")
         ]
-        assert len(cell_deques) == 1 and cell_deques[0].maxlen == utils.FLA_TENSOR_CACHE_SIZE
+        assert len(cell_deques) == 1
+        assert cell_deques[0].maxlen == utils.FLA_TENSOR_CACHE_SIZE
+        assert len(cell_deques[0]) <= utils.FLA_TENSOR_CACHE_SIZE
+    assert len(_OP_CACHE_STORE) == 0
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_causal_conv1d_activation_recompute_forwards_chunk_size(monkeypatch, backend: str, dynamic: bool):
+    """Activation recomputation inside causal_conv1d_bwd must forward chunk_size (not
+    silently revert to 64) for both causal_conv1d_cp and CausalConv1dFunction."""
+    import fla.modules.causal_conv1d.cp as conv_cp
+    import fla.modules.causal_conv1d.ops as conv_ops
+    from fla.ops.cp.context import FLACPContext
+
+    fwd_bt_seen: list[int] = []
+    bwd_bt_seen: list[int] = []
+
+    class _FwdKernel:
+        def __getitem__(self, _grid):
+            def _launch(*, x, y, weight, cu_seqlens, chunk_indices, BT, ACTIVATION, **_kw):
+                fwd_bt_seen.append(BT)
+                y.fill_(float("nan"))
+                # Mirror real Triton kernel: iterate over chunk_indices with stride BT.
+                # If chunk_indices was built for BT=128 (1 chunk for T=96) but fwd is
+                # wrongly invoked with BT=64, tokens [64:96] are left as NaN!
+                if cu_seqlens is not None:
+                    for idx_n, idx_t in chunk_indices.tolist():
+                        bos = int(cu_seqlens[idx_n].item())
+                        eos = int(cu_seqlens[idx_n + 1].item())
+                        start = bos + idx_t * BT
+                        end = min(start + BT, eos)
+                        val = x[:, start:end, :] * weight[:, 0].view(1, 1, -1)
+                        if ACTIVATION in ("silu", "swish"):
+                            val = torch.nn.functional.silu(val)
+                        y[:, start:end, :] = val
+                else:
+                    val = x * weight[:, 0].view(1, 1, -1)
+                    if ACTIVATION in ("silu", "swish"):
+                        val = torch.nn.functional.silu(val)
+                    y.copy_(val)
+            return _launch
+
+    class _BwdKernel:
+        def __getitem__(self, _grid):
+            def _launch(*, y, dy, dx, dw, weight, BT, ACTIVATION, **_kw):
+                bwd_bt_seen.append(BT)
+                if ACTIVATION in ("silu", "swish"):
+                    assert y is not None
+                    sig = torch.sigmoid(y)
+                    dsilu = sig * (1.0 + y * (1.0 - sig))
+                    dx.copy_(dy * dsilu * weight[:, 0].view(1, 1, -1))
+                else:
+                    dx.copy_(dy * weight[:, 0].view(1, 1, -1))
+                if dw is not None:
+                    dw.zero_()
+            return _launch
+
+    monkeypatch.setattr(conv_ops, "causal_conv1d_fwd_kernel", _FwdKernel())
+    monkeypatch.setattr(conv_ops, "causal_conv1d_bwd_kernel", _BwdKernel())
+
+    cu = torch.tensor([0, 96], dtype=torch.int32)
+    cp_ctx = FLACPContext(
+        cu_seqlens=cu,
+        pre_num_ranks=0,
+        post_num_ranks=0,
+        pre_num_conv_tokens=0,
+        is_last_rank=True,
+        is_first_rank=True,
+        conv1d_kernel_size=3,
+        group=None,
+    )
+
+    torch.manual_seed(0)
+    x0 = torch.randn(1, 96, 8)
+    w0 = torch.randn(8, 3)
+
+    # 1) Compiled causal_conv1d_cp with activation="silu" and chunk_size=128.
+    def fn(x_in, weight):
+        return conv_cp.causal_conv1d_cp(
+            x=x_in, weight=weight, activation="silu", cp_context=cp_ctx, chunk_size=128,
+        )
+
+    compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=dynamic)
+    x = x0.clone().requires_grad_(True)
+    w = w0.clone().requires_grad_(True)
+    fwd_bt_seen.clear()
+    bwd_bt_seen.clear()
+    y = compiled(x, w)
+    y.sum().backward()
+    assert fwd_bt_seen == [128, 128], f"Expected fwd+recompute BT=[128, 128], got {fwd_bt_seen}"
+    assert bwd_bt_seen == [128], f"Expected bwd BT=[128], got {bwd_bt_seen}"
+    assert not torch.isnan(x.grad).any()
+
+    # Compare against exact PyTorch reference gradient.
+    x_ref = x0.clone().requires_grad_(True)
+    w_ref = w0.clone().requires_grad_(True)
+    y_ref = torch.nn.functional.silu(x_ref * w_ref[:, 0].view(1, 1, -1))
+    y_ref.sum().backward()
+    torch.testing.assert_close(y.detach(), y_ref.detach())
+    torch.testing.assert_close(x.grad, x_ref.grad)
+
+    # 2) Direct CausalConv1dFunction with activation="silu" and chunk_size=128.
+    x_fn = x0.clone().requires_grad_(True)
+    w_fn = w0.clone().requires_grad_(True)
+    fwd_bt_seen.clear()
+    bwd_bt_seen.clear()
+    y_fn, _ = conv_ops.CausalConv1dFunction.apply(
+        x_fn, w_fn, None, None, None, False, "silu", cu, None, None, 128,
+    )
+    y_fn.sum().backward()
+    assert fwd_bt_seen == [128, 128], f"Expected CausalConv1dFunction fwd+recompute BT=[128, 128], got {fwd_bt_seen}"
+    assert bwd_bt_seen == [128], f"Expected CausalConv1dFunction bwd BT=[128], got {bwd_bt_seen}"
+    assert not torch.isnan(x_fn.grad).any()
+    torch.testing.assert_close(x_fn.grad, x_ref.grad)

@@ -253,8 +253,8 @@ def _chunk_simple_gla_fwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q):
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q, save_meta=True) as meta_token:
         q = q.contiguous()
         k = k.contiguous()
         v = v.contiguous()
@@ -299,6 +299,7 @@ def _chunk_simple_gla_fwd_op(
         o.to(q.dtype),
         ht if ht is not None else empty_dummy(q, dtype=torch.float32),
         g_cumsum if g_cumsum is not None else empty_dummy(q, dtype=torch.float32),
+        meta_token,
     )
 
 
@@ -316,7 +317,7 @@ def _chunk_simple_gla_fwd_fake(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K = q.shape
     V = v.shape[-1]
     N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
@@ -324,7 +325,7 @@ def _chunk_simple_gla_fwd_fake(
     o = q.new_empty(B, T, H, V, dtype=q.dtype)
     ht = q.new_empty(N, H, *state_shape, dtype=torch.float32) if output_final_state else empty_dummy(q, dtype=torch.float32)
     g_cumsum = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format) if g is not None else empty_dummy(q, dtype=torch.float32)
-    return o, ht, g_cumsum
+    return o, ht, g_cumsum, empty_dummy(q, torch.int8)
 
 
 @torch.library.custom_op("fla::chunk_simple_gla_bwd", mutates_args=())
@@ -342,8 +343,9 @@ def _chunk_simple_gla_bwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, meta_token=meta_token):
         q = q.contiguous()
         k = k.contiguous()
         v = v.contiguous()
@@ -409,6 +411,7 @@ def _chunk_simple_gla_bwd_fake(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dg = torch.empty_like(g_cumsum, memory_format=torch.contiguous_format) if g_cumsum is not None else empty_dummy(q, dtype=torch.float32)
     dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(
@@ -432,8 +435,8 @@ def _chunk_simple_gla_setup_context(ctx, inputs, output):
         cu_seqlens_cpu,
         chunk_size,
     ) = inputs
-    _, ht, g_cumsum = output
-    non_diff = [g_cumsum]
+    _, ht, g_cumsum, meta_token = output
+    non_diff = [g_cumsum, meta_token]
     if not output_final_state:
         non_diff.append(ht)
     ctx.mark_non_differentiable(*non_diff)
@@ -447,6 +450,7 @@ def _chunk_simple_gla_setup_context(ctx, inputs, output):
         initial_state,
         cu_seqlens,
         cu_seqlens_cpu,
+        meta_token,
     )
     ctx.scale = scale
     ctx.state_v_first = state_v_first
@@ -455,8 +459,8 @@ def _chunk_simple_gla_setup_context(ctx, inputs, output):
     ctx.has_initial_state = initial_state is not None
 
 
-def _chunk_simple_gla_backward(ctx, do, dht, _dg_cumsum):
-    q, k, v, g_cumsum, g_gamma, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+def _chunk_simple_gla_backward(ctx, do, dht, _dg_cumsum, _dmeta):
+    q, k, v, g_cumsum, g_gamma, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
     dq, dk, dv, dg, dh0 = _chunk_simple_gla_bwd_op(
         q,
         k,
@@ -471,6 +475,7 @@ def _chunk_simple_gla_backward(ctx, do, dht, _dg_cumsum):
         cu_seqlens,
         cu_seqlens_cpu,
         ctx.chunk_size,
+        meta_token,
     )
     return (
         dq,
@@ -613,7 +618,7 @@ def chunk_simple_gla(
             cu_seqlens_cpu,
             chunk_size,
         )
-    o, final_state, _ = call_contiguous_op(
+    o, final_state, *_ = call_contiguous_op(
         _chunk_simple_gla_fwd_op,
         q,
         k,

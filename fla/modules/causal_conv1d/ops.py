@@ -755,6 +755,8 @@ def causal_conv1d_bwd(
             cu_seqlens=cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            layout_fallback=layout_fallback,
         )
     dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     dw = weight.new_empty(B*NT, *weight.shape, dtype=torch.float) if weight is not None else None
@@ -954,6 +956,7 @@ class CausalConv1dFunction(torch.autograd.Function):
         ctx.cu_seqlens = cu_seqlens
         ctx.cu_seqlens_cpu = cu_seqlens_cpu
         ctx.chunk_indices = chunk_indices
+        ctx.chunk_size = chunk_size
         ctx.layout_fallback = _has_non_standard_layout(x=x)
         ctx.save_for_backward(x, weight, bias, residual, initial_state)
         y, final_state = causal_conv1d_fwd(
@@ -988,6 +991,7 @@ class CausalConv1dFunction(torch.autograd.Function):
             cu_seqlens=ctx.cu_seqlens,
             cu_seqlens_cpu=ctx.cu_seqlens_cpu,
             chunk_indices=ctx.chunk_indices,
+            chunk_size=ctx.chunk_size,
             layout_fallback=ctx.layout_fallback,
         )
         return dx, dw, db, dr, dh0, None, None, None, None, None, None

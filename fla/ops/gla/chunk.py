@@ -1475,8 +1475,8 @@ def _chunk_gla_fwd_op(
     chunk_indices: torch.Tensor | None,
     return_intermediate_states: bool,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q):
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q, save_meta=True) as meta_token:
         q = q.contiguous()
         k = k.contiguous()
         v = v.contiguous()
@@ -1509,7 +1509,7 @@ def _chunk_gla_fwd_op(
     h_out = h if return_intermediate_states else empty_dummy(k)
     A_out = A if save_for_bwd else empty_dummy(q, dtype=torch.float32)
     g_cumsum_out = g_cumsum if (save_for_bwd and g.dtype == torch.float32) else empty_dummy(q, dtype=torch.float32)
-    return o, ht_out, h_out, A_out, g_cumsum_out
+    return o, ht_out, h_out, A_out, g_cumsum_out, meta_token
 
 
 @_chunk_gla_fwd_op.register_fake
@@ -1527,7 +1527,7 @@ def _chunk_gla_fwd_fake(
     chunk_indices: torch.Tensor | None,
     return_intermediate_states: bool,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K = q.shape
     V = v.shape[-1]
     chunk_size = min(64, max(16, triton.next_power_of_2(T)))
@@ -1551,7 +1551,7 @@ def _chunk_gla_fwd_fake(
         if (save_for_bwd and g.dtype == torch.float32)
         else empty_dummy(q, dtype=torch.float32)
     )
-    return o, ht, h, A, g_cumsum
+    return o, ht, h, A, g_cumsum, empty_dummy(q, torch.int8)
 
 
 @torch.library.custom_op("fla::chunk_gla_bwd", mutates_args=())
@@ -1571,8 +1571,9 @@ def _chunk_gla_bwd_op(
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_indices: torch.Tensor | None,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, meta_token=meta_token):
         q = q.contiguous()
         k = k.contiguous()
         v = v.contiguous()
@@ -1633,6 +1634,7 @@ def _chunk_gla_bwd_fake(
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_indices: torch.Tensor | None,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dg_ref = g if g is not None else g_cumsum
     dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(
@@ -1657,8 +1659,8 @@ def _chunk_gla_setup_context(ctx, inputs, output):
         _return_intermediate_states,
         _save_for_bwd,
     ) = inputs
-    _, ht, h, A, g_cumsum = output
-    non_diff = [h, A, g_cumsum]
+    _, ht, h, A, g_cumsum, meta_token = output
+    non_diff = [h, A, g_cumsum, meta_token]
     if not output_final_state:
         non_diff.append(ht)
     ctx.mark_non_differentiable(*non_diff)
@@ -1675,6 +1677,7 @@ def _chunk_gla_setup_context(ctx, inputs, output):
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_indices,
+        meta_token,
     )
     ctx.chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
     ctx.scale = scale
@@ -1682,8 +1685,8 @@ def _chunk_gla_setup_context(ctx, inputs, output):
     ctx.has_initial_state = initial_state is not None
 
 
-def _chunk_gla_backward(ctx, do, dht, _dh, _dA, _dg_cumsum):
-    q, k, v, g, g_cumsum, initial_state, A, cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
+def _chunk_gla_backward(ctx, do, dht, _dh, _dA, _dg_cumsum, _dmeta):
+    q, k, v, g, g_cumsum, initial_state, A, cu_seqlens, cu_seqlens_cpu, chunk_indices, meta_token = ctx.saved_tensors
     dq, dk, dv, dg, dh0 = _chunk_gla_bwd_op(
         q,
         k,
@@ -1700,6 +1703,7 @@ def _chunk_gla_backward(ctx, do, dht, _dh, _dA, _dg_cumsum):
         cu_seqlens_cpu,
         chunk_indices,
         ctx.chunk_size,
+        meta_token,
     )
     return (
         dq,
@@ -1846,7 +1850,7 @@ def chunk_gla(
             chunk_indices,
         )
     save_for_bwd = (not return_intermediate_states) and needs_backward(q, k, v, g, initial_state)
-    o, ht, h, _, _ = call_contiguous_op(
+    o, ht, h, *_ = call_contiguous_op(
         _chunk_gla_fwd_op,
         q,
         k,

@@ -367,8 +367,9 @@ def _chunk_mesa_net_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, save_meta=True) as meta_token:
         q, k, v, g, beta, lamb, cu_seqlens, h_kk_init, h_kv_init = map(
             make_contiguous,
             (q, k, v, g, beta, lamb, cu_seqlens, h_kk_init, h_kv_init),
@@ -418,7 +419,7 @@ def _chunk_mesa_net_fwd_op(
             q_rstd_out = empty_dummy(q, torch.float32)
             k_norm_out = empty_dummy(k, torch.float16)
             k_rstd_out = empty_dummy(k, torch.float32)
-        return o, h_kk_out, h_kv_out, g_out, q_star_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out
+        return o, h_kk_out, h_kv_out, g_out, q_star_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out, meta_token
 
 
 @_chunk_mesa_net_fwd_op.register_fake
@@ -438,6 +439,7 @@ def _chunk_mesa_net_fwd_fake(
     use_qk_l2norm_in_kernel: bool,
     save_for_bwd: bool,
 ) -> tuple[
+    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -468,7 +470,7 @@ def _chunk_mesa_net_fwd_fake(
         q_rstd = empty_dummy(q, torch.float32)
         k_norm = empty_dummy(k, torch.float16)
         k_rstd = empty_dummy(k, torch.float32)
-    return o, h_kk_final, h_kv_final, g_out, q_star, q_norm, q_rstd, k_norm, k_rstd
+    return o, h_kk_final, h_kv_final, g_out, q_star, q_norm, q_rstd, k_norm, k_rstd, empty_dummy(q, torch.int8)
 
 
 @torch.library.custom_op("fla::chunk_mesa_net_bwd", mutates_args=())
@@ -493,6 +495,7 @@ def _chunk_mesa_net_bwd_op(
     use_qk_l2norm_in_kernel: bool,
     q_dtype: torch.dtype,
     k_dtype: torch.dtype,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -503,7 +506,7 @@ def _chunk_mesa_net_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, meta_token=meta_token):
         q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, do, dh_kk_final, dh_kv_final, cu_seqlens = map(
             make_contiguous,
             (q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, do, dh_kk_final, dh_kv_final, cu_seqlens),
@@ -569,6 +572,7 @@ def _chunk_mesa_net_bwd_fake(
     use_qk_l2norm_in_kernel: bool,
     q_dtype: torch.dtype,
     k_dtype: torch.dtype,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -610,8 +614,8 @@ def _chunk_mesa_net_setup_context(ctx, inputs, output):
         use_qk_l2norm_in_kernel,
         save_for_bwd,
     ) = inputs
-    o, h_kk_final, h_kv_final, g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd = output
-    non_diff = [g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd]
+    o, h_kk_final, h_kv_final, g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd, meta_token = output
+    non_diff = [g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd, meta_token]
     if not output_final_state:
         non_diff.extend([h_kk_final, h_kv_final])
     ctx.mark_non_differentiable(*non_diff)
@@ -630,6 +634,7 @@ def _chunk_mesa_net_setup_context(ctx, inputs, output):
         q_star,
         cu_seqlens,
         cu_seqlens_cpu,
+        meta_token,
     )
     ctx.max_CG_iteration = max_CG_iteration
     ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -641,7 +646,7 @@ def _chunk_mesa_net_setup_context(ctx, inputs, output):
 
 
 def _chunk_mesa_net_backward(ctx, do, dh_kk_final, dh_kv_final, *_unused):
-    q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v)
     dq, dk, dv, dg, dbeta, dlamb, dh0_kk, dh0_kv = _chunk_mesa_net_bwd_op(
@@ -665,6 +670,7 @@ def _chunk_mesa_net_backward(ctx, do, dh_kk_final, dh_kv_final, *_unused):
         ctx.use_qk_l2norm_in_kernel,
         ctx.q_dtype,
         ctx.k_dtype,
+        meta_token,
     )
     return (
         dq,

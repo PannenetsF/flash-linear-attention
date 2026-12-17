@@ -9,6 +9,7 @@ import contextlib
 import functools
 import inspect
 import sys
+import threading
 import warnings
 import weakref
 from collections import deque
@@ -24,73 +25,25 @@ from fla import __version__
 from fla.utils.env import FLA_DISABLE_TENSOR_CACHE, FLA_TENSOR_CACHE_SIZE
 from fla.utils.hardware import custom_device_ctx
 
-
-class Action(Enum):
-    NONE = "none"
-    NOTIFY = "notify"
-    NOTIFY_ALWAYS = "notify_always"
-    RAISE = "raise"
+_OP_CACHE_LOCK = threading.Lock()
+_ACTIVE_OP_CACHE_DEPTH = 0
+_OP_CACHE_LOCAL = threading.local()
 
 
-def tensor_cache(
-    fn: Callable[..., torch.Tensor],
-) -> Callable[..., torch.Tensor]:
-    """
-    Memoize recent results by argument identity and tensor mutation version.
-
-    The decorator keeps up to ``FLA_TENSOR_CACHE_SIZE`` (default 4) recent ``(args, kwargs, versions, result)`` entries.
-    A hit requires matching positional argument counts and keyword names, identical argument objects,
-    and tensor mutation versions matching the snapshots saved at insertion.
-    On a hit the cached result is returned; on a miss ``fn`` is invoked and a new entry is appended,
-    evicting the oldest when the queue is full.
-
-    Calls with inference tensor inputs bypass the cache because those tensors have no mutation counter.
-    Dynamic metadata in captured graphs must use graph-compatible preparation, such as ``prepare_chunk_indices_static``.
-
-    Caching is fully bypassed when the ``FLA_DISABLE_TENSOR_CACHE`` environment variable is
-    set to ``'1'``.
-
-    Args:
-        fn (Callable[..., torch.Tensor]):
-            The function to be decorated. Intended for functions whose inputs are tensors
-            (or other objects compared by identity) and whose output is a tensor.
-
-    Returns:
-        Callable[..., torch.Tensor]:
-            A wrapped version of ``fn`` backed by a mutation-aware bounded cache.
-    """
-    cached: deque = deque(maxlen=FLA_TENSOR_CACHE_SIZE)
-
-    def cache_disabled() -> bool:
-        utils_module = sys.modules.get('fla.utils')
-        return getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE)
-
-    @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        if cache_disabled():
-            return fn(*args, **kwargs)
-
-        versions = {}
-        for arg in (*args, *kwargs.values()):
-            if isinstance(arg, torch.Tensor):
-                if arg.is_inference():
-                    return fn(*args, **kwargs)
-                versions[id(arg)] = arg._version
-
-        for cached_args, cached_kwargs, cached_versions, cached_result in cached:
-            if versions != cached_versions:
-                continue
-            if len(args) != len(cached_args) or len(kwargs) != len(cached_kwargs):
-                continue
-            if all(a is b for a, b in zip(args, cached_args, strict=False)) and \
-                    all(k in cached_kwargs and v is cached_kwargs[k] for k, v in kwargs.items()):
-                return cached_result
-
-        result = fn(*args, **kwargs)
-        cached.append((args, kwargs, versions, result))
-        return result
-
-    return wrapper
+@contextlib.contextmanager
+def _enter_op_cache(op_cache: dict[Any, Any]):
+    """Bind an invocation-scoped metadata cache for `@tensor_cache` on the current thread."""
+    global _ACTIVE_OP_CACHE_DEPTH
+    prev = getattr(_OP_CACHE_LOCAL, 'cache', None)
+    _OP_CACHE_LOCAL.cache = op_cache
+    with _OP_CACHE_LOCK:
+        _ACTIVE_OP_CACHE_DEPTH += 1
+    try:
+        yield op_cache
+    finally:
+        _OP_CACHE_LOCAL.cache = prev
+        with _OP_CACHE_LOCK:
+            _ACTIVE_OP_CACHE_DEPTH -= 1
 
 
 class _SelfResultRef:
@@ -113,27 +66,171 @@ def _aliases_any_storage(value: Any, storage_ids: set[int]) -> bool:
     return False
 
 
-def weak_tensor_cache(
+def _op_cache_call(
+    op_cache: dict[Any, Any],
     fn: Callable[..., Any],
-) -> Callable[..., Any]:
-    """
-    Memoize small pure tensor-metadata computations for the lifetime of their input storages.
+    sig: inspect.Signature,
+    has_var_args: bool,
+    param_names: tuple[str, ...],
+    param_defaults: dict[str, Any],
+    n_params: int,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Lookup/populate a per-custom_op invocation metadata cache.
 
-    Unlike :func:`tensor_cache`, which keeps a bounded strong-reference ``deque``,
-    ``weak_tensor_cache`` keys entries by canonicalized arguments, underlying tensor
-    storage identity + view metadata (device, dtype, shape, stride, storage offset),
-    and tensor mutation versions, attaching :func:`weakref.finalize` callbacks to each
-    input's :class:`torch.UntypedStorage`. Cached entries stay resident while all input
-    storages remain live (including across arbitrarily many in-flight microbatches and
-    across fresh Python tensor view wrappers reconstructed by AOTAutograd in backward)
-    and are automatically reclaimed as soon as any input storage is garbage collected.
-
-    Positional and keyword arguments are canonicalized against ``fn``'s signature so
-    equivalent calls share the same cache entry. Calls with inference tensors,
-    fake/meta/non-strided/non-weakrefable tensors, unhashable non-tensor arguments,
-    active ``torch.compile`` tracing, ``FLA_DISABLE_TENSOR_CACHE=1``, or
-    ``FLA_TENSOR_CACHE_SIZE <= 0`` bypass the cache.
+    Keyed by `(fn, canonicalized_args)` with storage identity, view geometry,
+    and mutation versions so AOTAutograd-reconstructed view wrappers in backward
+    hit the paired forward invocation's metadata without sharing entries across
+    separate custom_op calls (preventing Inductor buffer-reuse aliasing).
     """
+    utils_module = sys.modules.get('fla.utils')
+    if getattr(utils_module, 'FLA_TENSOR_CACHE_SIZE', FLA_TENSOR_CACHE_SIZE) <= 0:
+        return fn(*args, **kwargs)
+    if torch.compiler.is_compiling():
+        return fn(*args, **kwargs)
+
+    if not has_var_args:
+        if not kwargs and len(args) == n_params:
+            bound = args
+        else:
+            n_pos = len(args)
+            if n_pos > n_params:
+                return fn(*args, **kwargs)
+            bound_list = list(args)
+            matched_kw = 0
+            for name in param_names[n_pos:]:
+                if name in kwargs:
+                    bound_list.append(kwargs[name])
+                    matched_kw += 1
+                elif name in param_defaults:
+                    bound_list.append(param_defaults[name])
+                else:
+                    return fn(*args, **kwargs)
+            if matched_kw != len(kwargs):
+                return fn(*args, **kwargs)
+            bound = tuple(bound_list)
+    else:
+        try:
+            bound_obj = sig.bind(*args, **kwargs)
+        except TypeError:
+            return fn(*args, **kwargs)
+        bound_obj.apply_defaults()
+        bound = tuple(bound_obj.arguments.values())
+
+    tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
+    key_parts: list[Any] = [fn]
+    for idx, arg in enumerate(bound):
+        if isinstance(arg, torch.Tensor):
+            if (
+                arg.is_inference()
+                or _is_fake_tensor(arg)
+                or arg.layout != torch.strided
+                or arg.device.type == 'meta'
+            ):
+                return fn(*args, **kwargs)
+            try:
+                storage = arg.untyped_storage()
+            except (RuntimeError, NotImplementedError):
+                return fn(*args, **kwargs)
+            tensors.append((idx, arg, storage))
+            key_parts.append((
+                "T",
+                id(storage),
+                storage._cdata,
+                storage.data_ptr(),
+                arg.device,
+                arg.dtype,
+                tuple(arg.shape),
+                tuple(arg.stride()),
+                arg.storage_offset(),
+            ))
+        else:
+            try:
+                hash(arg)
+            except TypeError:
+                return fn(*args, **kwargs)
+            key_parts.append(("V", type(arg), arg))
+
+    if not tensors:
+        return fn(*args, **kwargs)
+
+    key = tuple(key_parts)
+    versions = tuple(t._version for _, t, _ in tensors)
+
+    entry = op_cache.get(key)
+    if entry is not None:
+        refs, cached_versions, cached_result = entry
+        if cached_versions == versions and all(
+            ref() is s for ref, (_, _, s) in zip(refs, tensors, strict=True)
+        ):
+            if isinstance(cached_result, _SelfResultRef):
+                return bound[cached_result.index]
+            return cached_result
+
+    result = fn(*args, **kwargs)
+
+    unique_storages: dict[int, torch.UntypedStorage] = {}
+    for _, _, s in tensors:
+        unique_storages.setdefault(id(s), s)
+    try:
+        unique_refs = {sid: weakref.ref(s) for sid, s in unique_storages.items()}
+    except TypeError:
+        return result
+
+    stored_result: Any = result
+    for idx, t, _ in tensors:
+        if result is t:
+            stored_result = _SelfResultRef(idx)
+            break
+    else:
+        if _aliases_any_storage(stored_result, set(unique_storages)):
+            return result
+
+    refs = tuple(unique_refs[id(s)] for _, _, s in tensors)
+    op_cache[key] = (refs, versions, stored_result)
+    return result
+
+
+class Action(Enum):
+    NONE = "none"
+    NOTIFY = "notify"
+    NOTIFY_ALWAYS = "notify_always"
+    RAISE = "raise"
+
+
+def tensor_cache(
+    fn: Callable[..., torch.Tensor],
+) -> Callable[..., torch.Tensor]:
+    """
+    Memoize recent results by argument identity and tensor mutation version.
+
+    The decorator keeps up to ``FLA_TENSOR_CACHE_SIZE`` (default 4) recent ``(args, kwargs, versions, result)`` entries.
+    A hit requires matching positional argument counts and keyword names, identical argument objects,
+    and tensor mutation versions matching the snapshots saved at insertion.
+    On a hit the cached result is returned; on a miss ``fn`` is invoked and a new entry is appended,
+    evicting the oldest when the queue is full.
+
+    Inside a ``custom_op_ctx`` invocation, lookups are isolated to that invocation's metadata cache
+    (and carried to its paired backward pass via ``meta_token``) rather than sharing the global queue,
+    avoiding Inductor buffer-reuse aliasing and cross-microbatch cache eviction.
+
+    Calls with inference tensor inputs bypass the cache because those tensors have no mutation counter.
+    Dynamic metadata in captured graphs must use graph-compatible preparation, such as ``prepare_chunk_indices_static``.
+
+    Caching is fully bypassed when the ``FLA_DISABLE_TENSOR_CACHE`` environment variable is
+    set to ``'1'``.
+
+    Args:
+        fn (Callable[..., torch.Tensor]):
+            The function to be decorated. Intended for functions whose inputs are tensors
+            (or other objects compared by identity) and whose output is a tensor.
+
+    Returns:
+        Callable[..., torch.Tensor]:
+            A wrapped version of ``fn`` backed by a mutation-aware bounded cache.
+    """
+    cached: deque = deque(maxlen=max(0, FLA_TENSOR_CACHE_SIZE))
     sig = inspect.signature(fn)
     params = list(sig.parameters.values())
     has_var_args = any(
@@ -148,148 +245,40 @@ def weak_tensor_cache(
     }
     n_params = len(param_names)
 
-    # cache[key] = (storage_refs, versions, unique_sids, stored_result)
-    cache: dict[tuple[Any, ...], tuple[tuple[weakref.ReferenceType, ...], tuple[int, ...], tuple[int, ...], Any]] = {}
-    # tracked[sid] = (weakref_to_storage, set_of_cache_keys_referencing_sid)
-    tracked: dict[int, tuple[weakref.ReferenceType, set[tuple[Any, ...]]]] = {}
-
     def cache_disabled() -> bool:
         utils_module = sys.modules.get('fla.utils')
-        if getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE):
-            return True
-        return getattr(utils_module, 'FLA_TENSOR_CACHE_SIZE', FLA_TENSOR_CACHE_SIZE) <= 0
-
-    def _evict_storage(sid: int, expected_ref: weakref.ReferenceType) -> None:
-        bucket = tracked.get(sid)
-        if bucket is None or bucket[0] is not expected_ref:
-            return
-        tracked.pop(sid, None)
-        for key in bucket[1]:
-            removed = cache.pop(key, None)
-            if removed is not None:
-                for other_sid in removed[2]:
-                    if other_sid != sid:
-                        other_bucket = tracked.get(other_sid)
-                        if other_bucket is not None:
-                            other_bucket[1].discard(key)
+        return getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE)
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        if cache_disabled() or torch.compiler.is_compiling():
+        if cache_disabled():
             return fn(*args, **kwargs)
 
-        if not has_var_args:
-            if not kwargs and len(args) == n_params:
-                bound = args
-            else:
-                n_pos = len(args)
-                if n_pos > n_params:
-                    return fn(*args, **kwargs)
-                bound_list = list(args)
-                matched_kw = 0
-                for name in param_names[n_pos:]:
-                    if name in kwargs:
-                        bound_list.append(kwargs[name])
-                        matched_kw += 1
-                    elif name in param_defaults:
-                        bound_list.append(param_defaults[name])
-                    else:
-                        return fn(*args, **kwargs)
-                if matched_kw != len(kwargs):
-                    return fn(*args, **kwargs)
-                bound = tuple(bound_list)
-        else:
-            try:
-                bound_obj = sig.bind(*args, **kwargs)
-            except TypeError:
-                return fn(*args, **kwargs)
-            bound_obj.apply_defaults()
-            bound = tuple(bound_obj.arguments.values())
+        if _ACTIVE_OP_CACHE_DEPTH:
+            op_cache = getattr(_OP_CACHE_LOCAL, 'cache', None)
+            if op_cache is not None:
+                return _op_cache_call(
+                    op_cache, fn, sig, has_var_args, param_names, param_defaults, n_params, args, kwargs,
+                )
 
-        tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
-        key_parts: list[Any] = []
-        for idx, arg in enumerate(bound):
+        versions = {}
+        for arg in (*args, *kwargs.values()):
             if isinstance(arg, torch.Tensor):
-                if (
-                    arg.is_inference()
-                    or _is_fake_tensor(arg)
-                    or arg.layout != torch.strided
-                    or arg.device.type == 'meta'
-                ):
+                if arg.is_inference():
                     return fn(*args, **kwargs)
-                try:
-                    storage = arg.untyped_storage()
-                except (RuntimeError, NotImplementedError):
-                    return fn(*args, **kwargs)
-                sid = id(storage)
-                tensors.append((idx, arg, storage))
-                key_parts.append((
-                    "T",
-                    sid,
-                    storage._cdata,
-                    storage.data_ptr(),
-                    arg.device,
-                    arg.dtype,
-                    tuple(arg.shape),
-                    tuple(arg.stride()),
-                    arg.storage_offset(),
-                ))
-            else:
-                try:
-                    hash(arg)
-                except TypeError:
-                    return fn(*args, **kwargs)
-                key_parts.append(("V", type(arg), arg))
+                versions[id(arg)] = arg._version
 
-        if not tensors:
-            return fn(*args, **kwargs)
-
-        key = tuple(key_parts)
-        versions = tuple(t._version for _, t, _ in tensors)
-
-        entry = cache.get(key)
-        if entry is not None:
-            refs, cached_versions, _sids, cached_result = entry
-            if cached_versions == versions and all(
-                ref() is s for ref, (_, _, s) in zip(refs, tensors, strict=True)
-            ):
-                if isinstance(cached_result, _SelfResultRef):
-                    return bound[cached_result.index]
+        for cached_args, cached_kwargs, cached_versions, cached_result in cached:
+            if versions != cached_versions:
+                continue
+            if len(args) != len(cached_args) or len(kwargs) != len(cached_kwargs):
+                continue
+            if all(a is b for a, b in zip(args, cached_args, strict=False)) and \
+                    all(k in cached_kwargs and v is cached_kwargs[k] for k, v in kwargs.items()):
                 return cached_result
 
         result = fn(*args, **kwargs)
-
-        unique_storages: dict[int, torch.UntypedStorage] = {}
-        for _, _, s in tensors:
-            unique_storages.setdefault(id(s), s)
-
-        try:
-            unique_refs = {sid: weakref.ref(s) for sid, s in unique_storages.items()}
-        except TypeError:
-            return result
-
-        stored_result: Any = result
-        for idx, t, _ in tensors:
-            if result is t:
-                stored_result = _SelfResultRef(idx)
-                break
-        else:
-            if _aliases_any_storage(stored_result, set(unique_storages)):
-                return result
-
-        refs = tuple(unique_refs[id(s)] for _, _, s in tensors)
-        sids = tuple(unique_storages.keys())
-        cache[key] = (refs, versions, sids, stored_result)
-        for sid, s in unique_storages.items():
-            ref = unique_refs[sid]
-            bucket = tracked.get(sid)
-            if bucket is None or bucket[0]() is not s:
-                if bucket is not None:
-                    _evict_storage(sid, bucket[0])
-                tracked[sid] = (ref, {key})
-                weakref.finalize(s, _evict_storage, sid, ref)
-            else:
-                bucket[1].add(key)
+        cached.append((args, kwargs, versions, result))
         return result
 
     return wrapper

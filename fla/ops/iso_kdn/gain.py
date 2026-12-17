@@ -595,8 +595,8 @@ def _iso_kdn_gain_fwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(g):
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(g, save_meta=True) as meta_token:
         g, omega, r, initial_state, cu_seqlens = map(
             make_contiguous,
             (g, omega, r, initial_state, cu_seqlens),
@@ -625,7 +625,7 @@ def _iso_kdn_gain_fwd_op(
         else:
             a_out = empty_dummy(g, torch.float32)
             p_out = empty_dummy(g, torch.float32)
-        return beta, final_state_out, a_out, p_out
+        return beta, final_state_out, a_out, p_out, meta_token
 
 
 @_iso_kdn_gain_fwd_op.register_fake
@@ -639,7 +639,7 @@ def _iso_kdn_gain_fwd_fake(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, _ = g.shape
     N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
     beta = g.new_empty(B, T, H, dtype=torch.float32)
@@ -650,7 +650,7 @@ def _iso_kdn_gain_fwd_fake(
     else:
         a = empty_dummy(g, torch.float32)
         p = empty_dummy(g, torch.float32)
-    return beta, final_state, a, p
+    return beta, final_state, a, p, empty_dummy(g, torch.int8)
 
 
 @torch.library.custom_op("fla::iso_kdn_gain_bwd", mutates_args=())
@@ -667,8 +667,9 @@ def _iso_kdn_gain_bwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     s: float,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(g):
+    with custom_op_ctx(g, meta_token=meta_token):
         g, a, omega, r, p, initial_state, final_state, dbeta, dht, cu_seqlens = map(
             make_contiguous,
             (g, a, omega, r, p, initial_state, final_state, dbeta, dht, cu_seqlens),
@@ -710,6 +711,7 @@ def _iso_kdn_gain_bwd_fake(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     s: float,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(g, torch.float32)
     return torch.empty_like(g, memory_format=torch.contiguous_format), torch.empty_like(omega, memory_format=torch.contiguous_format), torch.empty_like(r, memory_format=torch.contiguous_format), dh0
@@ -717,8 +719,8 @@ def _iso_kdn_gain_bwd_fake(
 
 def _iso_kdn_gain_setup_context(ctx, inputs, output):
     g, omega, r, s, initial_state, output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd = inputs
-    beta, final_state, a, p = output
-    non_diff = [a, p]
+    beta, final_state, a, p, meta_token = output
+    non_diff = [a, p, meta_token]
     if not output_final_state:
         non_diff.append(final_state)
     ctx.mark_non_differentiable(*non_diff)
@@ -733,13 +735,14 @@ def _iso_kdn_gain_setup_context(ctx, inputs, output):
         final_state if output_final_state else None,
         cu_seqlens,
         cu_seqlens_cpu,
+        meta_token,
     )
     ctx.s = s
     ctx.has_initial_state = initial_state is not None
 
 
 def _iso_kdn_gain_backward(ctx, dbeta, dht, *_unused):
-    g, a, omega, r, p, initial_state, final_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    g, a, omega, r, p, initial_state, final_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
     if dbeta is None:
         dbeta = torch.zeros_like(a)
     dg, domega, dr, dh0 = _iso_kdn_gain_bwd_op(
@@ -755,6 +758,7 @@ def _iso_kdn_gain_backward(ctx, dbeta, dht, *_unused):
         cu_seqlens,
         cu_seqlens_cpu,
         ctx.s,
+        meta_token,
     )
     return dg, domega, dr, None, (dh0 if ctx.has_initial_state else None), None, None, None, None
 

@@ -310,8 +310,8 @@ def _token_shift_fwd_op(
     chunk_indices: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(x):
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x, save_meta=True) as meta_token:
         x, cu_seqlens, cache, chunk_indices = make_contiguous(x, cu_seqlens, cache, chunk_indices)
         y, cache_out = token_shift_fwd(
             x=x,
@@ -322,7 +322,7 @@ def _token_shift_fwd_op(
             chunk_indices=chunk_indices,
             chunk_size=chunk_size,
         )
-        return y, cache_out if cache_out is not None else empty_dummy(x)
+        return y, cache_out if cache_out is not None else empty_dummy(x), meta_token
 
 
 @_token_shift_fwd_op.register_fake
@@ -333,7 +333,7 @@ def _token_shift_fwd_fake(
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     y = torch.empty_like(x, memory_format=torch.contiguous_format)
     cache_out = x.new_empty(N, D) if output_cache else empty_dummy(x)
-    return y, cache_out
+    return y, cache_out, empty_dummy(x, torch.int8)
 
 
 @torch.library.custom_op("fla::token_shift_bwd", mutates_args=())
@@ -345,8 +345,9 @@ def _token_shift_bwd_op(
     chunk_indices: torch.Tensor | None,
     output_dcache: bool,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(dy):
+    with custom_op_ctx(dy, meta_token=meta_token):
         dy, dcache_out, cu_seqlens, chunk_indices = make_contiguous(dy, dcache_out, cu_seqlens, chunk_indices)
         dx, dcache = token_shift_bwd(
             dy=dy,
@@ -362,7 +363,7 @@ def _token_shift_bwd_op(
 
 @_token_shift_bwd_op.register_fake
 def _token_shift_bwd_fake(
-    dy, dcache_out, cu_seqlens, cu_seqlens_cpu, chunk_indices, output_dcache, chunk_size,
+    dy, dcache_out, cu_seqlens, cu_seqlens_cpu, chunk_indices, output_dcache, chunk_size, meta_token=None,
 ):
     B, _T, D = dy.shape
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -373,11 +374,13 @@ def _token_shift_bwd_fake(
 
 def _token_shift_setup_context(ctx, inputs, output):
     x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu, chunk_size = inputs
-    _y, cache_out = output
+    _y, cache_out, meta_token = output
     ctx.set_materialize_grads(False)
+    non_diff = [meta_token]
     if not output_cache:
-        ctx.mark_non_differentiable(cache_out)
-    ctx.save_for_backward(cu_seqlens, cu_seqlens_cpu, chunk_indices)
+        non_diff.append(cache_out)
+    ctx.mark_non_differentiable(*non_diff)
+    ctx.save_for_backward(cu_seqlens, cu_seqlens_cpu, chunk_indices, meta_token)
     ctx.x_shape = x.shape
     ctx.x_dtype = x.dtype
     ctx.x_device = x.device
@@ -386,14 +389,14 @@ def _token_shift_setup_context(ctx, inputs, output):
     ctx.chunk_size = chunk_size
 
 
-def _token_shift_backward(ctx, dy, dcache_out):
-    cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
+def _token_shift_backward(ctx, dy, dcache_out, _dmeta):
+    cu_seqlens, cu_seqlens_cpu, chunk_indices, meta_token = ctx.saved_tensors
     if dy is None:
         dy = torch.zeros(ctx.x_shape, dtype=ctx.x_dtype, device=ctx.x_device)
     if not ctx.output_cache:
         dcache_out = None
     dx, dcache = _token_shift_bwd_op(
-        dy, dcache_out, cu_seqlens, cu_seqlens_cpu, chunk_indices, ctx.output_dcache, ctx.chunk_size,
+        dy, dcache_out, cu_seqlens, cu_seqlens_cpu, chunk_indices, ctx.output_dcache, ctx.chunk_size, meta_token,
     )
     return dx, None, dcache if ctx.output_dcache else None, None, None, None, None
 
@@ -456,7 +459,7 @@ def token_shift(
     if not torch.compiler.is_compiling():
         y, cache_out = TokenShift.apply(x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu)
     else:
-        y, cache_out = call_contiguous_op(_token_shift_fwd_op, x, cu_seqlens, cache, bool(output_cache), chunk_indices, cu_seqlens_cpu, 64)
+        y, cache_out, _ = call_contiguous_op(_token_shift_fwd_op, x, cu_seqlens, cache, bool(output_cache), chunk_indices, cu_seqlens_cpu, 64)
     if output_cache:
         return y, cache_out
     return y

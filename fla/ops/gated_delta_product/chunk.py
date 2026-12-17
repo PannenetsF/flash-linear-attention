@@ -14,7 +14,7 @@ from fla.ops.cp import FLACPContext
 from fla.ops.gated_delta_product.chunk_bwd import chunk_gated_delta_product_bwd
 from fla.ops.gated_delta_product.chunk_fwd import chunk_gated_delta_product_fwd
 from fla.ops.utils.index import prepare_chunk_indices
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, weak_tensor_cache
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, tensor_cache
 from fla.utils.custom_op import (
     call_contiguous_op,
     cp_h0_batch_size,
@@ -27,7 +27,7 @@ from fla.utils.custom_op import (
 )
 
 
-@weak_tensor_cache
+@tensor_cache
 def _prepare_dp_chunk_indices(
     cu_seqlens: torch.LongTensor,
     num_householder: int,
@@ -194,8 +194,9 @@ def _chunk_gated_delta_product_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, save_meta=True) as meta_token:
         if cu_seqlens is not None:
             if chunk_indices is None:
                 chunk_indices = prepare_chunk_indices(
@@ -257,7 +258,7 @@ def _chunk_gated_delta_product_fwd_op(
             k_norm_out = empty_dummy(k)
             k_rstd_out = empty_dummy(k, torch.float32)
             cp_h0_out = empty_dummy(q, torch.float32)
-        return o, final_state_out, g_int_out, A_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out, cp_h0_out
+        return o, final_state_out, g_int_out, A_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out, cp_h0_out, meta_token
 
 
 @_chunk_gated_delta_product_fwd_op.register_fake
@@ -282,6 +283,7 @@ def _chunk_gated_delta_product_fwd_fake(
     cp_post_num_ranks_dev: torch.Tensor | None,
     save_for_bwd: bool,
 ) -> tuple[
+    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -326,7 +328,7 @@ def _chunk_gated_delta_product_fwd_fake(
         k_norm = empty_dummy(k)
         k_rstd = empty_dummy(k, torch.float32)
         cp_h0 = empty_dummy(q, torch.float32)
-    return o, final_state, g_int, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0
+    return o, final_state, g_int, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0, empty_dummy(q, torch.int8)
 
 
 @torch.library.custom_op("fla::chunk_gated_delta_product_bwd", mutates_args=())
@@ -352,8 +354,9 @@ def _chunk_gated_delta_product_bwd_op(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, meta_token=meta_token):
         if cu_seqlens is not None and chunk_indices_dp is None:
             chunk_indices_dp = _prepare_dp_chunk_indices(
                 cu_seqlens=cu_seqlens,
@@ -415,6 +418,7 @@ def _chunk_gated_delta_product_bwd_fake(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, _ = q.shape
     dg = (
@@ -459,8 +463,8 @@ def _chunk_gated_delta_product_setup_context(ctx, inputs, output):
         cp_post_num_ranks_dev,
         save_for_bwd,
     ) = inputs
-    o, final_state, g_interleaved, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0 = output
-    non_diff = [g_interleaved, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0]
+    o, final_state, g_interleaved, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0, meta_token = output
+    non_diff = [g_interleaved, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0, meta_token]
     if not output_final_state:
         non_diff.append(final_state)
     ctx.mark_non_differentiable(*non_diff)
@@ -480,6 +484,7 @@ def _chunk_gated_delta_product_setup_context(ctx, inputs, output):
         chunk_indices_dp,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
+        meta_token,
     )
     ctx.scale = scale
     ctx.num_householder = num_householder
@@ -506,6 +511,7 @@ def _chunk_gated_delta_product_backward(ctx, do, dht, *_unused):
         chunk_indices_dp,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
+        meta_token,
     ) = ctx.saved_tensors
     if do is None:
         do = q.new_zeros(*q.shape[:-1], v.shape[-1])
@@ -531,6 +537,7 @@ def _chunk_gated_delta_product_backward(ctx, do, dht, *_unused):
         ctx.cp_meta,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
+        meta_token,
     )
     return (
         dq,

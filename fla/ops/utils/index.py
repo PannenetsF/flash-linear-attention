@@ -10,7 +10,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from fla.utils import autotune_cache_kwargs, tensor_cache, weak_tensor_cache
+from fla.utils import autotune_cache_kwargs, tensor_cache
 
 
 @triton.autotune(
@@ -37,7 +37,7 @@ def prepare_position_ids_kernel(
         tl.store(y + bos + o_i, o_i, o_i < T)
 
 
-@weak_tensor_cache
+@tensor_cache
 def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
     return torch.diff(cu_seqlens)
 
@@ -154,7 +154,7 @@ def prepare_token_indices(cu_seqlens: torch.LongTensor, cu_seqlens_cpu: torch.Lo
     return torch.stack([prepare_sequence_ids(cu_seqlens, cu_seqlens_cpu), position_ids], 1).to(cu_seqlens)
 
 
-@weak_tensor_cache
+@tensor_cache
 def prepare_chunk_indices(
     cu_seqlens: torch.LongTensor,
     chunk_size: int,
@@ -166,7 +166,7 @@ def prepare_chunk_indices(
     return torch.stack([seg_id, intra_chunk_idx], 1).to(cu_seqlens)
 
 
-@weak_tensor_cache
+@tensor_cache
 def prepare_chunk_offsets(
     cu_seqlens: torch.LongTensor,
     chunk_size: int,
@@ -174,7 +174,7 @@ def prepare_chunk_offsets(
     return F.pad(triton.cdiv(prepare_lens(cu_seqlens), chunk_size), (1, 0), value=0).cumsum(-1)
 
 
-@weak_tensor_cache
+@tensor_cache
 def get_max_num_splits(
     cu_seqlens: torch.LongTensor,
     chunk_size: int,
@@ -187,7 +187,7 @@ def get_max_num_splits(
     return triton.cdiv(int(prepare_lens(cu_seqlens).max()), chunk_size)
 
 
-@weak_tensor_cache
+@tensor_cache
 def ensure_cu_seqlens_cpu(
     cu_seqlens: torch.LongTensor | None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
@@ -202,7 +202,7 @@ def ensure_cu_seqlens_cpu(
     return cu_seqlens.cpu()
 
 
-@weak_tensor_cache
+@tensor_cache
 def partition_chunk_indices_full_tail(
     chunk_indices: torch.LongTensor,
     cu_seqlens_cpu: torch.LongTensor,

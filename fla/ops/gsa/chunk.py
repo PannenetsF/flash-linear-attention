@@ -188,8 +188,9 @@ def _chunk_gsa_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, save_meta=True) as meta_token:
         q, k, v, s, g, hk0, hv0, cu_seqlens, chunk_indices = map(
             make_contiguous,
             (q, k, v, s, g, hk0, hv0, cu_seqlens, chunk_indices),
@@ -246,7 +247,7 @@ def _chunk_gsa_fwd_op(
             Av_out = empty_dummy(q, torch.float32)
             hk_out = empty_dummy(k)
             hv_out = empty_dummy(s)
-        return ov, hkt_out, hvt_out, g_out, ok_out, p_out, Av_out, hk_out, hv_out
+        return ov, hkt_out, hvt_out, g_out, ok_out, p_out, Av_out, hk_out, hv_out, meta_token
 
 
 @_chunk_gsa_fwd_op.register_fake
@@ -268,6 +269,7 @@ def _chunk_gsa_fwd_fake(
     chunk_size: int,
     save_for_bwd: bool,
 ) -> tuple[
+    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -311,7 +313,7 @@ def _chunk_gsa_fwd_fake(
         Av = empty_dummy(q, torch.float32)
         hk = empty_dummy(k)
         hv = empty_dummy(s)
-    return ov, hkt, hvt, g_out, ok, p, Av, hk, hv
+    return ov, hkt, hvt, g_out, ok, p, Av, hk, hv, empty_dummy(q, torch.int8)
 
 
 @torch.library.custom_op("fla::chunk_gsa_bwd", mutates_args=())
@@ -338,6 +340,7 @@ def _chunk_gsa_bwd_op(
     state_v_first: bool,
     checkpoint_level: int,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -347,7 +350,7 @@ def _chunk_gsa_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q):
+    with custom_op_ctx(q, meta_token=meta_token):
         q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, dov, dhkt, dhvt, cu_seqlens, chunk_indices = map(
             make_contiguous,
             (q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, dov, dhkt, dhvt, cu_seqlens, chunk_indices),
@@ -415,6 +418,7 @@ def _chunk_gsa_bwd_fake(
     state_v_first: bool,
     checkpoint_level: int,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -456,8 +460,8 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
         chunk_size,
         save_for_bwd,
     ) = inputs
-    ov, hkt, hvt, g_cumsum, ok, p, Av, hk, hv = output
-    non_diff = [g_cumsum, ok, p, Av, hk, hv]
+    ov, hkt, hvt, g_cumsum, ok, p, Av, hk, hv, meta_token = output
+    non_diff = [g_cumsum, ok, p, Av, hk, hv, meta_token]
     if not output_final_state:
         non_diff.extend([hkt, hvt])
     ctx.mark_non_differentiable(*non_diff)
@@ -478,6 +482,7 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_indices,
+        meta_token,
     )
     ctx.scale = scale
     ctx.state_v_first = state_v_first
@@ -488,7 +493,7 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
 
 
 def _chunk_gsa_backward(ctx, dov, dhkt, dhvt, *_unused):
-    q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
+    q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, cu_seqlens, cu_seqlens_cpu, chunk_indices, meta_token = ctx.saved_tensors
     if dov is None:
         dov = torch.zeros_like(v)
     dq, dk, dv, ds, dg, dhk0, dhv0 = _chunk_gsa_bwd_op(
@@ -514,6 +519,7 @@ def _chunk_gsa_backward(ctx, dov, dhkt, dhvt, *_unused):
         ctx.state_v_first,
         ctx.checkpoint_level,
         ctx.chunk_size,
+        meta_token,
     )
     return (
         dq,
