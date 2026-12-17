@@ -704,8 +704,9 @@ def _fused_chunk_bwd_op(
     cu_seqlens: torch.Tensor | None,
     scale: float,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, cu_seqlens=cu_seqlens, for_backward=True):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, for_backward=True, meta_token=meta_token):
         q, k, v, g, g_gamma, do, initial_state, dht, cu_seqlens = make_contiguous(
             q, k, v, g, g_gamma, do, initial_state, dht, cu_seqlens,
         )
@@ -740,6 +741,7 @@ def _fused_chunk_bwd_fake(
     cu_seqlens: torch.Tensor | None,
     scale: float,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dg = torch.empty_like(g, memory_format=torch.contiguous_format) if g is not None else empty_dummy(q, torch.float32)
     dh0 = torch.empty_like(initial_state, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(q, torch.float32)
@@ -747,7 +749,7 @@ def _fused_chunk_bwd_fake(
 
 
 def _fused_chunk_setup_context(ctx, inputs, output):
-    q, k, v, g, g_gamma, scale, initial_state, output_final_state, cu_seqlens, chunk_size, save_for_bwd, _meta_token = inputs
+    q, k, v, g, g_gamma, scale, initial_state, output_final_state, cu_seqlens, chunk_size, save_for_bwd, meta_token = inputs
     o, ht, g_cumsum, g_gamma_scaled = output
     non_diff = [g_cumsum, g_gamma_scaled]
     if not output_final_state:
@@ -762,6 +764,7 @@ def _fused_chunk_setup_context(ctx, inputs, output):
         g_gamma_scaled if g_gamma is not None else None,
         initial_state,
         cu_seqlens,
+        meta_token,
     )
     ctx.scale = scale
     ctx.chunk_size = chunk_size
@@ -771,7 +774,7 @@ def _fused_chunk_setup_context(ctx, inputs, output):
 
 
 def _fused_chunk_backward(ctx, do, dht, *_unused):
-    q, k, v, g, g_gamma, initial_state, cu_seqlens = ctx.saved_tensors
+    q, k, v, g, g_gamma, initial_state, cu_seqlens, meta_token = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
     dq, dk, dv, dg, dh0 = _fused_chunk_bwd_op(
@@ -786,6 +789,7 @@ def _fused_chunk_backward(ctx, do, dht, *_unused):
         cu_seqlens,
         ctx.scale,
         ctx.chunk_size,
+        meta_token,
     )
     return (
         dq,
@@ -881,6 +885,6 @@ def fused_chunk(
         cu_seqlens,
         chunk_size,
         needs_backward(q, k, v, g, initial_state),
-        varlen_meta_token(cu_seqlens) if g is not None else None,
+        varlen_meta_token(cu_seqlens),
     )
     return o, (final_state if output_final_state else None)

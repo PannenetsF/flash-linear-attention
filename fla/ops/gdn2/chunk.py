@@ -669,6 +669,7 @@ def _chunk_gdn2_bwd_impl(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -680,7 +681,7 @@ def _chunk_gdn2_bwd_impl(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
         (
             q,
             q_rstd,
@@ -833,6 +834,7 @@ def _chunk_gdn2_bwd_fake(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -903,6 +905,7 @@ def _chunk_gdn2_bwd_op(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -920,6 +923,7 @@ def _chunk_gdn2_bwd_op(
         cu_seqlens, cu_seqlens_cpu, chunk_indices, scale, use_qk_l2norm_in_kernel,
         use_gate_in_kernel, safe_gate, lower_bound, chunk_size, disable_recompute,
         state_v_first, cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        meta_token,
     )
 
 
@@ -965,6 +969,7 @@ def _chunk_gdn2_cp_bwd_op(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -982,6 +987,7 @@ def _chunk_gdn2_cp_bwd_op(
         cu_seqlens, cu_seqlens_cpu, chunk_indices, scale, use_qk_l2norm_in_kernel,
         use_gate_in_kernel, safe_gate, lower_bound, chunk_size, disable_recompute,
         state_v_first, cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        meta_token,
     )
 
 
@@ -1018,7 +1024,7 @@ def _chunk_gdn2_setup_context(ctx, inputs, output):
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
         save_for_bwd,
-        _meta_token,
+        meta_token,
     ) = inputs
     (
         o,
@@ -1085,6 +1091,7 @@ def _chunk_gdn2_setup_context(ctx, inputs, output):
         chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
+        meta_token,
     )
     ctx.scale = scale
     ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -1128,6 +1135,7 @@ def _chunk_gdn2_backward(ctx, do, dht, *_unused):
         chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
+        meta_token,
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
@@ -1170,6 +1178,7 @@ def _chunk_gdn2_backward(ctx, do, dht, *_unused):
         ctx.cp_meta,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
+        meta_token,
     )
     return (
         dq,

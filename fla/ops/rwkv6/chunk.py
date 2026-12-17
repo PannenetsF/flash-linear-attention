@@ -1372,8 +1372,9 @@ def _chunk_rwkv6_bwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
         q, k, v, g, u, A, initial_state, do, dht, cu_seqlens = map(
             make_contiguous,
             (q, k, v, g, u, A, initial_state, do, dht, cu_seqlens),
@@ -1417,6 +1418,7 @@ def _chunk_rwkv6_bwd_fake(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dh0 = (
         torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format)
@@ -1447,7 +1449,7 @@ def _chunk_rwkv6_setup_context(ctx, inputs, output):
         cu_seqlens_cpu,
         chunk_size,
         save_for_bwd,
-        _meta_token,
+        meta_token,
     ) = inputs
     o, ht, A = output
     non_diff = [A]
@@ -1455,14 +1457,14 @@ def _chunk_rwkv6_setup_context(ctx, inputs, output):
         non_diff.append(ht)
     ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
-    ctx.save_for_backward(q, k, v, g, u, A, initial_state, cu_seqlens, cu_seqlens_cpu)
+    ctx.save_for_backward(q, k, v, g, u, A, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token)
     ctx.scale = scale
     ctx.chunk_size = chunk_size
     ctx.has_initial_state = initial_state is not None
 
 
 def _chunk_rwkv6_backward(ctx, do, dht, _dA):
-    q, k, v, g, u, A, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    q, k, v, g, u, A, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v)
     dq, dk, dv, dg, du, dh0 = _chunk_rwkv6_bwd_op(
@@ -1479,6 +1481,7 @@ def _chunk_rwkv6_backward(ctx, do, dht, _dA):
         cu_seqlens,
         cu_seqlens_cpu,
         ctx.chunk_size,
+        meta_token,
     )
     return (
         dq,

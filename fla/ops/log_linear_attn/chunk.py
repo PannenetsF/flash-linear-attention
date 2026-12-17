@@ -1894,8 +1894,9 @@ def _chunk_log_linear_attn_bwd_op(
     do: torch.Tensor,
     cu_seqlens: torch.Tensor | None,
     scale: float,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, cu_seqlens=cu_seqlens, for_backward=True):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, for_backward=True, meta_token=meta_token):
         q, k, v, g, level_scales, do, cu_seqlens = map(
             make_contiguous,
             (q, k, v, g, level_scales, do, cu_seqlens),
@@ -2053,6 +2054,7 @@ def _chunk_log_linear_attn_bwd_fake(
     do: torch.Tensor,
     cu_seqlens: torch.Tensor | None,
     scale: float,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
         torch.empty_like(q, dtype=v.dtype, memory_format=torch.contiguous_format),
@@ -2082,12 +2084,12 @@ def _chunk_log_linear_attn_setup_context(ctx, inputs, output):
         scale,
         save_for_bwd,
         _max_sequence_length,
-        _meta_token,
+        meta_token,
     ) = inputs
     o, g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev = output
     ctx.mark_non_differentiable(g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev)
     ctx.set_materialize_grads(False)
-    ctx.save_for_backward(q, k, v, g_cumsum, level_scales, cu_seqlens)
+    ctx.save_for_backward(q, k, v, g_cumsum, level_scales, cu_seqlens, meta_token)
     ctx.has_initial_state = h0 is not None
     ctx.scale = scale
     ctx.q_dtype = q.dtype
@@ -2101,7 +2103,7 @@ def _chunk_log_linear_attn_backward(ctx, do, *_unused):
         raise NotImplementedError(
             "Backward pass is not implemented for log-linear attention with a prefilled kernel.",
         )
-    q, k, v, g, level_scales, cu_seqlens = ctx.saved_tensors
+    q, k, v, g, level_scales, cu_seqlens, meta_token = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v)
     dq, dk, dv, dg, dl = _chunk_log_linear_attn_bwd_op(
@@ -2113,6 +2115,7 @@ def _chunk_log_linear_attn_backward(ctx, do, *_unused):
         do,
         cu_seqlens,
         ctx.scale,
+        meta_token,
     )
     return (
         dq.to(ctx.q_dtype),

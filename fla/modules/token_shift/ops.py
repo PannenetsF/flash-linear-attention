@@ -360,8 +360,9 @@ def _token_shift_bwd_op(
     chunk_indices: torch.Tensor | None,
     output_dcache: bool,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(dy, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
+    with custom_op_ctx(dy, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
         dy, dcache_out, cu_seqlens, chunk_indices = make_contiguous(dy, dcache_out, cu_seqlens, chunk_indices)
         dx, dcache = token_shift_bwd(
             dy=dy,
@@ -378,6 +379,7 @@ def _token_shift_bwd_op(
 @_token_shift_bwd_op.register_fake
 def _token_shift_bwd_fake(
     dy, dcache_out, cu_seqlens, cu_seqlens_cpu, chunk_indices, output_dcache, chunk_size,
+    meta_token=None,
 ):
     B, _T, D = dy.shape
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -387,12 +389,12 @@ def _token_shift_bwd_fake(
 
 
 def _token_shift_setup_context(ctx, inputs, output):
-    x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu, chunk_size, _save_for_bwd, _meta_token = inputs
+    x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu, chunk_size, _save_for_bwd, meta_token = inputs
     _y, cache_out = output
     ctx.set_materialize_grads(False)
     if not output_cache:
         ctx.mark_non_differentiable(cache_out)
-    ctx.save_for_backward(cu_seqlens, cu_seqlens_cpu, chunk_indices)
+    ctx.save_for_backward(cu_seqlens, cu_seqlens_cpu, chunk_indices, meta_token)
     ctx.x_shape = x.shape
     ctx.x_dtype = x.dtype
     ctx.x_device = x.device
@@ -402,13 +404,14 @@ def _token_shift_setup_context(ctx, inputs, output):
 
 
 def _token_shift_backward(ctx, dy, dcache_out):
-    cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
+    cu_seqlens, cu_seqlens_cpu, chunk_indices, meta_token = ctx.saved_tensors
     if dy is None:
         dy = torch.zeros(ctx.x_shape, dtype=ctx.x_dtype, device=ctx.x_device)
     if not ctx.output_cache:
         dcache_out = None
     dx, dcache = _token_shift_bwd_op(
         dy, dcache_out, cu_seqlens, cu_seqlens_cpu, chunk_indices, ctx.output_dcache, ctx.chunk_size,
+        meta_token,
     )
     return dx, None, dcache if ctx.output_dcache else None, None, None, None, None, None, None
 
@@ -471,7 +474,7 @@ def token_shift(
     if not torch.compiler.is_compiling():
         y, cache_out = TokenShift.apply(x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu)
     else:
-        meta_token = varlen_meta_token(cu_seqlens, cu_seqlens_cpu) if chunk_indices is None else None
+        meta_token = varlen_meta_token(cu_seqlens, cu_seqlens_cpu)
         y, cache_out = call_contiguous_op(
             _token_shift_fwd_op,
             x,

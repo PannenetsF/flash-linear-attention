@@ -1580,8 +1580,9 @@ def _chunk_gla_bwd_op(
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_indices: torch.Tensor | None,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
         q = q.contiguous()
         k = k.contiguous()
         v = v.contiguous()
@@ -1642,6 +1643,7 @@ def _chunk_gla_bwd_fake(
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_indices: torch.Tensor | None,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dg_ref = g if g is not None else g_cumsum
     dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(
@@ -1665,7 +1667,7 @@ def _chunk_gla_setup_context(ctx, inputs, output):
         chunk_indices,
         _return_intermediate_states,
         _save_for_bwd,
-        _meta_token,
+        meta_token,
     ) = inputs
     _, ht, h, A, g_cumsum = output
     non_diff = [h, A, g_cumsum]
@@ -1685,6 +1687,7 @@ def _chunk_gla_setup_context(ctx, inputs, output):
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_indices,
+        meta_token,
     )
     ctx.chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
     ctx.scale = scale
@@ -1693,7 +1696,7 @@ def _chunk_gla_setup_context(ctx, inputs, output):
 
 
 def _chunk_gla_backward(ctx, do, dht, _dh, _dA, _dg_cumsum):
-    q, k, v, g, g_cumsum, initial_state, A, cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
+    q, k, v, g, g_cumsum, initial_state, A, cu_seqlens, cu_seqlens_cpu, chunk_indices, meta_token = ctx.saved_tensors
     dq, dk, dv, dg, dh0 = _chunk_gla_bwd_op(
         q,
         k,
@@ -1710,6 +1713,7 @@ def _chunk_gla_backward(ctx, do, dht, _dh, _dA, _dg_cumsum):
         cu_seqlens_cpu,
         chunk_indices,
         ctx.chunk_size,
+        meta_token,
     )
     return (
         dq,

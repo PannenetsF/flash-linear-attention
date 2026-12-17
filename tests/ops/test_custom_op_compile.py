@@ -1321,9 +1321,15 @@ def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
     from fla.utils.decorators import _enter_op_cache
 
     assert varlen_meta_token(None) is None
-    # On CPU (or whenever cu_seqlens_cpu is provided), varlen_meta_token returns None
-    # so zero extra graph nodes are emitted and _CPU_VARLEN_CACHE handles sharing.
-    assert varlen_meta_token(torch.tensor([0, 4], dtype=torch.int32)) is None
+    # On forward-only (`no_grad` / `inference_mode`) CPU-eligible paths,
+    # `varlen_meta_token` returns None so zero extra graph nodes are emitted and
+    # `_CPU_VARLEN_CACHE` handles sharing; when grad is enabled it emits a 0-byte
+    # SSA token so autograd leases bind directly to `ctx.save_for_backward`.
+    with torch.no_grad():
+        assert varlen_meta_token(torch.tensor([0, 4], dtype=torch.int32)) is None
+    with torch.inference_mode():
+        assert varlen_meta_token(torch.tensor([0, 4], dtype=torch.int32)) is None
+    assert varlen_meta_token(torch.tensor([0, 4], dtype=torch.int32)) is not None
 
     calls = {"n": 0}
 
@@ -3043,7 +3049,7 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
     custom_op_mod._BWD_CU_CACHE.clear()
     custom_op_mod._BWD_RECENT_CACHE.clear()
     custom_op_mod._BWD_LIVE_OWNERS.clear()
-    for _ in range(3):
+    for step in range(3):
         q_t, k_t, v_t, g_t, b_t = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta)]
         counts["fwd"] = 0
         counts["bwd"] = 0
@@ -3053,7 +3059,10 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
         assert len(custom_op_mod._BWD_CU_CACHE) == 1
         counts["phase"] = "bwd"
         out.sum().backward()
-        assert counts["fwd"] == 1, f"Expected 1 device-only fwd build ({op_kind}), got {counts['fwd']}"
+        expected_fwd = 1 if step == 0 else 0
+        assert counts["fwd"] == expected_fwd, (
+            f"Expected {expected_fwd} device-only fwd build(s) on step {step} ({op_kind}), got {counts['fwd']}"
+        )
         assert counts["bwd"] == 0, f"Expected 0 device-only bwd rebuilds ({op_kind}), got {counts['bwd']}"
         # Completed training graph retires immediately from live backward cache.
         assert len(custom_op_mod._BWD_LIVE_OWNERS) == 0
@@ -3094,7 +3103,8 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
             backend=backend,
             fullgraph=True,
         )
-        for retain in (False, True, False):
+        custom_op_mod._BWD_RECENT_CACHE.clear()
+        for step_idx, retain in enumerate((False, True, False)):
             x_t = torch.randn(1, 96, 16, requires_grad=True)
             counts["fwd"] = 0
             counts["bwd"] = 0
@@ -3103,7 +3113,7 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
             counts["phase"] = "bwd"
             y_t.sum().backward(retain_graph=retain)
             assert x_t.grad is not None
-            assert counts["fwd"] == 1
+            assert counts["fwd"] == (1 if step_idx == 0 else 0)
             assert counts["bwd"] == 0
 
     del cu
@@ -3633,13 +3643,13 @@ def test_varlen_metadata_cache_stream_local_isolation(monkeypatch):
     # `_OP_CACHE_STORE` + `_BWD_CU_CACHE` also isolate by stream.
     stream_id[0] = 101
     token = cop._varlen_meta_token_op(cu1, None)
-    hit_same, verified_same = cop._lookup_op_cache(token, cu1)
+    hit_same, verified_same, _ = cop._lookup_op_cache(token, cu1)
     assert hit_same is not None and verified_same
     cop._publish_bwd_cu_cache(cu1, {"stream": 101})
     assert cop._lookup_bwd_cu_cache(cu1) == {"stream": 101}
 
     stream_id[0] = 202
-    hit_other, verified_other = cop._lookup_op_cache(token, cu1)
+    hit_other, verified_other, _ = cop._lookup_op_cache(token, cu1)
     assert hit_other is None and not verified_other
     assert cop._lookup_bwd_cu_cache(cu1) is None
 
@@ -3652,7 +3662,8 @@ def test_varlen_metadata_cache_stream_local_isolation(monkeypatch):
     assert idx_n1 is not idx_n2
 
     token_none = cop._varlen_meta_token_op(cu1, None)
-    assert cop._lookup_op_cache(token_none, cu1, ref_device=ref.device) == (None, False)
+    hit_none, verified_none, _ = cop._lookup_op_cache(token_none, cu1, ref_device=ref.device)
+    assert (hit_none, verified_none) == (None, False)
     with cop.custom_op_ctx(ref, cu_seqlens=cu1, meta_token=token_none):
         off_n1 = prepare_chunk_offsets(cu1, 4)
     with cop.custom_op_ctx(ref, cu_seqlens=cu1, meta_token=token_none):
@@ -4896,3 +4907,202 @@ def test_global_cap_eviction_does_not_orphan_live_owners(monkeypatch):
     gc.collect()
     assert len(cop._BWD_CU_CACHE) == 0
     assert len(cop._BWD_LIVE_OWNERS) == 0
+
+
+def test_cold_import_fla_does_not_monkeypatch_aot_autograd():
+    """[Round 16 P1-1 / P2-3] Cold `import fla` must succeed cleanly without
+    monkeypatching `AOTDispatchAutograd.post_compile` or installing process-wide
+    AOTAutograd lease hooks (avoiding PyTorch 2.15 import cycles and imposing
+    zero overhead on unrelated models)."""
+    import subprocess
+    import sys
+
+    code = (
+        "import fla\n"
+        "import fla.utils.custom_op as co\n"
+        "assert not hasattr(co, '_install_graph_lease_hooks')\n"
+        "from torch._functorch._aot_autograd import runtime_wrappers\n"
+        "assert not getattr(runtime_wrappers.AOTDispatchAutograd.post_compile, '_fla_lease_wrapped', False)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_token_scoped_leases_mixed_outputs_compiled_autograd_nested_grad_and_retain(
+    monkeypatch,
+    backend: str,
+):
+    """[Round 16 P1-2 / P2-1 / P2-2] Token-scoped varlen leases saved in
+    `ctx.save_for_backward` must handle:
+    1) Mixed outputs including tensors from an unrelated upstream compiled graph
+       (no unbounded retention across 64 iterations and no premature retirement
+       when the upstream graph runs backward first).
+    2) Fullgraph Compiled Autograd (`torch._dynamo.compiled_autograd._enable`).
+    3) Nested `with torch.no_grad(): compiled_fn()` with internal `enable_grad()`.
+    4) Switching `backward(retain_graph=False)` -> `backward(retain_graph=True)`
+       under Inductor (including `dynamic=True`) without donated-buffer errors.
+    """
+    import gc
+
+    import fla.modules.token_shift.ops as ts_ops
+    import fla.ops.utils.index as index_mod
+    import fla.utils.custom_op as cop
+    import fla.utils.decorators as dec_mod
+
+    rebuilds = [0]
+    orig_seg = index_mod._segmented_arange
+
+    def counted_seg(*args, **kwargs):
+        rebuilds[0] += 1
+        return orig_seg(*args, **kwargs)
+
+    def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return x * 2.0, None
+
+    def fake_ts_bwd(dy, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return dy * 2.0, None
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counted_seg)
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+    monkeypatch.setattr(ts_ops, "token_shift_bwd", fake_ts_bwd)
+
+    def _clear_all():
+        for c in (
+            cop._CPU_VARLEN_CACHE,
+            cop._CPU_VARLEN_LIVE,
+            cop._CPU_LIVE_OWNERS,
+            cop._CPU_TENSOR_LAST_CDATA,
+            cop._WATCH_CPU_OWNERS,
+            cop._BWD_CU_CACHE,
+            cop._BWD_RECENT_CACHE,
+            cop._BWD_LIVE_OWNERS,
+            cop._BWD_TENSOR_LAST_CDATA,
+            cop._WATCH_BWD_OWNERS,
+            cop._OP_CACHE_STORE,
+        ):
+            c.clear()
+
+    for mode, snap_limit in (("cpu", 65536), ("bwd_cu", 2)):
+        monkeypatch.setattr(cop, "_CPU_SNAPSHOT_MAX_NUMEL", snap_limit)
+        monkeypatch.setattr(dec_mod, "_CPU_SNAPSHOT_MAX_NUMEL", snap_limit)
+
+        # 1) Mixed outputs with unrelated upstream compiled graph.
+        torch._dynamo.reset()
+        _clear_all()
+        upstream = torch.compile(lambda t: t.cos(), backend=backend, fullgraph=True)
+
+        @torch.compile(backend=backend, fullgraph=True)
+        def mixed_block(first, second, cu):
+            out = ts_ops.token_shift(second, cu_seqlens=cu)
+            return first.view(-1), out.transpose(1, 2), out.view(-1)
+
+        first = upstream(torch.randn(1, 16, 4, requires_grad=True))
+        cu = torch.tensor([0, 6, 16], dtype=torch.long)
+        for _ in range(64):
+            sec = torch.randn(1, 16, 4, requires_grad=True)
+            _fv, _ot, ov = mixed_block(first, sec, cu)
+            ov.sum().backward()
+        gc.collect()
+        assert len(cop._CPU_VARLEN_LIVE) == 0
+        assert len(cop._BWD_CU_CACHE) == 0
+        assert len(cop._OP_CACHE_STORE) == 0
+
+        # Running `first`'s backward must not retire `out`'s lease.
+        _clear_all()
+        rebuilds[0] = 0
+        first = upstream(torch.randn(1, 16, 4, requires_grad=True))
+        sec = torch.randn(1, 16, 4, requires_grad=True)
+        fv, _ot, ov = mixed_block(first, sec, cu)
+        assert rebuilds[0] == 1
+        fv.sum().backward()
+        for k in range(7):
+            with torch.no_grad():
+                ts_ops.token_shift(
+                    torch.randn(1, 16, 4),
+                    cu_seqlens=torch.tensor([0, 1 + k, 16], dtype=torch.long),
+                )
+        before_bwd = rebuilds[0]
+        ov.sum().backward()
+        assert rebuilds[0] == before_bwd, (mode, backend, "upstream backward retired downstream lease")
+        gc.collect()
+        assert len(cop._CPU_VARLEN_LIVE) == 0
+        assert len(cop._BWD_CU_CACHE) == 0
+        assert len(cop._OP_CACHE_STORE) == 0
+
+        # 2) Fullgraph Compiled Autograd.
+        torch._dynamo.reset()
+        _clear_all()
+        compiled_ts = torch.compile(
+            lambda x, c: ts_ops.token_shift(x, cu_seqlens=c),
+            backend=backend,
+            fullgraph=True,
+        )
+        with torch._dynamo.compiled_autograd._enable(torch.compile(backend=backend, fullgraph=True)):
+            x_ca = torch.randn(1, 16, 4, requires_grad=True)
+            y_ca = compiled_ts(x_ca, cu)
+            y_ca.sum().backward()
+            assert x_ca.grad is not None
+        gc.collect()
+        assert len(cop._CPU_VARLEN_LIVE) == 0
+        assert len(cop._BWD_CU_CACHE) == 0
+        assert len(cop._OP_CACHE_STORE) == 0
+
+        # 3) Nested `no_grad()` -> `enable_grad()`.
+        torch._dynamo.reset()
+        _clear_all()
+        rebuilds[0] = 0
+
+        @torch.compile(backend=backend, fullgraph=True)
+        def nested_enable_grad(x, c):
+            with torch.enable_grad():
+                return ts_ops.token_shift(x, cu_seqlens=c)
+
+        with torch.no_grad():
+            x_ng = torch.randn(1, 16, 4, requires_grad=True)
+            y_ng = nested_enable_grad(x_ng, cu)
+        assert y_ng.requires_grad
+        assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._BWD_CU_CACHE)) == 1
+        for k in range(7):
+            with torch.no_grad():
+                ts_ops.token_shift(
+                    torch.randn(1, 16, 4),
+                    cu_seqlens=torch.tensor([0, 1 + k, 16], dtype=torch.long),
+                )
+        before_ng = rebuilds[0]
+        y_ng.sum().backward()
+        assert rebuilds[0] == before_ng, (mode, backend, "nested enable_grad rebuilt metadata")
+        gc.collect()
+        assert len(cop._CPU_VARLEN_LIVE) == 0
+        assert len(cop._BWD_CU_CACHE) == 0
+        assert len(cop._OP_CACHE_STORE) == 0
+
+        # 4) `retain_graph=False` -> `retain_graph=True` -> `retain_graph=False` with `dynamic=True`.
+        torch._dynamo.reset()
+        _clear_all()
+        rebuilds[0] = 0
+        dyn_ts = torch.compile(
+            lambda x, c: ts_ops.token_shift(x, cu_seqlens=c),
+            backend=backend,
+            fullgraph=True,
+            dynamic=True,
+        )
+        dyn_ts(torch.randn(1, 16, 4, requires_grad=True), cu).sum().backward(retain_graph=False)
+        cu_dyn = torch.tensor([0, 7, 20], dtype=torch.long)
+        y_dyn = dyn_ts(torch.randn(1, 20, 4, requires_grad=True), cu_dyn)
+        y_dyn.sum().backward(retain_graph=True)
+        assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._BWD_CU_CACHE)) == 1
+        y_dyn.sum().backward(retain_graph=False)
+        gc.collect()
+        assert len(cop._CPU_VARLEN_LIVE) == 0
+        assert len(cop._BWD_CU_CACHE) == 0
+        assert len(cop._OP_CACHE_STORE) == 0

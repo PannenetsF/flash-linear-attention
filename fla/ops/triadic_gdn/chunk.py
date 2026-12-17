@@ -261,6 +261,7 @@ def _chunk_triadic_gdn_bwd_op(
     chunk_indices: torch.Tensor | None,
     scale: float,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -271,7 +272,7 @@ def _chunk_triadic_gdn_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, cu_seqlens=cu_seqlens, for_backward=True):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, for_backward=True, meta_token=meta_token):
         q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, do, dht, cu_seqlens, chunk_indices = map(
             make_contiguous,
             (q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, do, dht, cu_seqlens, chunk_indices),
@@ -323,6 +324,7 @@ def _chunk_triadic_gdn_bwd_fake(
     chunk_indices: torch.Tensor | None,
     scale: float,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -367,7 +369,7 @@ def _chunk_triadic_gdn_setup_context(ctx, inputs, output):
         disable_recompute,
         chunk_size,
         save_for_bwd,
-        _meta_token,
+        meta_token,
     ) = inputs
     o, final_state, g_cumsum, Ai, Aqk, h, v_new = output
     non_diff = [g_cumsum, Ai, Aqk, h, v_new]
@@ -390,6 +392,7 @@ def _chunk_triadic_gdn_setup_context(ctx, inputs, output):
         initial_state,
         cu_seqlens,
         chunk_indices,
+        meta_token,
     )
     ctx.scale = scale
     ctx.chunk_size = chunk_size
@@ -398,7 +401,7 @@ def _chunk_triadic_gdn_setup_context(ctx, inputs, output):
 
 
 def _chunk_triadic_gdn_backward(ctx, do, dht, *_unused):
-    q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, cu_seqlens, chunk_indices = ctx.saved_tensors
+    q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, cu_seqlens, chunk_indices, meta_token = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v)
     dq, dk, dv, dk2, dq2, dg, dbeta, dh0 = _chunk_triadic_gdn_bwd_op(
@@ -420,6 +423,7 @@ def _chunk_triadic_gdn_backward(ctx, do, dht, *_unused):
         chunk_indices,
         ctx.scale,
         ctx.chunk_size,
+        meta_token,
     )
     return (
         dq,

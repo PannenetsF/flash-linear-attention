@@ -109,8 +109,9 @@ def _chunk_gka_solve_bwd_op(
     num_iter: int,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(k, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
+    with custom_op_ctx(k, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
         k, x, fro, gk_cs, initial_state, dx, dht, cu_seqlens = make_contiguous(
             k, x, fro, gk_cs, initial_state, dx, dht, cu_seqlens,
         )
@@ -188,6 +189,7 @@ def _chunk_gka_solve_bwd_op(
 def _chunk_gka_solve_bwd_fake(
     k, x, fro, gk_cs, initial_state, dx, dht,
     ridge_ratio, num_iter, cu_seqlens, cu_seqlens_cpu,
+    meta_token=None,
 ):
     return (
         torch.empty_like(x, memory_format=torch.contiguous_format),
@@ -201,7 +203,7 @@ def _chunk_gka_solve_setup_context(ctx, inputs, output):
     (
         q, k, gk, ridge_ratio, num_iter, initial_state,
         output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd,
-        _meta_token,
+        meta_token,
     ) = inputs
     x, ht, fro, gk_cs = output
     ctx.set_materialize_grads(False)
@@ -213,6 +215,7 @@ def _chunk_gka_solve_setup_context(ctx, inputs, output):
         k, x, fro,
         gk_cs if gk is not None else None,
         initial_state, cu_seqlens, cu_seqlens_cpu,
+        meta_token,
     )
     ctx.gk_dtype = gk.dtype if gk is not None else None
     ctx.ridge_ratio = ridge_ratio
@@ -222,7 +225,7 @@ def _chunk_gka_solve_setup_context(ctx, inputs, output):
 
 
 def _chunk_gka_solve_backward(ctx, dx, dht, *_unused):
-    k, x, fro, gk_cs, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    k, x, fro, gk_cs, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
     if dx is None:
         dx = torch.zeros_like(x)
     if not ctx.output_final_state:
@@ -230,6 +233,7 @@ def _chunk_gka_solve_backward(ctx, dx, dht, *_unused):
     dq, dk, dgk, dh0 = _chunk_gka_solve_bwd_op(
         k, x, fro, gk_cs, initial_state, dx, dht,
         ctx.ridge_ratio, ctx.num_iter, cu_seqlens, cu_seqlens_cpu,
+        meta_token,
     )
     return (
         dq,

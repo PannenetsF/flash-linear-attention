@@ -476,6 +476,7 @@ def _chunk_comba_bwd_op(
     cu_seqlens_cpu: torch.Tensor | None,
     scale: float,
     use_qk_l2norm_in_kernel: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -485,7 +486,7 @@ def _chunk_comba_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
         q, q_rstd, k, k_rstd, p, p_rstd, v, g0, g, beta, A, initial_state, do, dht, cu_seqlens = map(
             make_contiguous,
             (q, q_rstd, k, k_rstd, p, p_rstd, v, g0, g, beta, A, initial_state, do, dht, cu_seqlens),
@@ -539,6 +540,7 @@ def _chunk_comba_bwd_fake(
     cu_seqlens_cpu: torch.Tensor | None,
     scale: float,
     use_qk_l2norm_in_kernel: bool,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -579,7 +581,7 @@ def _chunk_comba_setup_context(ctx, inputs, output):
         cu_seqlens,
         cu_seqlens_cpu,
         save_for_bwd,
-        _meta_token,
+        meta_token,
     ) = inputs
     o, final_state, g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd = output
     non_diff = [g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd]
@@ -602,6 +604,7 @@ def _chunk_comba_setup_context(ctx, inputs, output):
         initial_state,
         cu_seqlens,
         cu_seqlens_cpu,
+        meta_token,
     )
     ctx.scale = scale
     ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -610,7 +613,7 @@ def _chunk_comba_setup_context(ctx, inputs, output):
 
 
 def _chunk_comba_backward(ctx, do, dht, *_unused):
-    q, q_rstd, k, k_rstd, p, p_rstd, v, g0, g, beta, A, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    q, q_rstd, k, k_rstd, p, p_rstd, v, g0, g, beta, A, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
     dq, dk, dv, dp, dg, db, dh0 = _chunk_comba_bwd_op(
@@ -632,6 +635,7 @@ def _chunk_comba_backward(ctx, do, dht, *_unused):
         cu_seqlens_cpu,
         ctx.scale,
         ctx.use_qk_l2norm_in_kernel,
+        meta_token,
     )
     return (
         dq,

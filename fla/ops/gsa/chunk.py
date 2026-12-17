@@ -341,6 +341,7 @@ def _chunk_gsa_bwd_op(
     state_v_first: bool,
     checkpoint_level: int,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -350,7 +351,7 @@ def _chunk_gsa_bwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
         q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, dov, dhkt, dhvt, cu_seqlens, chunk_indices = map(
             make_contiguous,
             (q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, dov, dhkt, dhvt, cu_seqlens, chunk_indices),
@@ -418,6 +419,7 @@ def _chunk_gsa_bwd_fake(
     state_v_first: bool,
     checkpoint_level: int,
     chunk_size: int,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -458,7 +460,7 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
         chunk_indices,
         chunk_size,
         save_for_bwd,
-        _meta_token,
+        meta_token,
     ) = inputs
     ov, hkt, hvt, g_cumsum, ok, p, Av, hk, hv = output
     non_diff = [g_cumsum, ok, p, Av, hk, hv]
@@ -482,6 +484,7 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_indices,
+        meta_token,
     )
     ctx.scale = scale
     ctx.state_v_first = state_v_first
@@ -492,7 +495,7 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
 
 
 def _chunk_gsa_backward(ctx, dov, dhkt, dhvt, *_unused):
-    q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
+    q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, cu_seqlens, cu_seqlens_cpu, chunk_indices, meta_token = ctx.saved_tensors
     if dov is None:
         dov = torch.zeros_like(v)
     dq, dk, dv, ds, dg, dhk0, dhv0 = _chunk_gsa_bwd_op(
@@ -518,6 +521,7 @@ def _chunk_gsa_backward(ctx, dov, dhkt, dhvt, *_unused):
         ctx.state_v_first,
         ctx.checkpoint_level,
         ctx.chunk_size,
+        meta_token,
     )
     return (
         dq,

@@ -440,8 +440,9 @@ def _chunk_gated_delta_product_bwd_impl(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True):
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
         if cu_seqlens is not None and chunk_indices_dp is None:
             chunk_indices_dp = _prepare_dp_chunk_indices(
                 cu_seqlens=cu_seqlens,
@@ -502,6 +503,7 @@ def _chunk_gated_delta_product_bwd_fake(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, _ = q.shape
     dg = (
@@ -547,11 +549,13 @@ def _chunk_gated_delta_product_bwd_op(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return _chunk_gated_delta_product_bwd_impl(
         q, q_rstd, k, k_rstd, v, g_interleaved, beta, A, initial_state, do, dht,
         cu_seqlens, cu_seqlens_cpu, chunk_indices_dp, scale, num_householder,
         use_qk_l2norm_in_kernel, cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        meta_token,
     )
 
 
@@ -581,11 +585,13 @@ def _chunk_gated_delta_product_cp_bwd_op(
     cp_meta: Sequence[int] | None,
     cp_pre_num_ranks_dev: torch.Tensor | None,
     cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return _chunk_gated_delta_product_bwd_impl(
         q, q_rstd, k, k_rstd, v, g_interleaved, beta, A, initial_state, do, dht,
         cu_seqlens, cu_seqlens_cpu, chunk_indices_dp, scale, num_householder,
         use_qk_l2norm_in_kernel, cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        meta_token,
     )
 
 
@@ -614,7 +620,7 @@ def _chunk_gated_delta_product_setup_context(ctx, inputs, output):
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
         save_for_bwd,
-        _meta_token,
+        meta_token,
     ) = inputs
     o, final_state, g_interleaved, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0 = output
     non_diff = [g_interleaved, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0]
@@ -637,6 +643,7 @@ def _chunk_gated_delta_product_setup_context(ctx, inputs, output):
         chunk_indices_dp,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
+        meta_token,
     )
     ctx.scale = scale
     ctx.num_householder = num_householder
@@ -663,6 +670,7 @@ def _chunk_gated_delta_product_backward(ctx, do, dht, *_unused):
         chunk_indices_dp,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
+        meta_token,
     ) = ctx.saved_tensors
     if do is None:
         do = q.new_zeros(*q.shape[:-1], v.shape[-1])
@@ -689,6 +697,7 @@ def _chunk_gated_delta_product_backward(ctx, do, dht, *_unused):
         ctx.cp_meta,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
+        meta_token,
     )
     return (
         dq,
