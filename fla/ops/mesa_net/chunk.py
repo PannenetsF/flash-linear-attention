@@ -451,15 +451,15 @@ def _chunk_mesa_net_fwd_fake(
     B, T, H, K = q.shape
     V = v.shape[-1]
     N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    o = torch.empty_like(v)
+    o = torch.empty_like(v, memory_format=torch.contiguous_format)
     h_kk_final = q.new_empty(N, H, K, K, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
     h_kv_final = q.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
     if save_for_bwd:
-        g_out = torch.empty_like(g, dtype=torch.float32)
-        q_star = torch.empty_like(q, dtype=torch.float16)
-        q_norm = torch.empty_like(q, dtype=torch.float16) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float16)
+        g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format)
+        q_star = torch.empty_like(q, dtype=torch.float16, memory_format=torch.contiguous_format)
+        q_norm = torch.empty_like(q, dtype=torch.float16, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float16)
         q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
-        k_norm = torch.empty_like(k, dtype=torch.float16) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float16)
+        k_norm = torch.empty_like(k, dtype=torch.float16, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float16)
         k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
     else:
         g_out = empty_dummy(g, torch.float32)
@@ -579,15 +579,15 @@ def _chunk_mesa_net_bwd_fake(
     torch.Tensor,
     torch.Tensor,
 ]:
-    dh0_kk = torch.empty_like(h_kk_init, dtype=torch.float32) if h_kk_init is not None else empty_dummy(q, torch.float32)
-    dh0_kv = torch.empty_like(h_kv_init, dtype=torch.float32) if h_kv_init is not None else empty_dummy(q, torch.float32)
+    dh0_kk = torch.empty_like(h_kk_init, dtype=torch.float32, memory_format=torch.contiguous_format) if h_kk_init is not None else empty_dummy(q, torch.float32)
+    dh0_kv = torch.empty_like(h_kv_init, dtype=torch.float32, memory_format=torch.contiguous_format) if h_kv_init is not None else empty_dummy(q, torch.float32)
     return (
-        torch.empty_like(q, dtype=q_dtype),
-        torch.empty_like(k, dtype=k_dtype),
-        torch.empty_like(v),
-        torch.empty_like(g),
-        torch.empty_like(beta),
-        torch.empty_like(lamb),
+        torch.empty_like(q, dtype=q_dtype, memory_format=torch.contiguous_format),
+        torch.empty_like(k, dtype=k_dtype, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(g, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
+        torch.empty_like(lamb, memory_format=torch.contiguous_format),
         dh0_kk,
         dh0_kv,
     )

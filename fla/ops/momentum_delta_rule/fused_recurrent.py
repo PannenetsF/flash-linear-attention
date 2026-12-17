@@ -62,8 +62,8 @@ def _fused_recurrent_momentum_delta_rule_fwd_op(
             eta=torch.ones_like(beta), scale=scale, initial_S=initial_S, initial_M=initial_M,
             output_final_state=output_final_state,
         )
-        o = o.to(q_work.dtype)
-        final_state_out = final_state if final_state is not None else empty_dummy(q, dtype=torch.float32)
+        o = o.to(q_work.dtype).contiguous()
+        final_state_out = final_state.contiguous() if final_state is not None else empty_dummy(q, dtype=torch.float32)
         if use_qk_l2norm_in_kernel and save_for_bwd:
             q_norm_out, k_norm_out, p_norm_out = q_work, k_work, p_work
             q_rstd_out, k_rstd_out, p_rstd_out = q_rstd, k_rstd, p_rstd
@@ -91,9 +91,9 @@ def _fused_recurrent_momentum_delta_rule_fwd_fake(
     else:
         final_state = empty_dummy(q, dtype=torch.float32)
     if use_qk_l2norm_in_kernel and save_for_bwd:
-        q_norm_out = torch.empty_like(q)
-        k_norm_out = torch.empty_like(k)
-        p_norm_out = torch.empty_like(p)
+        q_norm_out = torch.empty_like(q, memory_format=torch.contiguous_format)
+        k_norm_out = torch.empty_like(k, memory_format=torch.contiguous_format)
+        p_norm_out = torch.empty_like(p, memory_format=torch.contiguous_format)
         q_rstd_out = q.new_empty(q.shape[:-1], dtype=torch.float32)
         k_rstd_out = k.new_empty(k.shape[:-1], dtype=torch.float32)
         p_rstd_out = p.new_empty(p.shape[:-1], dtype=torch.float32)
@@ -196,7 +196,7 @@ def _fused_recurrent_momentum_delta_rule_bwd_op(
         deta = empty_dummy(q) if not has_eta else (torch.zeros_like(eta) if deta is None else deta)
         ds0 = empty_dummy(q, dtype=torch.float32) if not has_init else (torch.zeros_like(initial_S) if ds0 is None else ds0)
         dm0 = empty_dummy(q, dtype=torch.float32) if not has_init else (torch.zeros_like(initial_M) if dm0 is None else dm0)
-        return dq, dk, dv, dp, dlog_alpha, dlog_mu, dbeta, deta, ds0, dm0
+        return tuple(map(make_contiguous, (dq, dk, dv, dp, dlog_alpha, dlog_mu, dbeta, deta, ds0, dm0)))
 
 
 @_fused_recurrent_momentum_delta_rule_bwd_op.register_fake
@@ -206,16 +206,16 @@ def _fused_recurrent_momentum_delta_rule_bwd_fake(
     do, dst, dmt, scale, use_qk_l2norm_in_kernel, use_p_times_alpha,
 ):
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(p),
-        torch.empty_like(log_alpha),
-        torch.empty_like(log_mu),
-        torch.empty_like(beta),
-        torch.empty_like(eta) if eta is not None else empty_dummy(q),
-        torch.empty_like(initial_S) if initial_S is not None else empty_dummy(q, dtype=torch.float32),
-        torch.empty_like(initial_M) if initial_M is not None else empty_dummy(q, dtype=torch.float32),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(p, memory_format=torch.contiguous_format),
+        torch.empty_like(log_alpha, memory_format=torch.contiguous_format),
+        torch.empty_like(log_mu, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
+        torch.empty_like(eta, memory_format=torch.contiguous_format) if eta is not None else empty_dummy(q),
+        torch.empty_like(initial_S, memory_format=torch.contiguous_format) if initial_S is not None else empty_dummy(q, dtype=torch.float32),
+        torch.empty_like(initial_M, memory_format=torch.contiguous_format) if initial_M is not None else empty_dummy(q, dtype=torch.float32),
     )
 
 

@@ -312,10 +312,10 @@ def _fused_additive_gate_fwd_fake(
     save_z: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     N = x.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    k = torch.empty_like(x, dtype=output_dtype or x.dtype)
-    g = torch.empty_like(x, dtype=gate_dtype or x.dtype)
+    k = torch.empty_like(x, dtype=output_dtype or x.dtype, memory_format=torch.contiguous_format)
+    g = torch.empty_like(x, dtype=gate_dtype or x.dtype, memory_format=torch.contiguous_format)
     final_state = x.new_empty((N, 1, *x.shape[2:]), dtype=torch.float32)
-    z = torch.empty_like(x, dtype=torch.float32) if save_z else empty_dummy(x, torch.float32)
+    z = torch.empty_like(x, dtype=torch.float32, memory_format=torch.contiguous_format) if save_z else empty_dummy(x, torch.float32)
     return k, g, final_state, z
 
 
@@ -356,8 +356,8 @@ def _fused_additive_gate_bwd_fake(
     dg: torch.Tensor | None,
     dfinal_state: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    dinit = torch.empty_like(initial_state) if initial_state is not None else empty_dummy(x, torch.float32)
-    return torch.empty_like(x), dinit
+    dinit = torch.empty_like(initial_state, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(x, torch.float32)
+    return torch.empty_like(x, memory_format=torch.contiguous_format), dinit
 
 
 def _fused_additive_gate_setup_context(ctx, inputs, output):

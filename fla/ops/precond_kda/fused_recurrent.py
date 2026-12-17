@@ -497,7 +497,7 @@ def _fused_recurrent_precond_kda_fwd_fake(
     B, _, _, K = k.shape
     HV, V = v.shape[2], v.shape[3]
     N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    out = torch.empty_like(v)
+    out = torch.empty_like(v, memory_format=torch.contiguous_format)
     if output_final_state:
         state_dims = (V, K) if transpose_state_layout else (K, V)
         final_state = q.new_empty(N, HV, *state_dims, dtype=torch.float32)

@@ -323,7 +323,7 @@ def _chunk_simple_gla_fwd_fake(
     state_shape = (V, K) if state_v_first else (K, V)
     o = q.new_empty(B, T, H, V, dtype=q.dtype)
     ht = q.new_empty(N, H, *state_shape, dtype=torch.float32) if output_final_state else empty_dummy(q, dtype=torch.float32)
-    g_cumsum = torch.empty_like(g, dtype=torch.float32) if g is not None else empty_dummy(q, dtype=torch.float32)
+    g_cumsum = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format) if g is not None else empty_dummy(q, dtype=torch.float32)
     return o, ht, g_cumsum
 
 
@@ -410,11 +410,11 @@ def _chunk_simple_gla_bwd_fake(
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    dg = torch.empty_like(g_cumsum) if g_cumsum is not None else empty_dummy(q, dtype=torch.float32)
-    dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else empty_dummy(
+    dg = torch.empty_like(g_cumsum, memory_format=torch.contiguous_format) if g_cumsum is not None else empty_dummy(q, dtype=torch.float32)
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(
         q, dtype=torch.float32
     )
-    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v), dg, dh0
+    return torch.empty_like(q, memory_format=torch.contiguous_format), torch.empty_like(k, memory_format=torch.contiguous_format), torch.empty_like(v, memory_format=torch.contiguous_format), dg, dh0
 
 
 def _chunk_simple_gla_setup_context(ctx, inputs, output):

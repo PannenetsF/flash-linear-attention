@@ -425,14 +425,14 @@ def _chunk_comba_fwd_fake(
         else empty_dummy(q, torch.float32)
     )
     if save_for_bwd:
-        g0 = torch.empty_like(g, dtype=torch.float32)
-        g_out = torch.empty_like(g, dtype=torch.float32)
+        g0 = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format)
+        g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format)
         A = k.new_empty(B, T, HV, 64)
-        q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
+        q_norm = torch.empty_like(q, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(q)
         q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
-        k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
+        k_norm = torch.empty_like(k, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(k)
         k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
-        p_norm = torch.empty_like(p) if use_qk_l2norm_in_kernel else empty_dummy(p)
+        p_norm = torch.empty_like(p, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(p)
         p_rstd = p.new_empty(p.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(p, torch.float32)
     else:
         g0 = empty_dummy(g, torch.float32)
@@ -540,17 +540,17 @@ def _chunk_comba_bwd_fake(
     torch.Tensor,
 ]:
     dh0 = (
-        torch.empty_like(initial_state, dtype=torch.float32)
+        torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format)
         if initial_state is not None
         else empty_dummy(q, torch.float32)
     )
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(p),
-        torch.empty_like(g),
-        torch.empty_like(beta),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(p, memory_format=torch.contiguous_format),
+        torch.empty_like(g, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
         dh0,
     )
 

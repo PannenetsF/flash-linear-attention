@@ -211,11 +211,11 @@ def _chunk_gated_oja_rule2_fwd_fake(
         else empty_dummy(q, torch.float32)
     )
     if save_for_bwd:
-        gv_out = torch.empty_like(gv, dtype=torch.float32)
+        gv_out = torch.empty_like(gv, dtype=torch.float32, memory_format=torch.contiguous_format)
         A = k.new_empty(B, T, H, chunk_size)
-        q_norm = torch.empty_like(q) if use_q_l2norm else empty_dummy(q)
+        q_norm = torch.empty_like(q, memory_format=torch.contiguous_format) if use_q_l2norm else empty_dummy(q)
         q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_q_l2norm else empty_dummy(q, torch.float32)
-        k_norm = torch.empty_like(k) if use_k_l2norm else empty_dummy(k)
+        k_norm = torch.empty_like(k, memory_format=torch.contiguous_format) if use_k_l2norm else empty_dummy(k)
         k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_k_l2norm else empty_dummy(k, torch.float32)
     else:
         gv_out = empty_dummy(gv, torch.float32)
@@ -323,17 +323,17 @@ def _chunk_gated_oja_rule2_bwd_fake(
     torch.Tensor,
 ]:
     dh0 = (
-        torch.empty_like(initial_state, dtype=torch.float32)
+        torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format)
         if initial_state is not None
         else empty_dummy(q, torch.float32)
     )
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(gv),
-        torch.empty_like(b),
-        torch.empty_like(c),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(gv, memory_format=torch.contiguous_format),
+        torch.empty_like(b, memory_format=torch.contiguous_format),
+        torch.empty_like(c, memory_format=torch.contiguous_format),
         dh0,
     )
 

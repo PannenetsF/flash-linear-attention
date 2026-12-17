@@ -2091,18 +2091,18 @@ def _chunk_cyfa_bwd_fake(
     cu_seqlens, cu_seqlens_cpu, needs_readout_grad,
 ):
     return (
-        torch.empty_like(q_saved),
-        torch.empty_like(k_saved),
-        torch.empty_like(v),
-        torch.empty_like(g, dtype=torch.float32),
-        torch.empty_like(delta),
-        torch.empty_like(beta),
-        torch.empty_like(readout_table) if needs_readout_grad else empty_dummy(readout_table),
-        torch.empty_like(q_norm_weight),
-        torch.empty_like(k_norm_weight),
-        torch.empty_like(initial_k, dtype=torch.float32) if initial_k is not None else empty_dummy(q_saved, dtype=torch.float32),
-        torch.empty_like(initial_v, dtype=torch.float32) if initial_v is not None else empty_dummy(q_saved, dtype=torch.float32),
-        torch.empty_like(initial_lambda, dtype=torch.float32) if initial_lambda is not None else empty_dummy(q_saved, dtype=torch.float32),
+        torch.empty_like(q_saved, memory_format=torch.contiguous_format),
+        torch.empty_like(k_saved, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format),
+        torch.empty_like(delta, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
+        torch.empty_like(readout_table, memory_format=torch.contiguous_format) if needs_readout_grad else empty_dummy(readout_table),
+        torch.empty_like(q_norm_weight, memory_format=torch.contiguous_format),
+        torch.empty_like(k_norm_weight, memory_format=torch.contiguous_format),
+        torch.empty_like(initial_k, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_k is not None else empty_dummy(q_saved, dtype=torch.float32),
+        torch.empty_like(initial_v, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_v is not None else empty_dummy(q_saved, dtype=torch.float32),
+        torch.empty_like(initial_lambda, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_lambda is not None else empty_dummy(q_saved, dtype=torch.float32),
     )
 
 

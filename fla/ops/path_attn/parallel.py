@@ -316,9 +316,9 @@ def _parallel_path_attn_fwd_fake(
     V = v.shape[-1]
     BS = 64 if check_shared_mem('hopper') else 32
     o = v.new_empty(B, T, HQ, V)
-    k_cache = torch.empty_like(k) if use_cache else empty_dummy(k)
+    k_cache = torch.empty_like(k, memory_format=torch.contiguous_format) if use_cache else empty_dummy(k)
     if save_for_bwd:
-        g_out = torch.empty_like(g, dtype=torch.float32) if g is not None else empty_dummy(q, torch.float32)
+        g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format) if g is not None else empty_dummy(q, torch.float32)
         L = q.new_empty(B, T, HQ, dtype=torch.float32)
         A = w.new_empty(B, T, H, BS)
     else:
@@ -493,13 +493,13 @@ def _parallel_path_attn_bwd_fake(
     cu_seqlens: torch.Tensor | None,
     scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    dg = torch.empty_like(g_cumsum) if g_cumsum is not None else empty_dummy(q, torch.float32)
+    dg = torch.empty_like(g_cumsum, memory_format=torch.contiguous_format) if g_cumsum is not None else empty_dummy(q, torch.float32)
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(w),
-        torch.empty_like(beta),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(w, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
         dg,
     )
 

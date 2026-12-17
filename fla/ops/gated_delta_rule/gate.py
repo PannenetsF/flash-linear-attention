@@ -249,7 +249,7 @@ def _fused_gdn_gate_fwd_fake(
     dt_bias: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    return torch.empty_like(g, dtype=output_dtype)
+    return torch.empty_like(g, dtype=output_dtype, memory_format=torch.contiguous_format)
 
 
 @torch.library.custom_op("fla::fused_gdn_gate_bwd", mutates_args=())
@@ -276,8 +276,8 @@ def _fused_gdn_gate_bwd_fake(
     dt_bias: torch.Tensor | None,
     dyg: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    dbias = torch.empty_like(dt_bias) if dt_bias is not None else empty_dummy(g)
-    return torch.empty_like(g), torch.empty_like(A_log), dbias
+    dbias = torch.empty_like(dt_bias, memory_format=torch.contiguous_format) if dt_bias is not None else empty_dummy(g)
+    return torch.empty_like(g, memory_format=torch.contiguous_format), torch.empty_like(A_log, memory_format=torch.contiguous_format), dbias
 
 
 def _fused_gdn_gate_setup_context(ctx, inputs, output):

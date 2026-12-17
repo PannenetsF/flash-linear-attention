@@ -326,9 +326,9 @@ def _chunk_delta_rule_fwd_fake(
     )
     if save_for_bwd:
         A = k.new_empty(B, T, H, chunk_size)
-        q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
+        q_norm = torch.empty_like(q, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(q)
         q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
-        k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
+        k_norm = torch.empty_like(k, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(k)
         k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
     else:
         A = empty_dummy(k)
@@ -407,15 +407,15 @@ def _chunk_delta_rule_bwd_fake(
     chunk_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dh0 = (
-        torch.empty_like(initial_state, dtype=torch.float32)
+        torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format)
         if initial_state is not None
         else empty_dummy(q, torch.float32)
     )
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(beta),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
         dh0,
     )
 

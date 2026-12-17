@@ -544,11 +544,11 @@ def _chunk_precond_gated_delta_rule_fwd_fake(
     h_final = q.new_empty(N, HV, *state_dims, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
     at = q.new_empty(N, H, K, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
     if save_for_bwd:
-        g_out = torch.empty_like(g, dtype=torch.float32)
+        g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format)
         A = k.new_empty(B, T, HV, 64)
-        q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
+        q_norm = torch.empty_like(q, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(q)
         q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
-        k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
+        k_norm = torch.empty_like(k, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(k)
         k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
     else:
         g_out = empty_dummy(g, torch.float32)
@@ -748,17 +748,17 @@ def _chunk_precond_gated_delta_rule_bwd_fake(
     torch.Tensor,
     torch.Tensor,
 ]:
-    dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else empty_dummy(q, torch.float32)
-    dh0_atk = torch.empty_like(initial_A_state, dtype=torch.float32) if initial_A_state is not None else empty_dummy(q, torch.float32)
-    d_log_atk_scale = torch.empty_like(log_atk_scale) if log_atk_scale is not None else empty_dummy(k, torch.float32)
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(q, torch.float32)
+    dh0_atk = torch.empty_like(initial_A_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_A_state is not None else empty_dummy(q, torch.float32)
+    d_log_atk_scale = torch.empty_like(log_atk_scale, memory_format=torch.contiguous_format) if log_atk_scale is not None else empty_dummy(k, torch.float32)
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(g_atk),
-        torch.empty_like(g),
-        torch.empty_like(beta_atk),
-        torch.empty_like(beta),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(g_atk, memory_format=torch.contiguous_format),
+        torch.empty_like(g, memory_format=torch.contiguous_format),
+        torch.empty_like(beta_atk, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
         dh0,
         dh0_atk,
         d_log_atk_scale,

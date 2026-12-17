@@ -453,26 +453,26 @@ def _chunk_gdn2_fwd_fake(
         h = empty_dummy(k)
     if save_for_bwd and not return_intermediate_states:
         g_cumsum = (
-            torch.empty_like(g, dtype=torch.float32)
+            torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format)
             if (disable_recompute or not use_gate_in_kernel)
             else empty_dummy(g, torch.float32)
         )
         Aqk = k.new_empty(B, T, H, chunk_size)
         Akk = k.new_empty(B, T, H, chunk_size)
-        q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
+        q_norm = torch.empty_like(q, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(q)
         q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
-        k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
+        k_norm = torch.empty_like(k, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(k)
         k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
         cp_n = cp_h0_batch_size(cp_group_name, cp_meta)
         if cp_n > 0:
             cp_h0 = q.new_empty(cp_n, H, *state_dims, dtype=torch.float32)
         else:
             cp_h0 = empty_dummy(q, torch.float32)
-        w_wy = torch.empty_like(k) if disable_recompute else empty_dummy(k)
-        u_wy = torch.empty_like(v) if disable_recompute else empty_dummy(v)
-        qg = torch.empty_like(q) if disable_recompute else empty_dummy(q)
-        kg = torch.empty_like(k) if disable_recompute else empty_dummy(k)
-        v_new = torch.empty_like(v) if disable_recompute else empty_dummy(v)
+        w_wy = torch.empty_like(k, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(k)
+        u_wy = torch.empty_like(v, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(v)
+        qg = torch.empty_like(q, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(q)
+        kg = torch.empty_like(k, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(k)
+        v_new = torch.empty_like(v, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(v)
     else:
         g_cumsum = empty_dummy(g, torch.float32)
         Aqk = empty_dummy(k)
@@ -723,19 +723,19 @@ def _chunk_gdn2_bwd_fake(
     torch.Tensor,
 ]:
     dh0 = (
-        torch.empty_like(initial_state, dtype=torch.float32)
+        torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format)
         if (initial_state is not None and cp_meta is None)
         else empty_dummy(q, torch.float32)
     )
-    dA_log = torch.empty_like(A_log) if (use_gate_in_kernel and A_log is not None) else empty_dummy(q, torch.float32)
-    dt_bias_grad = torch.empty_like(dt_bias) if (use_gate_in_kernel and dt_bias is not None) else empty_dummy(q, torch.float32)
+    dA_log = torch.empty_like(A_log, memory_format=torch.contiguous_format) if (use_gate_in_kernel and A_log is not None) else empty_dummy(q, torch.float32)
+    dt_bias_grad = torch.empty_like(dt_bias, memory_format=torch.contiguous_format) if (use_gate_in_kernel and dt_bias is not None) else empty_dummy(q, torch.float32)
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(g_input),
-        torch.empty_like(b),
-        torch.empty_like(w),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(g_input, memory_format=torch.contiguous_format),
+        torch.empty_like(b, memory_format=torch.contiguous_format),
+        torch.empty_like(w, memory_format=torch.contiguous_format),
         dA_log,
         dt_bias_grad,
         dh0,

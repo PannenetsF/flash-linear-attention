@@ -331,7 +331,7 @@ def _token_shift_fwd_fake(
 ):
     B, _T, D = x.shape
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    y = torch.empty_like(x)
+    y = torch.empty_like(x, memory_format=torch.contiguous_format)
     cache_out = x.new_empty(N, D) if output_cache else empty_dummy(x)
     return y, cache_out
 
@@ -366,7 +366,7 @@ def _token_shift_bwd_fake(
 ):
     B, _T, D = dy.shape
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    dx = torch.empty_like(dy)
+    dx = torch.empty_like(dy, memory_format=torch.contiguous_format)
     dcache = dy.new_empty(N, D) if output_dcache else empty_dummy(dy)
     return dx, dcache
 

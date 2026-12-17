@@ -401,12 +401,12 @@ def _fused_addcmul_rwkv7_fwd_fake(
     xg: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
-        torch.empty_like(x),
-        torch.empty_like(x),
-        torch.empty_like(x),
-        torch.empty_like(x),
-        torch.empty_like(x),
-        torch.empty_like(x) if xg is not None else empty_dummy(x),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(x, memory_format=torch.contiguous_format) if xg is not None else empty_dummy(x),
     )
 
 
@@ -487,8 +487,8 @@ def _fused_addcmul_rwkv7_bwd_fake(
         delta, dtype=torch.float32
     )
     return (
-        torch.empty_like(dyr, dtype=x_dtype),
-        torch.empty_like(delta),
+        torch.empty_like(dyr, dtype=x_dtype, memory_format=torch.contiguous_format),
+        torch.empty_like(delta, memory_format=torch.contiguous_format),
         delta.new_empty((1, 1, D), dtype=torch.float32),
         delta.new_empty((1, 1, D), dtype=torch.float32),
         delta.new_empty((1, 1, D), dtype=torch.float32),

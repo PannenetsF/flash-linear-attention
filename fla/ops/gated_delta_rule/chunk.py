@@ -431,20 +431,20 @@ def _chunk_gated_delta_rule_fwd_fake(
     else:
         h = empty_dummy(k)
     if save_for_bwd and not return_intermediate_states:
-        g_out = torch.empty_like(g, dtype=torch.float32)
+        g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format)
         A = k.new_empty(B, T, HV, chunk_size)
-        q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
+        q_norm = torch.empty_like(q, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(q)
         q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
-        k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
+        k_norm = torch.empty_like(k, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(k)
         k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
-        beta_post = torch.empty_like(beta) if use_beta_sigmoid_in_kernel else empty_dummy(beta)
+        beta_post = torch.empty_like(beta, memory_format=torch.contiguous_format) if use_beta_sigmoid_in_kernel else empty_dummy(beta)
         cp_n = cp_h0_batch_size(cp_group_name, cp_meta)
         if cp_n > 0:
             cp_h0 = q.new_empty(cp_n, HV, *state_dims, dtype=torch.float32)
         else:
             cp_h0 = empty_dummy(q, torch.float32)
         w = k.new_empty(B, T, HV, K) if disable_recompute else empty_dummy(k)
-        v_new = torch.empty_like(v) if disable_recompute else empty_dummy(v)
+        v_new = torch.empty_like(v, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(v)
     else:
         g_out = empty_dummy(g, torch.float32)
         A = empty_dummy(k)
@@ -648,18 +648,18 @@ def _chunk_gated_delta_rule_bwd_fake(
         raise NotImplementedError('GDN graph mode supports the forward pass only.')
     g_ref = g_input if g_input is not None else g
     dh0 = (
-        torch.empty_like(initial_state, dtype=torch.float32)
+        torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format)
         if (initial_state is not None and cp_meta is None)
         else empty_dummy(q, torch.float32)
     )
-    dA_log = torch.empty_like(A_log) if (use_gate_in_kernel and A_log is not None) else empty_dummy(q, torch.float32)
-    ddt_bias = torch.empty_like(dt_bias) if (use_gate_in_kernel and dt_bias is not None) else empty_dummy(q, torch.float32)
+    dA_log = torch.empty_like(A_log, memory_format=torch.contiguous_format) if (use_gate_in_kernel and A_log is not None) else empty_dummy(q, torch.float32)
+    ddt_bias = torch.empty_like(dt_bias, memory_format=torch.contiguous_format) if (use_gate_in_kernel and dt_bias is not None) else empty_dummy(q, torch.float32)
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(g_ref),
-        torch.empty_like(beta_raw),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(g_ref, memory_format=torch.contiguous_format),
+        torch.empty_like(beta_raw, memory_format=torch.contiguous_format),
         dh0,
         dA_log,
         ddt_bias,

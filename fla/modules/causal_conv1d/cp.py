@@ -119,10 +119,10 @@ def _causal_conv1d_cp_bwd_fake(
     cu_seqlens, cu_seqlens_cpu, chunk_indices, chunk_size,
 ):
     return (
-        torch.empty_like(x),
-        torch.empty_like(weight) if weight is not None else empty_dummy(x),
-        torch.empty_like(bias) if bias is not None else empty_dummy(x),
-        torch.empty_like(initial_state) if initial_state is not None else empty_dummy(x),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(weight, memory_format=torch.contiguous_format) if weight is not None else empty_dummy(x),
+        torch.empty_like(bias, memory_format=torch.contiguous_format) if bias is not None else empty_dummy(x),
+        torch.empty_like(initial_state, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(x),
     )
 
 

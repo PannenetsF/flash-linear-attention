@@ -289,7 +289,7 @@ def _fused_recurrent_hgrn_fwd_fake(
     B, _T, D = x.shape
     N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
     ht = x.new_empty(N, D) if output_final_state else empty_dummy(x)
-    return torch.empty_like(x), ht
+    return torch.empty_like(x, memory_format=torch.contiguous_format), ht
 
 
 @torch.library.custom_op("fla::fused_recurrent_hgrn_bwd", mutates_args=())
@@ -322,10 +322,10 @@ def _fused_recurrent_hgrn_bwd_fake(
     initial_state: torch.Tensor | None = None,
     cu_seqlens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else empty_dummy(
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(
         g, dtype=torch.float32
     )
-    return torch.empty_like(o, dtype=torch.float32), torch.empty_like(g, dtype=torch.float32), dh0
+    return torch.empty_like(o, dtype=torch.float32, memory_format=torch.contiguous_format), torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format), dh0
 
 
 def _fused_recurrent_hgrn_setup_context(ctx, inputs, output):

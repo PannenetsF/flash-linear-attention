@@ -1792,7 +1792,7 @@ def _chunk_log_linear_attn_fwd_fake(
     S0 = B if cu_seqlens is None else 1
     o = v.new_empty(S0, T, H, V)
     has_initial_state = h0 is not None
-    g_out = torch.empty_like(g, dtype=torch.float32) if (save_for_bwd and not has_initial_state) else empty_dummy(g, torch.float32)
+    g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format) if (save_for_bwd and not has_initial_state) else empty_dummy(g, torch.float32)
     if output_final_state:
         if cu_seqlens is None and offsets is None:
             NT = ceil_div(T, BT)
@@ -1995,11 +1995,11 @@ def _chunk_log_linear_attn_bwd_fake(
     scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
-        torch.empty_like(q, dtype=v.dtype),
-        torch.empty_like(k, dtype=v.dtype),
-        torch.empty_like(v),
-        torch.empty_like(g),
-        torch.empty_like(level_scales, dtype=torch.float32),
+        torch.empty_like(q, dtype=v.dtype, memory_format=torch.contiguous_format),
+        torch.empty_like(k, dtype=v.dtype, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(g, memory_format=torch.contiguous_format),
+        torch.empty_like(level_scales, dtype=torch.float32, memory_format=torch.contiguous_format),
     )
 
 

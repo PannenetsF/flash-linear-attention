@@ -192,7 +192,7 @@ def _send_recv_fwd_op(
 
 @_send_recv_fwd_op.register_fake
 def _send_recv_fwd_fake(x, reverse, group_name):
-    return torch.empty_like(x)
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
 register_effectful_op(torch.ops.fla.send_recv_fwd.default)
@@ -213,7 +213,7 @@ def _send_recv_bwd_op(
 
 @_send_recv_bwd_op.register_fake
 def _send_recv_bwd_fake(drecv, reverse, group_name):
-    return torch.empty_like(drecv)
+    return torch.empty_like(drecv, memory_format=torch.contiguous_format)
 
 
 register_effectful_op(torch.ops.fla.send_recv_bwd.default)
@@ -234,7 +234,7 @@ def _send_recv_comm_op(
 
 @_send_recv_comm_op.register_fake
 def _send_recv_comm_fake(x, reverse, group_name):
-    return torch.empty_like(x)
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
 register_effectful_op(torch.ops.fla.send_recv_comm.default)

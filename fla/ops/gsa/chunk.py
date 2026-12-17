@@ -281,15 +281,15 @@ def _chunk_gsa_fwd_fake(
     V = v.shape[-1]
     M = s.shape[-1]
     N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    ov = torch.empty_like(v)
+    ov = torch.empty_like(v, memory_format=torch.contiguous_format)
     k_dims = (M, K) if state_v_first else (K, M)
     v_dims = (V, M) if state_v_first else (M, V)
     hkt = q.new_empty(N, H, *k_dims, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
     hvt = q.new_empty(N, H, *v_dims, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
     if save_for_bwd:
-        g_out = torch.empty_like(g, dtype=torch.float32) if checkpoint_level == 0 else empty_dummy(g, torch.float32)
-        ok = torch.empty_like(s)
-        p = torch.empty_like(s, dtype=torch.float32)
+        g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format) if checkpoint_level == 0 else empty_dummy(g, torch.float32)
+        ok = torch.empty_like(s, memory_format=torch.contiguous_format)
+        p = torch.empty_like(s, dtype=torch.float32, memory_format=torch.contiguous_format)
         Av = q.new_empty(B, T, H, chunk_size, dtype=torch.float32)
         if checkpoint_level <= 1:
             if cu_seqlens is None:
@@ -423,14 +423,14 @@ def _chunk_gsa_bwd_fake(
     torch.Tensor,
     torch.Tensor,
 ]:
-    dhk0 = torch.empty_like(hk0, dtype=torch.float32) if hk0 is not None else empty_dummy(q, torch.float32)
-    dhv0 = torch.empty_like(hv0, dtype=torch.float32) if hv0 is not None else empty_dummy(q, torch.float32)
+    dhk0 = torch.empty_like(hk0, dtype=torch.float32, memory_format=torch.contiguous_format) if hk0 is not None else empty_dummy(q, torch.float32)
+    dhv0 = torch.empty_like(hv0, dtype=torch.float32, memory_format=torch.contiguous_format) if hv0 is not None else empty_dummy(q, torch.float32)
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(s),
-        torch.empty_like(g),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(s, memory_format=torch.contiguous_format),
+        torch.empty_like(g, memory_format=torch.contiguous_format),
         dhk0,
         dhv0,
     )

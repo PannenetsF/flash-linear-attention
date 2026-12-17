@@ -206,14 +206,14 @@ def _chunk_triadic_gdn_fwd_fake(
     V = v.shape[-1]
     E = k2.shape[-1]
     N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
-    o = torch.empty_like(v)
+    o = torch.empty_like(v, memory_format=torch.contiguous_format)
     final_state = (
         k.new_empty(N, H, E, K, V, dtype=torch.float32)
         if output_final_state
         else empty_dummy(k, torch.float32)
     )
     if save_for_bwd:
-        g_out = torch.empty_like(g, dtype=torch.float32)
+        g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format)
         Ai = k.new_empty(B, T, H, chunk_size)
         Aqk = k.new_empty(B, T, H, chunk_size)
         if disable_recompute:
@@ -224,7 +224,7 @@ def _chunk_triadic_gdn_fwd_fake(
             else:
                 NT = varlen_nt_max(T, chunk_size, cu_seqlens)
             h = k.new_empty(B, NT, H, E, K, V)
-            v_new = torch.empty_like(v)
+            v_new = torch.empty_like(v, memory_format=torch.contiguous_format)
         else:
             h = empty_dummy(k)
             v_new = empty_dummy(v)
@@ -330,18 +330,18 @@ def _chunk_triadic_gdn_bwd_fake(
     torch.Tensor,
 ]:
     dh0 = (
-        torch.empty_like(initial_state, dtype=torch.float32)
+        torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format)
         if initial_state is not None
         else empty_dummy(k, torch.float32)
     )
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(k2),
-        torch.empty_like(q2),
-        torch.empty_like(g),
-        torch.empty_like(beta),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(k2, memory_format=torch.contiguous_format),
+        torch.empty_like(q2, memory_format=torch.contiguous_format),
+        torch.empty_like(g, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
         dh0,
     )
 

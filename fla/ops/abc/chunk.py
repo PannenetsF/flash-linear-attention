@@ -1304,13 +1304,13 @@ def _chunk_abc_fwd_fake(
     M = s.shape[-1]
     BT = 64
     NT = (T + BT - 1) // BT
-    ov = torch.empty_like(v)
+    ov = torch.empty_like(v, memory_format=torch.contiguous_format)
     ht_k = q.new_empty(B, H, K, M, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
     ht_v = q.new_empty(B, H, M, V, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
     if save_for_bwd:
-        z = torch.empty_like(s, dtype=torch.float32)
-        ok = torch.empty_like(s)
-        p = torch.empty_like(s, dtype=torch.float32)
+        z = torch.empty_like(s, dtype=torch.float32, memory_format=torch.contiguous_format)
+        ok = torch.empty_like(s, memory_format=torch.contiguous_format)
+        p = torch.empty_like(s, dtype=torch.float32, memory_format=torch.contiguous_format)
         hk = q.new_empty(B, H, NT * K, M)
         hv = q.new_empty(B, H, NT * M, V)
         Av = q.new_empty(B, H, T, BT)
@@ -1361,10 +1361,10 @@ def _chunk_abc_bwd_fake(
     dov: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(s),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(s, memory_format=torch.contiguous_format),
     )
 
 

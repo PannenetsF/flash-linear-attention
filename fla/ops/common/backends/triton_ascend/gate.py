@@ -91,7 +91,7 @@ def _fused_beta_sigmoid_fwd_npu_op(x: torch.Tensor, scale: float = 1.0) -> torch
 
 @_fused_beta_sigmoid_fwd_npu_op.register_fake
 def _fused_beta_sigmoid_fwd_npu_fake(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
-    return torch.empty_like(x, dtype=torch.float32)
+    return torch.empty_like(x, dtype=torch.float32, memory_format=torch.contiguous_format)
 
 
 @register(fused_beta_sigmoid_fwd, backend=TritonAscendBackend)
@@ -119,7 +119,7 @@ def _fused_beta_sigmoid_bwd_npu_op(x: torch.Tensor, dy: torch.Tensor, scale: flo
 
 @_fused_beta_sigmoid_bwd_npu_op.register_fake
 def _fused_beta_sigmoid_bwd_npu_fake(x: torch.Tensor, dy: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
-    return torch.empty_like(x)
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
 @register(fused_beta_sigmoid_bwd, backend=TritonAscendBackend)

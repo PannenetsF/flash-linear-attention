@@ -80,7 +80,7 @@ def _chunk_gka_solve_fwd_fake(
 ):
     B, T, H, K = q.shape
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    x = torch.empty_like(q)
+    x = torch.empty_like(q, memory_format=torch.contiguous_format)
     ht = q.new_empty(N, H, K, K, dtype=torch.float32) if output_final_state else empty_dummy(q, dtype=torch.float32)
     fro = q.new_empty(B, T, H, dtype=torch.float32) if save_for_bwd else empty_dummy(q, dtype=torch.float32)
     gk_cs = gk.new_empty(gk.shape, dtype=torch.float32) if (gk is not None and save_for_bwd) else empty_dummy(q, dtype=torch.float32)
@@ -181,10 +181,10 @@ def _chunk_gka_solve_bwd_fake(
     ridge_ratio, num_iter, cu_seqlens, cu_seqlens_cpu,
 ):
     return (
-        torch.empty_like(x),
-        torch.empty_like(k),
-        torch.empty_like(gk_cs, dtype=torch.float32) if gk_cs is not None else empty_dummy(k, dtype=torch.float32),
-        torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else empty_dummy(k, dtype=torch.float32),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(gk_cs, dtype=torch.float32, memory_format=torch.contiguous_format) if gk_cs is not None else empty_dummy(k, dtype=torch.float32),
+        torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(k, dtype=torch.float32),
     )
 
 

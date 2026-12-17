@@ -266,7 +266,7 @@ def _gate_output_correction_fwd_fake(
     g: torch.Tensor,
 ) -> torch.Tensor:
     assert r_k.dim() == 2 and r_k.shape[0] == r.shape[-2] and r_k.shape[1] == r.shape[-1]
-    return torch.empty_like(o)
+    return torch.empty_like(o, memory_format=torch.contiguous_format)
 
 
 @torch.library.custom_op("fla::gate_output_correction_bwd", mutates_args=())
@@ -302,12 +302,12 @@ def _gate_output_correction_bwd_fake(
     dy: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
-        torch.empty_like(o),
-        torch.empty_like(r),
-        torch.empty_like(k),
-        torch.empty_like(r_k),
-        torch.empty_like(v),
-        torch.empty_like(g),
+        torch.empty_like(o, memory_format=torch.contiguous_format),
+        torch.empty_like(r, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(r_k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(g, memory_format=torch.contiguous_format),
     )
 
 

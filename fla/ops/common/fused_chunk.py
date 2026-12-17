@@ -677,8 +677,8 @@ def _fused_chunk_fwd_fake(
     N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
     o = q.new_empty(B, T, H, V)
     ht = q.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
-    g_out = torch.empty_like(g, dtype=torch.float32) if (save_for_bwd and g is not None) else empty_dummy(q, torch.float32)
-    g_gamma_out = torch.empty_like(g_gamma) if (save_for_bwd and g_gamma is not None) else empty_dummy(q, torch.float32)
+    g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format) if (save_for_bwd and g is not None) else empty_dummy(q, torch.float32)
+    g_gamma_out = torch.empty_like(g_gamma, memory_format=torch.contiguous_format) if (save_for_bwd and g_gamma is not None) else empty_dummy(q, torch.float32)
     return o, ht, g_out, g_gamma_out
 
 
@@ -732,9 +732,9 @@ def _fused_chunk_bwd_fake(
     scale: float,
     chunk_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    dg = torch.empty_like(g) if g is not None else empty_dummy(q, torch.float32)
-    dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else empty_dummy(q, torch.float32)
-    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v), dg, dh0
+    dg = torch.empty_like(g, memory_format=torch.contiguous_format) if g is not None else empty_dummy(q, torch.float32)
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(q, torch.float32)
+    return torch.empty_like(q, memory_format=torch.contiguous_format), torch.empty_like(k, memory_format=torch.contiguous_format), torch.empty_like(v, memory_format=torch.contiguous_format), dg, dh0
 
 
 def _fused_chunk_setup_context(ctx, inputs, output):

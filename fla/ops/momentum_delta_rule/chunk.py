@@ -153,8 +153,8 @@ def _chunk_momentum_delta_rule_fwd_op(
             output_final_state=output_final_state,
             chunk_size=chunk_size,
         )
-        o = o.to(q.dtype)
-        final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
+        o = o.to(q.dtype).contiguous()
+        final_state_out = final_state.contiguous() if final_state is not None else empty_dummy(q, torch.float32)
         if save_for_bwd and use_qk_l2norm_in_kernel:
             return o, final_state_out, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd
         return (
@@ -206,11 +206,11 @@ def _chunk_momentum_delta_rule_fwd_fake(
         return (
             o,
             final_state,
-            torch.empty_like(q),
+            torch.empty_like(q, memory_format=torch.contiguous_format),
             q.new_empty(q.shape[:-1], dtype=torch.float32),
-            torch.empty_like(k),
+            torch.empty_like(k, memory_format=torch.contiguous_format),
             k.new_empty(k.shape[:-1], dtype=torch.float32),
-            torch.empty_like(p),
+            torch.empty_like(p, memory_format=torch.contiguous_format),
             p.new_empty(p.shape[:-1], dtype=torch.float32),
         )
     return (
@@ -316,7 +316,7 @@ def _chunk_momentum_delta_rule_bwd_op(
         deta = deta if deta is not None else torch.zeros_like(eta)
         ds0_out = ds0 if ds0 is not None else (torch.zeros_like(initial_S) if has_init else empty_dummy(q, torch.float32))
         dm0_out = dm0 if dm0 is not None else (torch.zeros_like(initial_M) if has_init else empty_dummy(q, torch.float32))
-        return dq, dk, dv, dp, dlog_alpha, dlog_mu, dbeta, deta, ds0_out, dm0_out
+        return tuple(map(make_contiguous, (dq, dk, dv, dp, dlog_alpha, dlog_mu, dbeta, deta, ds0_out, dm0_out)))
 
 
 @_chunk_momentum_delta_rule_bwd_op.register_fake
@@ -353,17 +353,17 @@ def _chunk_momentum_delta_rule_bwd_fake(
     torch.Tensor,
     torch.Tensor,
 ]:
-    ds0 = torch.empty_like(initial_S) if initial_S is not None else empty_dummy(q, torch.float32)
-    dm0 = torch.empty_like(initial_M) if initial_M is not None else empty_dummy(q, torch.float32)
+    ds0 = torch.empty_like(initial_S, memory_format=torch.contiguous_format) if initial_S is not None else empty_dummy(q, torch.float32)
+    dm0 = torch.empty_like(initial_M, memory_format=torch.contiguous_format) if initial_M is not None else empty_dummy(q, torch.float32)
     return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(p),
-        torch.empty_like(log_alpha),
-        torch.empty_like(log_mu),
-        torch.empty_like(beta),
-        torch.empty_like(eta),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(p, memory_format=torch.contiguous_format),
+        torch.empty_like(log_alpha, memory_format=torch.contiguous_format),
+        torch.empty_like(log_mu, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
+        torch.empty_like(eta, memory_format=torch.contiguous_format),
         ds0,
         dm0,
     )

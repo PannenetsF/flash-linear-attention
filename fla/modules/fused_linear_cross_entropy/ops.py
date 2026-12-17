@@ -375,9 +375,9 @@ def _fused_linear_cross_entropy_fwd_fake(
     accumulate_grad_in_fp32, process_group_name, save_for_bwd, amp_dtype,
 ):
     loss = x.new_empty((), dtype=torch.float32)
-    dx = torch.empty_like(x) if save_for_bwd else empty_dummy(x)
-    dw = torch.empty_like(weight) if save_for_bwd else empty_dummy(weight)
-    db = torch.empty_like(bias) if (bias is not None and save_for_bwd) else empty_dummy(x)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format) if save_for_bwd else empty_dummy(x)
+    dw = torch.empty_like(weight, memory_format=torch.contiguous_format) if save_for_bwd else empty_dummy(weight)
+    db = torch.empty_like(bias, memory_format=torch.contiguous_format) if (bias is not None and save_for_bwd) else empty_dummy(x)
     return loss, dx, dw, db
 
 

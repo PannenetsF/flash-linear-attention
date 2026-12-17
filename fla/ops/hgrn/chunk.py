@@ -338,7 +338,7 @@ def _chunk_hgrn_fwd_fake(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, _T, D = x.shape
     final_state = x.new_empty(B, D, dtype=torch.float32) if output_final_state else empty_dummy(x, dtype=torch.float32)
-    return torch.empty_like(x), final_state
+    return torch.empty_like(x, memory_format=torch.contiguous_format), final_state
 
 
 @torch.library.custom_op("fla::chunk_hgrn_bwd", mutates_args=())
@@ -394,8 +394,8 @@ def _chunk_hgrn_bwd_fake(
     do: torch.Tensor,
     dht: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    dh0 = torch.empty_like(initial_state) if initial_state is not None else empty_dummy(o)
-    return torch.empty_like(o), torch.empty_like(g, dtype=torch.float32), dh0
+    dh0 = torch.empty_like(initial_state, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(o)
+    return torch.empty_like(o, memory_format=torch.contiguous_format), torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format), dh0
 
 
 def _chunk_hgrn_setup_context(ctx, inputs, output):

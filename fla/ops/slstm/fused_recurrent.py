@@ -534,16 +534,16 @@ def _fused_recurrent_slstm_bwd_fake(
     cu_seqlens: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if h0 is not None:
-        dh0 = torch.empty_like(h0)
-        dc0 = torch.empty_like(c0)
-        dn0 = torch.empty_like(n0)
+        dh0 = torch.empty_like(h0, memory_format=torch.contiguous_format)
+        dc0 = torch.empty_like(c0, memory_format=torch.contiguous_format)
+        dn0 = torch.empty_like(n0, memory_format=torch.contiguous_format)
     else:
         dh0 = empty_dummy(dy, torch.float32)
         dc0 = empty_dummy(dy, torch.float32)
         dn0 = empty_dummy(dy, torch.float32)
     return (
-        torch.empty_like(gs, dtype=dy.dtype),
-        torch.empty_like(recurrent_weight),
+        torch.empty_like(gs, dtype=dy.dtype, memory_format=torch.contiguous_format),
+        torch.empty_like(recurrent_weight, memory_format=torch.contiguous_format),
         dh0,
         dc0,
         dn0,

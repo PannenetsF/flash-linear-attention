@@ -391,7 +391,7 @@ def _fused_kda_gate_fwd_fake(
     lower_bound: float | None = None,
     output_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    return torch.empty_like(g, dtype=output_dtype)
+    return torch.empty_like(g, dtype=output_dtype, memory_format=torch.contiguous_format)
 
 
 @torch.library.custom_op("fla::fused_kda_gate_bwd", mutates_args=())
@@ -425,9 +425,9 @@ def _fused_kda_gate_bwd_fake(
     dyg: torch.Tensor,
     lower_bound: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    dA = torch.empty_like(A_log) if A_log is not None else empty_dummy(g)
-    dbias = torch.empty_like(dt_bias) if dt_bias is not None else empty_dummy(g)
-    return torch.empty_like(g), dA, dbias
+    dA = torch.empty_like(A_log, memory_format=torch.contiguous_format) if A_log is not None else empty_dummy(g)
+    dbias = torch.empty_like(dt_bias, memory_format=torch.contiguous_format) if dt_bias is not None else empty_dummy(g)
+    return torch.empty_like(g, memory_format=torch.contiguous_format), dA, dbias
 
 
 def _fused_kda_gate_setup_context(ctx, inputs, output):

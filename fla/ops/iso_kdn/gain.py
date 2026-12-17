@@ -711,8 +711,8 @@ def _iso_kdn_gain_bwd_fake(
     cu_seqlens_cpu: torch.Tensor | None,
     s: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else empty_dummy(g, torch.float32)
-    return torch.empty_like(g), torch.empty_like(omega), torch.empty_like(r), dh0
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(g, torch.float32)
+    return torch.empty_like(g, memory_format=torch.contiguous_format), torch.empty_like(omega, memory_format=torch.contiguous_format), torch.empty_like(r, memory_format=torch.contiguous_format), dh0
 
 
 def _iso_kdn_gain_setup_context(ctx, inputs, output):
