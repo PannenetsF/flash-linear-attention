@@ -765,7 +765,7 @@ def test_gdp_explicit_non_contiguous_chunk_indices(monkeypatch, backend: str):
         seen_contiguity.append(("fwd_ci_dp", chunk_indices_dp.is_contiguous()))
         o = q * scale
         A = torch.zeros(q.shape[0], q.shape[1] * num_householder, q.shape[2], 64, dtype=k.dtype)
-        g_int = g.repeat_interleave(num_householder, dim=1) if g is not None else None
+        g_int = g.float().repeat_interleave(num_householder, dim=1) if g is not None else None
         return g, g_int, o, A, None, None
 
     def cpu_gdp_bwd(
@@ -851,7 +851,7 @@ def test_gdp_five_microbatches_no_backward_recompute(monkeypatch):
     ):
         o = q * scale
         A = torch.zeros(q.shape[0], q.shape[1] * num_householder, q.shape[2], 64, dtype=k.dtype)
-        g_int = g.repeat_interleave(num_householder, dim=1) if g is not None else None
+        g_int = g.float().repeat_interleave(num_householder, dim=1) if g is not None else None
         return g, g_int, o, A, None, None
 
     def cpu_gdp_bwd(
@@ -1834,7 +1834,7 @@ def test_varlen_contiguous_view_zero_backward_rebuilds(monkeypatch, backend: str
             "chunk_gated_delta_product_bwd",
             lambda *, q, k, v, beta, **_kw: (
                 torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v),
-                torch.zeros_like(beta), torch.zeros_like(q[..., 0]), None,
+                torch.zeros_like(beta), torch.zeros_like(q[..., 0], dtype=torch.float32), None,
             ),
         )
         T = 16
@@ -4078,17 +4078,25 @@ def test_effectful_cp_ops_inference_no_dce_and_inference_mode_views(monkeypatch,
             assert out.isfinite().all()
 
 
+def _get_registered_effect(op):
+    import torch._higher_order_ops.effects as eff
+
+    if hasattr(eff, "SIDE_EFFECTS"):
+        return eff.SIDE_EFFECTS.get(op)
+    return eff._get_effect(op)
+
+
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
 def test_distributed_flce_effectful_no_dce_no_cse_and_pure_local_path(monkeypatch, backend: str):
     """[P1-3] Distributed FLCE (`process_group is not None`) must route to the
     effectful custom op so neither DCE nor CSE drops or merges collectives, while
     local FLCE (`process_group is None`) remains pure."""
-    from torch._higher_order_ops.effects import SIDE_EFFECTS, _EffectType
+    from torch._higher_order_ops.effects import _EffectType
 
     import fla.modules.fused_linear_cross_entropy.ops as flce_ops
 
-    assert SIDE_EFFECTS.get(torch.ops.fla.fused_linear_cross_entropy_fwd.default) is None
-    assert SIDE_EFFECTS.get(torch.ops.fla.fused_linear_cross_entropy_dist_fwd.default) is _EffectType.ORDERED
+    assert _get_registered_effect(torch.ops.fla.fused_linear_cross_entropy_fwd.default) is None
+    assert _get_registered_effect(torch.ops.fla.fused_linear_cross_entropy_dist_fwd.default) is _EffectType.ORDERED
 
     calls = [0]
     seen_pg = []
@@ -4173,7 +4181,7 @@ def test_cp_attention_effectful_vs_pure_local_no_dce_no_cse_and_views(monkeypatc
     """[P1-3 / P1-1 / P1-2] All 5 CP attention ops must register separate pure
     local vs effectful CP fwd/bwd custom ops, preserving collectives against
     DCE/CSE and supporting `torch.inference_mode()` views."""
-    from torch._higher_order_ops.effects import SIDE_EFFECTS, _EffectType
+    from torch._higher_order_ops.effects import _EffectType
 
     import fla.ops.gated_delta_product.chunk as gdp_chunk
     import fla.ops.gated_delta_rule.chunk as gdn_chunk
@@ -4196,8 +4204,8 @@ def test_cp_attention_effectful_vs_pure_local_no_dce_no_cse_and_views(monkeypatc
         ("chunk_dplr_delta_rule_triton_fwd", "chunk_dplr_delta_rule_triton_cp_fwd"),
         ("chunk_dplr_delta_rule_triton_bwd", "chunk_dplr_delta_rule_triton_cp_bwd"),
     ):
-        assert SIDE_EFFECTS.get(getattr(torch.ops.fla, pure_name).default) is None, pure_name
-        assert SIDE_EFFECTS.get(getattr(torch.ops.fla, cp_name).default) is _EffectType.ORDERED, cp_name
+        assert _get_registered_effect(getattr(torch.ops.fla, pure_name).default) is None, pure_name
+        assert _get_registered_effect(getattr(torch.ops.fla, cp_name).default) is _EffectType.ORDERED, cp_name
 
     # Keep references to imported modules so ruff sees them as used.
     assert all(m is not None for m in (gdp_chunk, gdn_chunk, gdn2_chunk, dplr_chunk, kda_chunk))
@@ -5225,10 +5233,18 @@ def test_token_payload_global_cap_and_cpu_snapshot_deduplication(monkeypatch):
         outs.append(run(x_i, cu_i))
         cus.append(cu_i)
 
-    non_empty_tokens = sum(1 for entry in cop._OP_CACHE_STORE.values() if entry[1])
+    non_empty_tokens = sum(1 for entry in cop._OP_CACHE_STORE.values() if entry[2])
     assert len(cop._OP_CACHE_PAYLOAD_LRU) == live_limit
     assert non_empty_tokens == live_limit
-    # Evicted early graph still completes backward cleanly via safe recompute.
+    # [Round 18 P2-1] Retained backwards on evicted early graphs must re-track
+    # payloads in `_OP_CACHE_PAYLOAD_LRU` so live non-empty token caches stay
+    # strictly capped at `live_limit` instead of growing to `live_limit + 256`.
+    for i in range(256):
+        outs[i].sum().backward(retain_graph=True)
+    non_empty_after_ret = sum(1 for entry in cop._OP_CACHE_STORE.values() if entry[2])
+    assert len(cop._OP_CACHE_PAYLOAD_LRU) == live_limit
+    assert non_empty_after_ret == live_limit
+    # Evicted early graph still completes non-retained backward cleanly.
     outs[0].sum().backward()
     outs.clear()
     cus.clear()
@@ -5236,9 +5252,11 @@ def test_token_payload_global_cap_and_cpu_snapshot_deduplication(monkeypatch):
     assert len(cop._OP_CACHE_STORE) == 0
     assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0
 
-    # 2) 64 separately compiled blocks sharing a 65,536-elem CPU `cu_seqlens` hold 1 bytes snapshot.
+    # 2) 64 separately compiled blocks sharing a 65,536-elem CPU `cu_seqlens` hold 1 bytes snapshot,
+    #    and lease entries hold only lightweight integer entry IDs (no `bytes` snapshots).
     cop._CPU_VARLEN_CACHE.clear()
     cop._CPU_VARLEN_LIVE.clear()
+    cop._CPU_LIVE_KEY_BY_ID.clear()
     cop._OP_CACHE_STORE.clear()
     cu64 = torch.full((65536,), 128, dtype=torch.long)
     cu64[0] = 0
@@ -5248,12 +5266,14 @@ def test_token_payload_global_cap_and_cpu_snapshot_deduplication(monkeypatch):
         h = run(h, cu64)
     snap_ids = set()
     for entry in cop._OP_CACHE_STORE.values():
-        lease = entry[3]
+        lease = entry[4]
         if lease is not None:
-            for kind, k in lease.entries:
+            for kind, ref in lease.entries:
                 if kind == "cpu":
-                    snap_ids.add(id(k[4]))
+                    assert isinstance(ref, int), f"Lease must store int handle, got {type(ref)}"
     for k in cop._CPU_VARLEN_LIVE:
+        snap_ids.add(id(k[4]))
+    for k in cop._CPU_LIVE_KEY_BY_ID.values():
         snap_ids.add(id(k[4]))
     for k in cop._CPU_VARLEN_CACHE:
         snap_ids.add(id(k[4]))
@@ -5263,6 +5283,38 @@ def test_token_payload_global_cap_and_cpu_snapshot_deduplication(monkeypatch):
     del h
     gc.collect()
     assert len(cop._CPU_VARLEN_LIVE) == 0
+    assert len(cop._CPU_LIVE_KEY_BY_ID) == 0
+    assert len(cop._OP_CACHE_STORE) == 0
+
+    # 3) [Round 18 P2-2] 1,280 distinct-content 65,536-elem CPU forwards must not
+    #    retain evicted `bytes` snapshots inside surviving `_VarlenTokenLease` entries.
+    outs_cpu = []
+    cus_cpu = []
+    for i in range(live_limit + 256):
+        cu_d = torch.full((65536,), 128, dtype=torch.int32)
+        cu_d[0] = 0
+        cu_d[1] = 1 + (i % 127)
+        cu_d[2] = min(128, int(cu_d[1]) + 1 + (i // 127))
+        x_d = torch.randn(1, 128, 4, requires_grad=True)
+        outs_cpu.append(run(x_d, cu_d))
+        cus_cpu.append(cu_d)
+    assert len(cop._CPU_VARLEN_LIVE) == live_limit
+    assert len(cop._CPU_LIVE_KEY_BY_ID) == live_limit
+    distinct_snaps = {id(k[4]) for k in cop._CPU_VARLEN_LIVE}
+    distinct_snaps.update(id(k[4]) for k in cop._CPU_LIVE_KEY_BY_ID.values())
+    distinct_snaps.update(id(k[4]) for k in cop._CPU_VARLEN_CACHE)
+    for entry in cop._OP_CACHE_STORE.values():
+        lease = entry[4]
+        if lease is not None:
+            for kind, ref in lease.entries:
+                if kind == "cpu":
+                    assert isinstance(ref, int)
+    assert len(distinct_snaps) <= live_limit
+    outs_cpu.clear()
+    cus_cpu.clear()
+    gc.collect()
+    assert len(cop._CPU_VARLEN_LIVE) == 0
+    assert len(cop._CPU_LIVE_KEY_BY_ID) == 0
     assert len(cop._OP_CACHE_STORE) == 0
 
 
@@ -5344,3 +5396,113 @@ def test_saved_tensors_hooks_detach_save_on_cpu_and_clone(monkeypatch, backend: 
         assert len(cop._CPU_VARLEN_LIVE) == 0
         assert len(cop._OP_CACHE_STORE) == 0
         assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0
+
+
+def test_unrelated_aot_function_inference_mode_after_import_fla():
+    """[Round 18 P1] Importing `fla` (which installs `_install_effectful_op_compat`)
+    must never break unrelated pure-PyTorch `aot_function` or `torch.compile`
+    graphs under `torch.inference_mode()` on PyTorch 2.7 or 2.15+."""
+    from torch._functorch.aot_autograd import aot_function
+
+    import fla  # noqa: F401
+    import fla.utils.custom_op as cop
+
+    # Ensure effectful compat shim is installed (idempotent).
+    cop._install_effectful_op_compat()
+
+    x = torch.randn(4)
+    with torch.inference_mode():
+        out_aot = aot_function(lambda t: (t.sin(),), fw_compiler=lambda gm, _i: gm.forward)(x)
+    assert torch.allclose(out_aot[0], x.sin())
+
+    torch._dynamo.reset()
+    fn = torch.compile(lambda t: t.sin() + t.cos(), backend="aot_eager", fullgraph=True)
+    with torch.inference_mode():
+        out_comp = fn(x)
+    assert torch.allclose(out_comp, x.sin() + x.cos())
+
+
+def test_varlen_meta_token_preserves_cuda_graph_eligibility(monkeypatch):
+    """[Round 18 P2-3] `fla::varlen_meta_token` must stay device-local (0-element
+    device tensor on CUDA, 1-byte host `_TokenBuf` on CPU), and explicit-schedule /
+    `use_graph=True` public API paths (`token_shift` with explicit `chunk_indices`,
+    GDN/KDA with `use_graph=True`) must omit `varlen_meta_token` altogether so
+    Inductor keeps a single `{cuda:0}` device set and passes
+    `check_lowering_disable_cudagraph`."""
+    from torch._inductor.cudagraph_utils import check_lowering_disable_cudagraph
+    from torch._inductor.graph import GraphLowering
+    from torch._inductor.virtualized import V
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    import fla.modules.token_shift.ops as ts_ops
+    import fla.ops.gated_delta_rule.chunk as gdn_chunk
+    import fla.ops.kda.chunk as kda_chunk
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+
+    def _lower_and_check_cuda(fn, example_inputs, *, expect_no_token: bool = False):
+        with FakeTensorMode(allow_non_fake_inputs=False) as fm:
+            fake_inputs = [
+                torch.empty(shape, dtype=dtype, device="cuda")
+                for shape, dtype in example_inputs
+            ]
+            gm = make_fx(fn)(*fake_inputs)
+            tok_nodes = [
+                n for n in gm.graph.nodes
+                if n.target is torch.ops.fla.varlen_meta_token.default
+            ]
+            if expect_no_token:
+                assert not tok_nodes, f"Unexpected varlen_meta_token nodes: {tok_nodes}"
+            else:
+                assert len(tok_nodes) == 1, f"Expected 1 varlen_meta_token node, got {tok_nodes}"
+            gl = GraphLowering(gm, example_inputs=fake_inputs)
+            with V.set_fake_mode(fm), V.set_graph_handler(gl):
+                gl.run(*fake_inputs)
+            reason = check_lowering_disable_cudagraph(gl.device_node_mapping)
+            assert list(gl.device_node_mapping.keys()) == [torch.device("cuda", 0)], gl.device_node_mapping
+            assert reason is None, f"CUDA Graph disabled: {reason}"
+
+    # 1) Dynamic `token_shift` emits a device-local 0-element CUDA token and stays CUDA-Graph eligible.
+    _lower_and_check_cuda(
+        lambda x, cu: ts_ops.token_shift(x, cu_seqlens=cu),
+        [((1, 64, 8), torch.bfloat16), ((3,), torch.int32)],
+        expect_no_token=False,
+    )
+
+    # 2) `token_shift` with explicit `chunk_indices` emits zero `varlen_meta_token` nodes.
+    _lower_and_check_cuda(
+        lambda x, cu, ci: ts_ops.token_shift(x, cu_seqlens=cu, chunk_indices=ci),
+        [((1, 64, 8), torch.bfloat16), ((3,), torch.int32), ((1, 2), torch.int32)],
+        expect_no_token=True,
+    )
+
+    # 3) `chunk_gated_delta_rule` and `chunk_kda` with `use_graph=True` emit zero tokens and stay `{cuda:0}`.
+    _lower_and_check_cuda(
+        lambda q, k, v, g, beta, cu: gdn_chunk.chunk_gated_delta_rule(
+            q, k, v, g, beta, cu_seqlens=cu, use_graph=True,
+        )[0],
+        [
+            ((1, 64, 2, 16), torch.bfloat16),
+            ((1, 64, 2, 16), torch.bfloat16),
+            ((1, 64, 2, 16), torch.bfloat16),
+            ((1, 64, 2), torch.float32),
+            ((1, 64, 2), torch.bfloat16),
+            ((3,), torch.int32),
+        ],
+        expect_no_token=True,
+    )
+    _lower_and_check_cuda(
+        lambda q, k, v, g, beta, cu: kda_chunk.chunk_kda(
+            q, k, v, g, beta, cu_seqlens=cu, use_graph=True, max_num_seqs=2,
+        )[0],
+        [
+            ((1, 64, 2, 16), torch.bfloat16),
+            ((1, 64, 2, 16), torch.bfloat16),
+            ((1, 64, 2, 16), torch.bfloat16),
+            ((1, 64, 2, 16), torch.float32),
+            ((1, 64, 2), torch.bfloat16),
+            ((3,), torch.int32),
+        ],
+        expect_no_token=True,
+    )

@@ -1397,7 +1397,7 @@ def chunk_gated_delta_rule(
         disable_recompute,
         use_graph,
         needs_backward(q, k, v, g, beta, initial_state, A_log, dt_bias),
-        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
+        None if use_graph else varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     final_state_out = final_state if output_final_state else None
     if return_intermediate_states:

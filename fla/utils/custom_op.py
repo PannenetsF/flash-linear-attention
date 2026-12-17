@@ -13,6 +13,7 @@ import contextlib
 import functools
 import gc
 import importlib
+import inspect
 import operator
 import sys
 import threading
@@ -53,6 +54,7 @@ _PENDING_BWD_TIDS: list[tuple[int, weakref.ReferenceType[torch.Tensor]]] = []
 # Probed with a strict O(1) alive-probe budget per cache call and swept completely on GC stop.
 _WATCH_PROBE_BUDGET = 2
 _WATCH_MAX_EXPIRED_REAPS = 64
+_WATCH_OP_TOKENS: OrderedDict[int, None] = OrderedDict()
 _WATCH_CPU_OWNERS: OrderedDict[int, None] = OrderedDict()
 _WATCH_BWD_OWNERS: OrderedDict[int, None] = OrderedDict()
 
@@ -64,57 +66,60 @@ _BWD_TENSOR_LAST_CDATA: dict[int, tuple[weakref.ReferenceType[torch.Tensor], int
 
 
 class _TokenBuf(bytearray):
-    """1-byte writable host buffer backing `fla::varlen_meta_token`.
+    """1-byte writable host buffer backing CPU `fla::varlen_meta_token` tensors.
 
-    Passed to `torch.frombuffer(buf, dtype=torch.int8)` so the token's C++
-    `StorageImpl` `DataPtr` deleter owns the sole strong reference to `buf`.
-    When the final C++ reference to that `StorageImpl` drops (on non-retained
-    `PyNode::release_variables()`, graph drop, or `saved_tensors_hooks`
-    `pack=clone`), C++ destroys `StorageImpl` and decrefs `buf`, firing `buf`'s
-    weakref callback synchronously even with cyclic GC disabled — while
-    storage-preserving aliases (`detach()`, `save_on_cpu()`) keep `buf` alive
-    for the full backward lifetime.
+    Passed to `torch.frombuffer(buf, dtype=torch.int8)` when `cu_seqlens` is on
+    CPU so the token's C++ `StorageImpl` `DataPtr` deleter owns the sole strong
+    reference to `buf`. When the final C++ reference to that `StorageImpl` drops
+    (on non-retained `PyNode::release_variables()`, graph drop, or
+    `saved_tensors_hooks` `pack=clone`), C++ destroys `StorageImpl` and decrefs
+    `buf`, firing `buf`'s weakref callback synchronously even with cyclic GC
+    disabled — while storage-preserving aliases (`detach()`, or `save_on_cpu()`
+    when both token and `cu_seqlens` remain on CPU without reallocation) keep
+    `buf` alive for the full backward lifetime.
     """
 
     __slots__ = ('__weakref__',)
 
 
 class _VarlenTokenLease:
-    """Lease scoped to the lifetime of a saved 1-byte host `fla::varlen_meta_token`.
+    """Lease scoped to the lifetime of a saved `fla::varlen_meta_token`.
 
     Because `meta_token` is saved in `ctx.save_for_backward` (and consumed by
     backward custom ops), PyTorch C++ autograd keeps its backing `StorageImpl`
     alive across `retain_graph=True`, checkpoint rematerialization,
     forward/backward CSE, Compiled Autograd, and storage-preserving
-    `saved_tensors_hooks` (such as `detach()` or `save_on_cpu()`), and frees it
-    synchronously on non-retained backward completion (`PyNode::release_variables()`)
-    or graph drop. Holds no tensor references so it cannot form reference cycles.
+    `saved_tensors_hooks` (such as `detach()`, or `save_on_cpu()` when both
+    token and `cu_seqlens` remain on CPU without reallocation), and frees it on
+    non-retained backward completion (`PyNode::release_variables()`) or graph
+    drop. Holds only lightweight lease tokens and entry handles (no tensor
+    references and no copied CPU `bytes` snapshots) so it cannot form reference
+    cycles or pin evicted CPU snapshots after `_CPU_VARLEN_LIVE` eviction.
     """
 
     __slots__ = ('token', 'entries')
 
     def __init__(self) -> None:
         self.token: object = object()
-        self.entries: set[tuple[str, tuple[Any, ...]]] = set()
+        self.entries: set[tuple[str, Any]] = set()
 
 
-# SSA-scoped metadata cache store keyed by `meta_token.untyped_storage()._cdata`
-# and guarded by a weakref on the token's `_TokenBuf` owner (held by the C++
-# `StorageImpl` `DataPtr` deleter), so:
-# - normal autograd backward completion (`PyNode::release_variables()`) and graph
-#   drops reclaim entries and release their `_VarlenTokenLease` synchronously;
-# - storage-preserving `saved_tensors_hooks` (`pack=detach` / `save_on_cpu()`)
-#   keep the underlying `StorageImpl` alive across forward -> backward so backward
-#   hits the exact same token entry and lease without rebuilding metadata, then
-#   reclaims synchronously when backward finishes;
-# - storage-replacing hooks (`pack=clone`) destroy the original `StorageImpl`
-#   immediately on pack (zero leaks) and safely fall back in backward.
+# SSA-scoped metadata cache store keyed by `meta_token.untyped_storage()._cdata`:
+# - CPU tokens (`swr is None`) are backed by `_TokenBuf` via `torch.frombuffer`
+#   and guarded by a weakref on `_TokenBuf` (owned by C++ `StorageImpl`'s
+#   `DataPtr` deleter), so retirement is synchronous even with cyclic GC disabled.
+# - Non-CPU tokens (CUDA/XPU/NPU/MLU/meta) are 0-element tensors on
+#   `cu_seqlens.device` (0 device bytes, keeping a single device set in Inductor
+#   for CUDA Graph eligibility) guarded by a tensor weakref plus `StorageWeakRef`
+#   (`swr`) and watched in `_WATCH_OP_TOKENS` if the Python wrapper dies while
+#   `StorageImpl` remains alive (e.g. `pack=detach` / C++ `SavedVariable`).
 # Each entry also stores `_cu_identity_key(cu_seqlens)` so `custom_op_ctx` can
 # verify identity and stream even under `torch.inference_mode()`.
 _OP_CACHE_STORE: dict[
     int,
     tuple[
         weakref.ReferenceType[Any],
+        _StorageWeakRef | None,
         dict[Any, Any],
         tuple[Any, ...] | None,
         _VarlenTokenLease | None,
@@ -122,9 +127,10 @@ _OP_CACHE_STORE: dict[
 ] = {}
 # Global LRU of non-empty token-scoped `op_cache` payloads (device-only / oversized
 # `cu_seqlens`), strictly capped at `_varlen_live_limit(FLA_TENSOR_CACHE_SIZE)`
-# so many simultaneously in-flight training graphs cannot exceed the global memory
-# bound. Evicting an entry clears its cached metadata tensors in place while
-# preserving the token's tiny lease record; evicted graphs safely rebuild in backward.
+# across both forward and retained-backward rebuilds so many simultaneously
+# in-flight training graphs cannot exceed the global memory bound. Evicting an
+# entry clears its cached metadata tensors in place while preserving the token's
+# tiny lease record; evicted graphs safely rebuild in backward.
 _OP_CACHE_PAYLOAD_LRU: OrderedDict[int, dict[Any, Any]] = OrderedDict()
 
 # Stream-local, content-verified caches for CPU `cu_seqlens` and accelerator
@@ -138,13 +144,19 @@ _OP_CACHE_PAYLOAD_LRU: OrderedDict[int, dict[Any, Any]] = OrderedDict()
 #   `torch.compile` + GC). Immediately retires superseded keys when a tensor is
 #   mutated in place or swapped via `set_()`.
 _CPU_VARLEN_CACHE: OrderedDict[tuple[Any, ...], dict[Any, Any]] = OrderedDict()
-# In-flight training live cache: maps `key -> [cache, owners, lease_tokens, unscoped]`,
+# In-flight training live cache: maps
+# `key -> [cache, owners, lease_tokens, unscoped, canonical_key, entry_id]`,
 # globally bounded to `_varlen_live_limit(FLA_TENSOR_CACHE_SIZE)` across all storages.
-# Entries leased by autograd graphs (`CompiledFunctionBackward` or eager custom-op
-# `grad_fn`) retire immediately when the last owning autograd graph finishes its
-# non-retained backward or is garbage-collected, leaving only the `FLA_TENSOR_CACHE_SIZE`
-# recent LRU in `_CPU_VARLEN_CACHE`.
+# Entries leased by autograd graphs retire immediately when the last owning
+# autograd graph finishes its non-retained backward or is garbage-collected,
+# leaving only the `FLA_TENSOR_CACHE_SIZE` recent LRU in `_CPU_VARLEN_CACHE`.
 _CPU_VARLEN_LIVE: OrderedDict[tuple[Any, ...], list[Any]] = OrderedDict()
+# Reverse index `entry_id -> canonical_key` so `_VarlenTokenLease.entries` stores
+# only a lightweight `int` (`entry_id`) instead of the full key tuple containing
+# the copied `bytes` snapshot. Evicting from `_CPU_VARLEN_LIVE` pops `entry_id`
+# here immediately so evicted `bytes` snapshots are never pinned by old leases.
+_CPU_LIVE_KEY_BY_ID: dict[int, tuple[Any, ...]] = {}
+_CPU_LIVE_NEXT_ID: int = 0
 _CPU_LIVE_OWNERS: dict[
     int,
     tuple[
@@ -296,26 +308,88 @@ def _clear_op_cache(op_cache: dict[Any, Any]) -> None:
         op_cache._storage_keys.clear()
 
 
+def _is_token_entry_alive(
+    wref: weakref.ReferenceType[Any],
+    swr: _StorageWeakRef | None,
+) -> bool:
+    if swr is not None:
+        return not swr.expired()
+    return wref() is not None
+
+
 def _retire_token_cdata_locked(cdata: int, max_size: int) -> None:
+    _WATCH_OP_TOKENS.pop(cdata, None)
     entry = _OP_CACHE_STORE.pop(cdata, None)
     ev_payload = _OP_CACHE_PAYLOAD_LRU.pop(cdata, None)
     if ev_payload is not None:
         _clear_op_cache(ev_payload)
     if entry is not None:
-        _clear_op_cache(entry[1])
-        _release_token_lease_locked(entry[3], max_size)
+        _clear_op_cache(entry[2])
+        _release_token_lease_locked(entry[4], max_size)
+
+
+def _handle_token_wref_dead_locked(
+    cdata: int,
+    expected_ref: weakref.ReferenceType[Any],
+    max_size: int,
+) -> None:
+    entry = _OP_CACHE_STORE.get(cdata)
+    if entry is None or entry[0] is not expected_ref:
+        return
+    swr = entry[1]
+    if swr is None or swr.expired():
+        _retire_token_cdata_locked(cdata, max_size)
+    else:
+        _WATCH_OP_TOKENS[cdata] = None
+
+
+def _reap_expired_op_tokens_locked(*, sweep_all_watched: bool = False) -> None:
+    if not _WATCH_OP_TOKENS:
+        return
+    max_size = _tensor_cache_max_size()
+    if sweep_all_watched:
+        for _ in range(len(_WATCH_OP_TOKENS)):
+            cdata, _ = _WATCH_OP_TOKENS.popitem(last=False)
+            entry = _OP_CACHE_STORE.get(cdata)
+            if entry is None:
+                continue
+            swr = entry[1]
+            if swr is None or swr.expired():
+                _retire_token_cdata_locked(cdata, max_size)
+            elif entry[0]() is None:
+                _WATCH_OP_TOKENS[cdata] = None
+        return
+
+    alive_probes = 0
+    expired_reaps = 0
+    max_iters = min(len(_WATCH_OP_TOKENS), _WATCH_PROBE_BUDGET + _WATCH_MAX_EXPIRED_REAPS)
+    for _ in range(max_iters):
+        if alive_probes >= _WATCH_PROBE_BUDGET or expired_reaps >= _WATCH_MAX_EXPIRED_REAPS:
+            break
+        if not _WATCH_OP_TOKENS:
+            break
+        cdata, _ = _WATCH_OP_TOKENS.popitem(last=False)
+        entry = _OP_CACHE_STORE.get(cdata)
+        if entry is None:
+            continue
+        swr = entry[1]
+        if swr is None or swr.expired():
+            _retire_token_cdata_locked(cdata, max_size)
+            expired_reaps += 1
+        elif entry[0]() is None:
+            _WATCH_OP_TOKENS[cdata] = None
+            alive_probes += 1
 
 
 def _drain_pending_op_reap_locked() -> None:
-    if not _PENDING_OP_REAP:
-        return
-    pending = tuple(_PENDING_OP_REAP)
-    _PENDING_OP_REAP.clear()
-    max_size = _tensor_cache_max_size()
-    for cdata, expected_ref in pending:
-        entry = _OP_CACHE_STORE.get(cdata)
-        if entry is not None and entry[0] is expected_ref:
-            _retire_token_cdata_locked(cdata, max_size)
+    if _PENDING_OP_REAP:
+        pending = tuple(_PENDING_OP_REAP)
+        _PENDING_OP_REAP.clear()
+        max_size = _tensor_cache_max_size()
+        for cdata, expected_ref in pending:
+            _handle_token_wref_dead_locked(cdata, expected_ref, max_size)
+    if _WATCH_OP_TOKENS:
+        _reap_expired_op_tokens_locked()
 
 
 def _evict_op_cache(
@@ -326,9 +400,7 @@ def _evict_op_cache(
         return
     if _VARLEN_CACHE_LOCK.acquire(blocking=False):
         try:
-            entry = _OP_CACHE_STORE.get(cdata)
-            if entry is not None and entry[0] is expected_ref:
-                _retire_token_cdata_locked(cdata, _tensor_cache_max_size())
+            _handle_token_wref_dead_locked(cdata, expected_ref, _tensor_cache_max_size())
         finally:
             _VARLEN_CACHE_LOCK.release()
     else:
@@ -359,13 +431,14 @@ def _bind_op_cache(
     target = owner if owner is not None else token
     try:
         wref = weakref.ref(target, functools.partial(_evict_op_cache, cdata))
-    except TypeError:
+        swr = _StorageWeakRef(token.untyped_storage()) if owner is None else None
+    except (RuntimeError, NotImplementedError, TypeError):
         return
     with _VARLEN_CACHE_LOCK:
         _drain_pending_op_reap_locked()
         if cdata in _OP_CACHE_STORE:
             _retire_token_cdata_locked(cdata, _tensor_cache_max_size())
-        _OP_CACHE_STORE[cdata] = (wref, op_cache, cu_key, lease)
+        _OP_CACHE_STORE[cdata] = (wref, swr, op_cache, cu_key, lease)
 
 
 def _track_token_payload(token: torch.Tensor, op_cache: dict[Any, Any]) -> None:
@@ -381,7 +454,7 @@ def _track_token_payload(token: torch.Tensor, op_cache: dict[Any, Any]) -> None:
     with _VARLEN_CACHE_LOCK:
         _drain_pending_op_reap_locked()
         entry = _OP_CACHE_STORE.get(cdata)
-        if entry is None or entry[0]() is None or entry[1] is not op_cache:
+        if entry is None or not _is_token_entry_alive(entry[0], entry[1]) or entry[2] is not op_cache:
             return
         _OP_CACHE_PAYLOAD_LRU[cdata] = op_cache
         _OP_CACHE_PAYLOAD_LRU.move_to_end(cdata)
@@ -406,8 +479,8 @@ def _lookup_op_cache(
         entry = _OP_CACHE_STORE.get(cdata)
         if entry is None:
             return None, False, None
-        wref, op_cache, expected_cu_key, lease = entry
-        if wref() is None:
+        wref, swr, op_cache, expected_cu_key, lease = entry
+        if not _is_token_entry_alive(wref, swr):
             _retire_token_cdata_locked(cdata, _tensor_cache_max_size())
             return None, False, None
     if ref_device is not None and _current_stream_key(ref_device) is None:
@@ -496,7 +569,9 @@ def _detach_cpu_live_owner_locked(
     if owners.get(owner_tag) is expected_swr:
         owners.pop(owner_tag, None)
     if not owners:
-        _CPU_VARLEN_LIVE.pop(key, None)
+        popped = _CPU_VARLEN_LIVE.pop(key, None)
+        if popped is not None:
+            _CPU_LIVE_KEY_BY_ID.pop(popped[5], None)
 
 
 def _evict_cpu_live_entry_locked(
@@ -524,14 +599,20 @@ def _attach_cpu_live_owner_locked(
     *,
     lease_token: object | None,
     live_limit: int,
-) -> tuple[Any, ...]:
+) -> tuple[tuple[Any, ...], int]:
+    global _CPU_LIVE_NEXT_ID
     entry = _CPU_VARLEN_LIVE.get(key)
     if entry is None or entry[0] is not cache:
+        if entry is not None:
+            _CPU_LIVE_KEY_BY_ID.pop(entry[5], None)
         owners: dict[tuple[int, tuple[Any, ...]], _StorageWeakRef] = {owner_tag: swr}
         lease_tokens: set[object] = {lease_token} if lease_token is not None else set()
         unscoped = 0 if lease_token is not None else 1
         canonical_key = key
-        _CPU_VARLEN_LIVE[canonical_key] = [cache, owners, lease_tokens, unscoped, canonical_key]
+        _CPU_LIVE_NEXT_ID += 1
+        entry_id = _CPU_LIVE_NEXT_ID
+        _CPU_VARLEN_LIVE[canonical_key] = [cache, owners, lease_tokens, unscoped, canonical_key, entry_id]
+        _CPU_LIVE_KEY_BY_ID[entry_id] = canonical_key
         if canonical_key in _CPU_VARLEN_CACHE:
             _CPU_VARLEN_CACHE.pop(canonical_key, None)
             _CPU_VARLEN_CACHE[canonical_key] = cache
@@ -542,11 +623,13 @@ def _attach_cpu_live_owner_locked(
         else:
             entry[3] += 1
         canonical_key = entry[4]
+        entry_id = entry[5]
     _CPU_VARLEN_LIVE.move_to_end(canonical_key)
     while len(_CPU_VARLEN_LIVE) > live_limit:
-        ev_key, (ev_cache, ev_owners, _, _, _) = _CPU_VARLEN_LIVE.popitem(last=False)
+        ev_key, (ev_cache, ev_owners, _, _, _, ev_id) = _CPU_VARLEN_LIVE.popitem(last=False)
+        _CPU_LIVE_KEY_BY_ID.pop(ev_id, None)
         _evict_cpu_live_entry_locked(ev_key, ev_cache, ev_owners)
-    return canonical_key
+    return canonical_key, entry_id
 
 
 def _release_cpu_lease_locked(key: tuple[Any, ...], lease_token: object | None) -> None:
@@ -560,8 +643,19 @@ def _release_cpu_lease_locked(key: tuple[Any, ...], lease_token: object | None) 
     else:
         return
     if not entry[2] and entry[3] <= 0:
-        cache, owners, _, _, _ = _CPU_VARLEN_LIVE.pop(key)
+        cache, owners, _, _, _, ev_id = _CPU_VARLEN_LIVE.pop(key)
+        _CPU_LIVE_KEY_BY_ID.pop(ev_id, None)
         _evict_cpu_live_entry_locked(key, cache, owners)
+
+
+def _release_cpu_lease_by_id_locked(entry_id: int, lease_token: object) -> None:
+    key = _CPU_LIVE_KEY_BY_ID.get(entry_id)
+    if key is None:
+        return
+    if key not in _CPU_VARLEN_LIVE:
+        _CPU_LIVE_KEY_BY_ID.pop(entry_id, None)
+        return
+    _release_cpu_lease_locked(key, lease_token)
 
 
 def _release_cpu_unscoped_key(key: tuple[Any, ...] | None) -> None:
@@ -693,7 +787,7 @@ def _update_cpu_live_view_locked(
     track_live: bool,
     lease_token: object | None,
     view_limit: int,
-) -> tuple[Any, ...] | None:
+) -> tuple[tuple[Any, ...] | None, int | None]:
     owner_tag = (cdata, view_sig)
     prev = view_entries.get(view_sig)
     if prev is not None:
@@ -701,7 +795,7 @@ def _update_cpu_live_view_locked(
         if old_key == key and old_cache is cache:
             view_entries.move_to_end(view_sig)
             if track_live:
-                canonical_key = _attach_cpu_live_owner_locked(
+                canonical_key, entry_id = _attach_cpu_live_owner_locked(
                     old_key,
                     cache,
                     owner_tag,
@@ -711,8 +805,8 @@ def _update_cpu_live_view_locked(
                 )
                 if canonical_key is not old_key:
                     view_entries[view_sig] = (canonical_key, cache)
-                return canonical_key
-            return old_key
+                return canonical_key, entry_id
+            return old_key, None
         _detach_cpu_live_owner_locked(old_key, old_cache, owner_tag, swr)
         if not track_live:
             view_entries.pop(view_sig, None)
@@ -720,10 +814,10 @@ def _update_cpu_live_view_locked(
                 owner_state = _CPU_LIVE_OWNERS.get(cdata)
                 if owner_state is not None and owner_state[0] is swr:
                     _evict_cpu_owner_locked(cdata, owner_state)
-            return None
+            return None, None
 
     if not track_live:
-        return None
+        return None, None
 
     live_entry = _CPU_VARLEN_LIVE.get(key)
     canonical_key = live_entry[4] if (live_entry is not None and live_entry[0] is cache) else key
@@ -737,7 +831,7 @@ def _update_cpu_live_view_locked(
     while len(view_entries) > view_limit:
         ev_view_sig, (ev_key, ev_cache) = view_entries.popitem(last=False)
         _detach_cpu_live_owner_locked(ev_key, ev_cache, (cdata, ev_view_sig), swr)
-    canonical_key = _attach_cpu_live_owner_locked(
+    canonical_key, entry_id = _attach_cpu_live_owner_locked(
         canonical_key,
         cache,
         owner_tag,
@@ -746,7 +840,7 @@ def _update_cpu_live_view_locked(
         live_limit=view_limit,
     )
     view_entries[view_sig] = (canonical_key, cache)
-    return canonical_key
+    return canonical_key, entry_id
 
 
 def _detach_stale_cpu_tid_if_swapped(cu: torch.Tensor) -> None:
@@ -854,7 +948,7 @@ def _get_cpu_varlen_cache_with_key(
                     # after allocating `tensor_wref` so attachment runs once.
                     need_wref = True
                 else:
-                    attached_key = _update_cpu_live_view_locked(
+                    attached_key, attached_id = _update_cpu_live_view_locked(
                         cdata,
                         view_sig,
                         canonical_key,
@@ -867,8 +961,8 @@ def _get_cpu_varlen_cache_with_key(
                     )
                     if attached_key is not None:
                         canonical_key = attached_key
-                    if track_live and lease is not None:
-                        lease.entries.add(('cpu', canonical_key))
+                    if track_live and lease is not None and attached_id is not None:
+                        lease.entries.add(('cpu', attached_id))
                     if track_live and reused_wref is not None:
                         tensor_wrefs[tid] = reused_wref
                         _WATCH_CPU_OWNERS.pop(cdata, None)
@@ -920,7 +1014,7 @@ def _get_cpu_varlen_cache_with_key(
             tensor_wrefs[tid] = tensor_wref
             _CPU_TENSOR_LAST_CDATA[tid] = (tensor_wref, cdata)
             _WATCH_CPU_OWNERS.pop(cdata, None)
-            attached_key = _update_cpu_live_view_locked(
+            attached_key, attached_id = _update_cpu_live_view_locked(
                 cdata,
                 view_sig,
                 canonical_key,
@@ -933,8 +1027,8 @@ def _get_cpu_varlen_cache_with_key(
             )
             if attached_key is not None:
                 canonical_key = attached_key
-            if lease is not None:
-                lease.entries.add(('cpu', canonical_key))
+            if lease is not None and attached_id is not None:
+                lease.entries.add(('cpu', attached_id))
 
     return cache, canonical_key
 
@@ -1363,14 +1457,14 @@ def _release_bwd_unscoped_key(key: tuple[Any, ...] | None) -> None:
 
 def _apply_lease_release_locked(
     token: object,
-    entries: tuple[tuple[str, tuple[Any, ...]], ...],
+    entries: tuple[tuple[str, Any], ...],
     max_size: int,
 ) -> None:
-    for kind, key in entries:
+    for kind, ref in entries:
         if kind == 'cpu':
-            _release_cpu_lease_locked(key, token)
+            _release_cpu_lease_by_id_locked(ref, token)
         else:
-            _release_bwd_lease_locked(key, token, max_size)
+            _release_bwd_lease_locked(ref, token, max_size)
 
 
 def _on_gc_stop(phase: str, _info: dict[str, Any]) -> None:
@@ -1378,6 +1472,7 @@ def _on_gc_stop(phase: str, _info: dict[str, Any]) -> None:
         return
     if not (
         _PENDING_OP_REAP
+        or _WATCH_OP_TOKENS
         or _PENDING_CPU_TIDS
         or _PENDING_BWD_TIDS
         or _WATCH_CPU_OWNERS
@@ -1389,6 +1484,7 @@ def _on_gc_stop(phase: str, _info: dict[str, Any]) -> None:
         return
     try:
         _drain_pending_op_reap_locked()
+        _reap_expired_op_tokens_locked(sweep_all_watched=True)
         _reap_expired_cpu_locked(sweep_all_watched=True)
         _reap_expired_bwd_locked(sweep_all_watched=True)
     finally:
@@ -1409,9 +1505,10 @@ def _install_varlen_token_compile_compat() -> None:
     newer PyTorch versions and imposing zero runtime overhead on unrelated models):
 
     1. Ensures `torch._functorch.partitioners.cleanup_recompute_tags` marks
-       forward `fla::varlen_meta_token` nodes (1-byte host tensors) as
-       `CheckpointPolicy.MUST_SAVE` so activation checkpointing reuses the
-       exact saved forward token across rematerialization and backward.
+       forward `fla::varlen_meta_token` nodes (1-byte host on CPU, 0-element
+       device tensor on accelerators) as `CheckpointPolicy.MUST_SAVE` so
+       activation checkpointing reuses the exact saved forward token across
+       rematerialization and backward.
     2. Wraps `collect_bw_donated_buffer_idxs` (on `jit_compile_runtime_wrappers`
        for PyTorch 2.7 and `graph_compile` for PyTorch 2.15+) to exclude
        `fla::varlen_meta_token` outputs from AOTAutograd's `bw_donated_idxs` so
@@ -1474,16 +1571,20 @@ def _install_varlen_token_compile_compat() -> None:
 
 
 def _make_varlen_meta_token(cu_seqlens: torch.Tensor) -> tuple[torch.Tensor, _TokenBuf | None]:
-    # A 1-byte host tensor backed by `_TokenBuf` via `torch.frombuffer` gives each
-    # token a distinct C++ `StorageImpl` whose `DataPtr` deleter owns the sole
-    # reference to `buf`, allocating zero accelerator memory and firing `buf`'s
-    # weakref synchronously the instant the final C++ `StorageImpl` reference drops
-    # (surviving `detach()` / `save_on_cpu()` and retiring immediately on
-    # `PyNode::release_variables()`, graph drop, or `pack=clone`).
-    if cu_seqlens.device.type == 'meta':
-        return torch.empty((1,), dtype=torch.int8, device=cu_seqlens.device), None
-    buf = _TokenBuf(1)
-    return torch.frombuffer(buf, dtype=torch.int8), buf
+    # CPU `cu_seqlens`: a 1-byte host buffer backed by `_TokenBuf` via
+    # `torch.frombuffer` gives each token a distinct C++ `StorageImpl` whose
+    # `DataPtr` deleter owns the sole reference to `buf`, firing `buf`'s weakref
+    # synchronously the instant the final C++ `StorageImpl` reference drops
+    # (even with cyclic GC disabled).
+    # Non-CPU `cu_seqlens` (CUDA/XPU/NPU/MLU/meta): a 0-element tensor on
+    # `cu_seqlens.device` allocates 0 device bytes and keeps a single device in
+    # Inductor `GraphLowering` (preserving CUDA Graph capture eligibility),
+    # tracked via `StorageWeakRef` so `detach()` / `SavedVariable` preserve
+    # token identity across forward -> backward.
+    if cu_seqlens.device.type == 'cpu':
+        buf = _TokenBuf(1)
+        return torch.frombuffer(buf, dtype=torch.int8), buf
+    return torch.empty((0,), dtype=torch.int8, device=cu_seqlens.device), None
 
 
 @torch.library.custom_op("fla::varlen_meta_token", mutates_args=())
@@ -1505,8 +1606,8 @@ def _varlen_meta_token_fake(
     cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _install_varlen_token_compile_compat()
-    device = cu_seqlens.device if cu_seqlens.device.type == 'meta' else torch.device('cpu')
-    return torch.empty((1,), dtype=torch.int8, device=device)
+    shape = (1,) if cu_seqlens.device.type == 'cpu' else (0,)
+    return torch.empty(shape, dtype=torch.int8, device=cu_seqlens.device)
 
 
 def _cpu_snapshot_eligible(t: torch.Tensor) -> bool:
@@ -1527,7 +1628,7 @@ def varlen_meta_token(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Return a 1-byte host SSA token for varlen caching and autograd lease scoping, else `None`.
+    """Return a device-local SSA token for varlen caching and autograd lease scoping, else `None`.
 
     Returns `None` on dense paths (`cu_seqlens is None`) and on forward-only
     (`no_grad` / `inference_mode`) paths whenever `cu_seqlens` is an eligible CPU
@@ -1536,20 +1637,30 @@ def varlen_meta_token(
     nodes).
 
     When autograd is enabled (or on device-only / oversized `cu_seqlens` paths),
-    emits `fla::varlen_meta_token` so AOTAutograd's joint-graph FX CSE merges
-    stacked layers inside a compiled graph while distinct SSA intermediates keep
-    separate tokens (preventing Inductor buffer-reuse aliasing). Saving the 1-byte
-    host token in `ctx.save_for_backward` ties live varlen metadata leases directly
-    to PyTorch C++ autograd's `saved_tensors` `StorageImpl` lifecycle —
-    automatically handling forward/backward CSE, activation checkpointing,
-    `retain_graph=True`, dropped graphs, mixed outputs, nested
-    `no_grad`/`enable_grad`, storage-preserving `saved_tensors_hooks` (`detach()`
-    and `save_on_cpu()`), and fullgraph Compiled Autograd with no process-wide
-    AOTAutograd runtime lease hooks and zero donated buffers. Three lazy
-    compile-time/PyTorch-compat shims remain for edge cases: `cleanup_recompute_tags`
-    (checkpoint `MUST_SAVE`), `collect_bw_donated_buffer_idxs` (donated-buffer
-    exclusion for `fla::varlen_meta_token`), and `FunctionalTensorMode.__torch_dispatch__`
-    (PyTorch 2.7 `inference_mode` effectful-op base registration).
+    emits `fla::varlen_meta_token` on `cu_seqlens.device` — a 1-byte `_TokenBuf`
+    host tensor on CPU, or a 0-element device tensor on accelerators (0 device
+    bytes, keeping a single device set in Inductor for CUDA Graph eligibility) —
+    so AOTAutograd's joint-graph FX CSE merges stacked layers inside a compiled
+    graph while distinct SSA intermediates keep separate tokens (preventing
+    Inductor buffer-reuse aliasing). Saving the token in `ctx.save_for_backward`
+    ties live varlen metadata leases directly to PyTorch C++ autograd's
+    `saved_tensors` `StorageImpl` lifecycle — automatically handling
+    forward/backward CSE, activation checkpointing, `retain_graph=True`, dropped
+    graphs, mixed outputs, nested `no_grad`/`enable_grad`, storage-preserving
+    `saved_tensors_hooks` (`detach()`, or `save_on_cpu()` when both token and
+    `cu_seqlens` remain on CPU without reallocation; `save_on_cpu(pin_memory=True)`
+    or accelerator offload copies `cu_seqlens` storage and safely falls back to
+    `_CPU_VARLEN_CACHE` or recomputation), and fullgraph Compiled Autograd with
+    no process-wide AOTAutograd runtime lease hooks and zero donated buffers.
+
+    Compatibility shims:
+    - `_install_varlen_token_compile_compat()` (`collect_bw_donated_buffer_idxs`
+      and `cleanup_recompute_tags` for `fla::varlen_meta_token`) installs lazily
+      on `_varlen_meta_token_fake` tracing.
+    - `_install_effectful_op_compat()` (`_sink_tokens` impurity,
+      `cleanup_recompute_tags` for `with_effects`, and PyTorch-version-adaptive
+      `FunctionalTensorMode.__torch_dispatch__` for `inference_mode` views)
+      installs when `register_effectful_op()` is invoked during module import.
     """
     if cu_seqlens is None:
         return None
@@ -1712,22 +1823,27 @@ def custom_op_ctx(
     compiled blocks on the same execution stream via the stream-local,
     content-verified bounded LRU cache (`_CPU_VARLEN_CACHE`, zero device sync,
     immune to Inductor buffer reuse, `Tensor.set_()`, and in-place mutation).
-    Only in-flight training forwards (scoped to a saved 1-byte host `meta_token`
+    Only in-flight training forwards (scoped to a saved device-local `meta_token`
     from `varlen_meta_token`, or grad-enabled direct contexts outside
     `inference_mode`) retain entries in `_CPU_VARLEN_LIVE` (globally bounded
     across all storages to `max(1024, FLA_TENSOR_CACHE_SIZE * 256)`, with all
-    leases referencing a single canonical snapshot key per unique content). Each
-    entry's lease is bound to `meta_token`'s `StorageImpl` lifetime in PyTorch
-    C++ autograd's `saved_tensors` and retired synchronously when the owning
-    backward finishes (`retain_graph=False`) or the graph is dropped (immune to
-    forward/backward CSE, activation checkpointing, `retain_graph=True`, dropped
-    graphs, mixed outputs, nested `no_grad`/`enable_grad`, storage-preserving
-    `saved_tensors_hooks` such as `detach()` / `save_on_cpu()`, and fullgraph
-    Compiled Autograd), leaving only the `FLA_TENSOR_CACHE_SIZE` recent LRU in
-    `_CPU_VARLEN_CACHE`; storage-replacing `saved_tensors_hooks` (`clone()`)
-    retire the original lease immediately on pack (zero leaks) and safely fall
-    back to `_CPU_VARLEN_CACHE` or backward recomputation. Forward-only inference
-    stays bounded by `FLA_TENSOR_CACHE_SIZE` with zero live-storage retention.
+    leases referencing a single canonical snapshot key per unique content via
+    lightweight integer entry handles so evicted snapshots are released
+    immediately). Each entry's lease is bound to `meta_token`'s `StorageImpl`
+    lifetime in PyTorch C++ autograd's `saved_tensors` and retired when the
+    owning backward finishes (`retain_graph=False`) or the graph is dropped
+    (synchronously on CPU via `_TokenBuf`, and via `StorageWeakRef` on
+    accelerators; immune to forward/backward CSE, activation checkpointing,
+    `retain_graph=True`, dropped graphs, mixed outputs, nested
+    `no_grad`/`enable_grad`, storage-preserving `saved_tensors_hooks` such as
+    `detach()`, or `save_on_cpu()` when both token and `cu_seqlens` remain on
+    CPU without reallocation, and fullgraph Compiled Autograd), leaving only the
+    `FLA_TENSOR_CACHE_SIZE` recent LRU in `_CPU_VARLEN_CACHE`; storage-replacing
+    `saved_tensors_hooks` (`clone()`) and `save_on_cpu(pin_memory=True)` /
+    accelerator offload retire or bypass the original lease without leaks and
+    safely fall back to `_CPU_VARLEN_CACHE` or backward recomputation.
+    Forward-only inference stays bounded by `FLA_TENSOR_CACHE_SIZE` with zero
+    live-storage retention.
 
     When `cu_seqlens` is device-only without `cu_seqlens_cpu` (or oversized
     `numel > 65536`), each autograd graph's metadata is strictly scoped to its
@@ -1800,8 +1916,7 @@ def custom_op_ctx(
                 if token_op_cache is not None and token_cu_verified:
                     op_cache = token_op_cache
                     verified_cu = cu_seqlens
-                    if not for_backward:
-                        track_token_payload = True
+                    track_token_payload = True
                 else:
                     op_cache = _OpCache()
                     verified_cu = cu_seqlens
@@ -1859,10 +1974,11 @@ def _install_checkpoint_compat() -> None:
        this preserves the full output tuple of an effectful custom op across
        checkpoint boundaries; separating pure recomputable work from the
        collective boundary is required if you need lower saved activation memory.
-    2. Marks forward `fla::varlen_meta_token` nodes (1-byte host tensors) as
-       `CheckpointPolicy.MUST_SAVE` so checkpoint rematerialization and backward
-       reuse the exact same saved forward token (1 byte host saved, 0 metadata
-       rebuilds, and exact `saved_tensors`-scoped lease release).
+    2. Marks forward `fla::varlen_meta_token` nodes (1-byte host on CPU,
+       0-element device tensor on accelerators) as `CheckpointPolicy.MUST_SAVE`
+       so checkpoint rematerialization and backward reuse the exact same saved
+       forward token (0 metadata rebuilds and exact `saved_tensors`-scoped lease
+       release).
     """
     global _CHECKPOINT_EFFECTS_COMPAT_INSTALLED
     if _CHECKPOINT_EFFECTS_COMPAT_INSTALLED:
@@ -1941,14 +2057,32 @@ def _install_effectful_op_compat() -> None:
         from torch.utils import _pytree as _pytree
 
         _orig_dispatch = _ft.FunctionalTensorMode.__torch_dispatch__
+        if getattr(_orig_dispatch, '_fla_ftm_wrapped', False):
+            _INFERENCE_MODE_EFFECTS_COMPAT_INSTALLED = True
+            return
 
+        _sig = inspect.signature(_has_effects)
+        _pos_params = sum(
+            1
+            for p in _sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        _has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in _sig.parameters.values())
+        if _pos_params == 1 and not _has_varargs:
+            def _check_has_effects(func: Any, _args: Any, _kwargs: Any) -> bool:
+                return bool(_has_effects(func))
+        else:
+            def _check_has_effects(func: Any, args: Any, kwargs: Any) -> bool:
+                return bool(_has_effects(func, args, kwargs))
+
+        @functools.wraps(_orig_dispatch)
         def _fla_ftm_dispatch(self, func, types, args=(), kwargs=None):
             res = _orig_dispatch(self, func, types, args, kwargs)
             if (
                 not self.export
                 and torch.is_inference_mode_enabled()
                 and hasattr(self, "_storage_to_base")
-                and _has_effects(func, args, kwargs or {})
+                and _check_has_effects(func, args, kwargs or {})
             ):
                 def _register_base(t: Any) -> None:
                     if isinstance(t, _ft.FunctionalTensor) and t.is_base_tensor():
@@ -1959,6 +2093,7 @@ def _install_effectful_op_compat() -> None:
                 _pytree.tree_map_only(_ft.FunctionalTensor, _register_base, res)
             return res
 
+        _fla_ftm_dispatch._fla_ftm_wrapped = True  # type: ignore[attr-defined]
         _ft.FunctionalTensorMode.__torch_dispatch__ = _fla_ftm_dispatch
         _INFERENCE_MODE_EFFECTS_COMPAT_INSTALLED = True
     except Exception:

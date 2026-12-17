@@ -313,10 +313,11 @@ def tensor_cache(
     ``FLA_TENSOR_CACHE_SIZE``, while forward-only inference (``save_for_bwd=False``, ``no_grad``,
     ``inference_mode``) stays strictly bounded by ``FLA_TENSOR_CACHE_SIZE`` with zero live-storage retention.
     For device-only or oversized ``cu_seqlens``, each compiled graph's metadata is
-    strictly scoped to its saved 1-byte host ``meta_token`` (merged across stacked
+    strictly scoped to its saved device-local ``meta_token`` (merged across stacked
     layers via FX CSE and preserved across checkpoint rematerialization and
     backward, with non-empty token payloads globally capped in
-    ``_OP_CACHE_PAYLOAD_LRU`` to ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)``;
+    ``_OP_CACHE_PAYLOAD_LRU`` to ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)``
+    across both forward and retained-backward rebuilds;
     direct non-token callers fall back to ``_BWD_CU_CACHE`` with the same global
     cap; exceeding that many simultaneously in-flight graphs evicts the oldest
     payload and safely rebuilds metadata in backward, which on device-only inputs

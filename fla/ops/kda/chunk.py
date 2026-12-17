@@ -1714,7 +1714,7 @@ def chunk_kda(
         use_graph,
         max_num_seqs,
         needs_backward(q, k, v, g, beta, A_log, dt_bias, initial_state),
-        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
+        None if use_graph else varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     final_state_out = final_state if output_final_state else None
     if return_intermediate_states:

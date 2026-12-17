@@ -474,7 +474,7 @@ def token_shift(
     if not torch.compiler.is_compiling():
         y, cache_out = TokenShift.apply(x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu)
     else:
-        meta_token = varlen_meta_token(cu_seqlens, cu_seqlens_cpu)
+        meta_token = None if chunk_indices is not None else varlen_meta_token(cu_seqlens, cu_seqlens_cpu)
         y, cache_out = call_contiguous_op(
             _token_shift_fwd_op,
             x,
