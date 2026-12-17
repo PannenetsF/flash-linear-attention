@@ -18,6 +18,7 @@ from typing import Any
 
 import torch
 from packaging import version as package_version
+from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
 
 from fla import __version__
 from fla.utils.env import FLA_DISABLE_TENSOR_CACHE, FLA_TENSOR_CACHE_SIZE
@@ -99,23 +100,39 @@ class _SelfResultRef:
         self.index = index
 
 
+def _aliases_any_storage(value: Any, storage_ids: set[int]) -> bool:
+    if isinstance(value, torch.Tensor):
+        if _is_fake_tensor(value) or value.layout != torch.strided:
+            return False
+        try:
+            return id(value.untyped_storage()) in storage_ids
+        except (RuntimeError, NotImplementedError):
+            return False
+    if isinstance(value, (tuple, list)):
+        return any(_aliases_any_storage(item, storage_ids) for item in value)
+    return False
+
+
 def weak_tensor_cache(
     fn: Callable[..., Any],
 ) -> Callable[..., Any]:
     """
-    Memoize pure tensor-metadata computations for the lifetime of their input tensors.
+    Memoize small pure tensor-metadata computations for the lifetime of their input storages.
 
     Unlike :func:`tensor_cache`, which keeps a bounded strong-reference ``deque``,
-    ``weak_tensor_cache`` stores entries keyed by canonicalized arguments and tensor
-    identities/versions, and attaches :func:`weakref.finalize` callbacks to every
-    input tensor. Cached entries stay resident while all input tensors are alive
-    (e.g., across arbitrarily many in-flight microbatches saved for autograd backward)
-    and are automatically reclaimed as soon as any input tensor is garbage collected.
+    ``weak_tensor_cache`` keys entries by canonicalized arguments, underlying tensor
+    storage identity + view metadata (device, dtype, shape, stride, storage offset),
+    and tensor mutation versions, attaching :func:`weakref.finalize` callbacks to each
+    input's :class:`torch.UntypedStorage`. Cached entries stay resident while all input
+    storages remain live (including across arbitrarily many in-flight microbatches and
+    across fresh Python tensor view wrappers reconstructed by AOTAutograd in backward)
+    and are automatically reclaimed as soon as any input storage is garbage collected.
 
     Positional and keyword arguments are canonicalized against ``fn``'s signature so
     equivalent calls share the same cache entry. Calls with inference tensors,
-    non-weakrefable/fake tensors, unhashable non-tensor arguments, active
-    ``torch.compile`` tracing, or ``FLA_DISABLE_TENSOR_CACHE`` enabled bypass the cache.
+    fake/meta/non-strided/non-weakrefable tensors, unhashable non-tensor arguments,
+    active ``torch.compile`` tracing, ``FLA_DISABLE_TENSOR_CACHE=1``, or
+    ``FLA_TENSOR_CACHE_SIZE <= 0`` bypass the cache.
     """
     sig = inspect.signature(fn)
     params = list(sig.parameters.values())
@@ -131,26 +148,28 @@ def weak_tensor_cache(
     }
     n_params = len(param_names)
 
-    # cache[key] = (refs, versions, tids, stored_result)
+    # cache[key] = (storage_refs, versions, unique_sids, stored_result)
     cache: dict[tuple[Any, ...], tuple[tuple[weakref.ReferenceType, ...], tuple[int, ...], tuple[int, ...], Any]] = {}
-    # tracked[tid] = (weakref_to_tensor, set_of_cache_keys_referencing_tid)
+    # tracked[sid] = (weakref_to_storage, set_of_cache_keys_referencing_sid)
     tracked: dict[int, tuple[weakref.ReferenceType, set[tuple[Any, ...]]]] = {}
 
     def cache_disabled() -> bool:
         utils_module = sys.modules.get('fla.utils')
-        return getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE)
+        if getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE):
+            return True
+        return getattr(utils_module, 'FLA_TENSOR_CACHE_SIZE', FLA_TENSOR_CACHE_SIZE) <= 0
 
-    def _evict_tensor(tid: int, expected_ref: weakref.ReferenceType) -> None:
-        bucket = tracked.get(tid)
+    def _evict_storage(sid: int, expected_ref: weakref.ReferenceType) -> None:
+        bucket = tracked.get(sid)
         if bucket is None or bucket[0] is not expected_ref:
             return
-        tracked.pop(tid, None)
+        tracked.pop(sid, None)
         for key in bucket[1]:
             removed = cache.pop(key, None)
             if removed is not None:
-                for other_tid in removed[2]:
-                    if other_tid != tid:
-                        other_bucket = tracked.get(other_tid)
+                for other_sid in removed[2]:
+                    if other_sid != sid:
+                        other_bucket = tracked.get(other_sid)
                         if other_bucket is not None:
                             other_bucket[1].discard(key)
 
@@ -187,15 +206,34 @@ def weak_tensor_cache(
             bound_obj.apply_defaults()
             bound = tuple(bound_obj.arguments.values())
 
-        tensors: list[tuple[int, torch.Tensor]] = []
+        tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
         key_parts: list[Any] = []
         for idx, arg in enumerate(bound):
             if isinstance(arg, torch.Tensor):
-                if arg.is_inference():
+                if (
+                    arg.is_inference()
+                    or _is_fake_tensor(arg)
+                    or arg.layout != torch.strided
+                    or arg.device.type == 'meta'
+                ):
                     return fn(*args, **kwargs)
-                tid = id(arg)
-                tensors.append((idx, arg))
-                key_parts.append(("T", tid))
+                try:
+                    storage = arg.untyped_storage()
+                except (RuntimeError, NotImplementedError):
+                    return fn(*args, **kwargs)
+                sid = id(storage)
+                tensors.append((idx, arg, storage))
+                key_parts.append((
+                    "T",
+                    sid,
+                    storage._cdata,
+                    storage.data_ptr(),
+                    arg.device,
+                    arg.dtype,
+                    tuple(arg.shape),
+                    tuple(arg.stride()),
+                    arg.storage_offset(),
+                ))
             else:
                 try:
                     hash(arg)
@@ -207,13 +245,13 @@ def weak_tensor_cache(
             return fn(*args, **kwargs)
 
         key = tuple(key_parts)
-        versions = tuple(t._version for _, t in tensors)
+        versions = tuple(t._version for _, t, _ in tensors)
 
         entry = cache.get(key)
         if entry is not None:
-            refs, cached_versions, _tids, cached_result = entry
+            refs, cached_versions, _sids, cached_result = entry
             if cached_versions == versions and all(
-                ref() is t for ref, (_, t) in zip(refs, tensors, strict=True)
+                ref() is s for ref, (_, _, s) in zip(refs, tensors, strict=True)
             ):
                 if isinstance(cached_result, _SelfResultRef):
                     return bound[cached_result.index]
@@ -221,26 +259,35 @@ def weak_tensor_cache(
 
         result = fn(*args, **kwargs)
 
+        unique_storages: dict[int, torch.UntypedStorage] = {}
+        for _, _, s in tensors:
+            unique_storages.setdefault(id(s), s)
+
         try:
-            refs = tuple(weakref.ref(t) for _, t in tensors)
+            unique_refs = {sid: weakref.ref(s) for sid, s in unique_storages.items()}
         except TypeError:
             return result
 
         stored_result: Any = result
-        for idx, t in tensors:
+        for idx, t, _ in tensors:
             if result is t:
                 stored_result = _SelfResultRef(idx)
                 break
+        else:
+            if _aliases_any_storage(stored_result, set(unique_storages)):
+                return result
 
-        tids = tuple(id(t) for _, t in tensors)
-        cache[key] = (refs, versions, tids, stored_result)
-        for (_, t), ref, tid in zip(tensors, refs, tids, strict=True):
-            bucket = tracked.get(tid)
-            if bucket is None or bucket[0]() is not t:
+        refs = tuple(unique_refs[id(s)] for _, _, s in tensors)
+        sids = tuple(unique_storages.keys())
+        cache[key] = (refs, versions, sids, stored_result)
+        for sid, s in unique_storages.items():
+            ref = unique_refs[sid]
+            bucket = tracked.get(sid)
+            if bucket is None or bucket[0]() is not s:
                 if bucket is not None:
-                    _evict_tensor(tid, bucket[0])
-                tracked[tid] = (ref, {key})
-                weakref.finalize(t, _evict_tensor, tid, ref)
+                    _evict_storage(sid, bucket[0])
+                tracked[sid] = (ref, {key})
+                weakref.finalize(s, _evict_storage, sid, ref)
             else:
                 bucket[1].add(key)
         return result

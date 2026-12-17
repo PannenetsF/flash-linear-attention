@@ -20,26 +20,30 @@ import torch.nn.functional as F
 
 
 def _disable_fx_cache_if_triton_key_missing() -> None:
-    """Work around PyTorch 2.7 Inductor FxGraphCache expecting triton_key on Triton >= 3.9."""
+    """Work around PyTorch 2.7 Inductor expecting triton_key on Triton >= 3.9."""
     try:
+        import triton
         import triton.compiler.compiler as triton_compiler
 
         if not hasattr(triton_compiler, "triton_key"):
+            triton_compiler.triton_key = lambda: triton.__version__
             torch._inductor.config.fx_graph_cache = False
     except Exception:
         pass
 
 
 @pytest.fixture(autouse=True)
-def _inductor_fx_cache_compat():
+def _inductor_fx_cache_compat(monkeypatch):
     torch._dynamo.reset()
     try:
+        import triton
         import triton.compiler.compiler as triton_compiler
 
         needs_patch = not hasattr(triton_compiler, "triton_key")
     except Exception:
         needs_patch = False
     if needs_patch:
+        monkeypatch.setattr(triton_compiler, "triton_key", lambda: triton.__version__, raising=False)
         with torch._inductor.config.patch(fx_graph_cache=False):
             yield
     else:
@@ -1085,6 +1089,7 @@ def test_causal_conv1d_cp_bwd_non_contiguous_input(monkeypatch, backend: str, dy
     from fla.ops.cp.context import FLACPContext
 
     bwd_dx_contiguous: list[bool] = []
+    bwd_bt_seen: list[int] = []
 
     class _FwdKernel:
         def __getitem__(self, _grid):
@@ -1094,8 +1099,9 @@ def test_causal_conv1d_cp_bwd_non_contiguous_input(monkeypatch, backend: str, dy
 
     class _BwdKernel:
         def __getitem__(self, _grid):
-            def _launch(*, dy, dx, dw, weight, **_kw):
+            def _launch(*, dy, dx, dw, weight, BT, **_kw):
                 bwd_dx_contiguous.append(dx.is_contiguous())
+                bwd_bt_seen.append(BT)
                 dx.copy_(dy * weight[:, 0].view(1, 1, -1))
                 if dw is not None:
                     dw.zero_()
@@ -1127,7 +1133,7 @@ def test_causal_conv1d_cp_bwd_non_contiguous_input(monkeypatch, backend: str, dy
         def fn(x_in, weight):
             x_t = x_in.transpose(-1, -2)
             assert not x_t.is_contiguous()
-            y = conv_cp.causal_conv1d_cp(x=x_t, weight=weight, cp_context=cp_ctx)
+            y = conv_cp.causal_conv1d_cp(x=x_t, weight=weight, cp_context=cp_ctx, chunk_size=32)
             return y
 
         runner = torch.compile(fn, backend=backend, fullgraph=True, dynamic=dynamic) if use_compile else fn
@@ -1137,8 +1143,10 @@ def test_causal_conv1d_cp_bwd_non_contiguous_input(monkeypatch, backend: str, dy
 
     y_e, gx_e = run(False)
     bwd_dx_contiguous.clear()
+    bwd_bt_seen.clear()
     y_c, gx_c = run(True)
     assert bwd_dx_contiguous == [True]
+    assert bwd_bt_seen == [32]
     torch.testing.assert_close(y_c, y_e)
     torch.testing.assert_close(gx_c, gx_e)
 
@@ -1369,3 +1377,439 @@ def test_log_linear_attn_varlen_backward_zero_host_sync(monkeypatch, backend: st
     stage["in_bwd"] = True
     loss.backward()
     assert bwd_diff_calls[0] == 0, f"Expected 0 backward torch.diff calls, got {bwd_diff_calls[0]}"
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_slstm_bwd_recurrent_weight_contiguous_stride(monkeypatch, backend: str, dynamic: bool, dtype: torch.dtype):
+    import fla.ops.slstm.fused_recurrent as slstm_fr
+
+    class _FwdKernel:
+        def __getitem__(self, _grid):
+            def _launch(*, x, y, gs, cs, ns, ms, ht, ct, nt, mt, **_kw):
+                y.copy_(x[:, :, 0])
+                gs.copy_(x.float())
+                cs.fill_(1.0)
+                ns.fill_(2.0)
+                ms.zero_()
+                for t in (ht, ct, nt, mt):
+                    if t is not None:
+                        t.zero_()
+            return _launch
+
+    class _BwdKernel:
+        def __getitem__(self, _grid):
+            def _launch(*, dy, dgs, dh0, dc0, dn0, **_kw):
+                dgs.copy_(dy.float().unsqueeze(2).expand_as(dgs))
+                for t in (dh0, dc0, dn0):
+                    if t is not None:
+                        t.zero_()
+            return _launch
+
+    monkeypatch.setattr(slstm_fr, "fused_recurrent_slstm_fwd_kernel", _FwdKernel())
+    monkeypatch.setattr(slstm_fr, "fused_recurrent_slstm_bwd_kernel", _BwdKernel())
+
+    torch.manual_seed(0)
+    B, T, H, D = 2, 6, 2, 16
+    x_base = torch.randn(B, T, 4, H, D, dtype=dtype)
+    w_base = torch.randn(H, 4, D, D, dtype=dtype)
+
+    def run(use_compile: bool):
+        x = x_base.clone().requires_grad_(True)
+        w = w_base.clone().requires_grad_(True)
+
+        def fn(x_in, w_in):
+            y, _ = slstm_fr.fused_recurrent_slstm(x_in, w_in)
+            return y
+
+        runner = torch.compile(fn, backend=backend, fullgraph=True, dynamic=dynamic) if use_compile else fn
+        y = runner(x, w)
+        y.float().sum().backward()
+        return y.detach(), x.grad.detach(), w.grad.detach()
+
+    y_e, gx_e, gw_e = run(False)
+    y_c, gx_c, gw_c = run(True)
+    assert gw_c.is_contiguous()
+    torch.testing.assert_close(y_c, y_e)
+    torch.testing.assert_close(gx_c, gx_e)
+    torch.testing.assert_close(gw_c, gw_e)
+
+
+@pytest.mark.parametrize("backend", ["eager_direct", "aot_eager", "inductor"])
+def test_cyfa_bwd_qk_rmsnorm_no_output_aliasing(monkeypatch, backend: str):
+    import fla.ops.cyfa.chunk as cyfa_chunk
+
+    class _QKNormBwdKernel:
+        def __getitem__(self, _grid):
+            def _launch(q, k, dq_out, dk_out, _qw, _kw, _qr, _kr, dq, dk, dweight, **_kwargs):
+                dq.copy_(dq_out)
+                dk.copy_(dk_out)
+                dweight[0].fill_(1.5)
+                dweight[1].fill_(2.5)
+            return _launch
+
+    monkeypatch.setattr(cyfa_chunk, "get_multiprocessor_count", lambda _idx: 2)
+    monkeypatch.setattr(
+        cyfa_chunk,
+        "validate_cyfa_inputs",
+        lambda q, k, v, g, delta, beta, readout, require_cuda=False: readout.shape[-1] + 1,
+    )
+    monkeypatch.setattr(cyfa_chunk, "_chunk_cyfa_qk_norm_bwd_kernel", _QKNormBwdKernel())
+    monkeypatch.setattr(
+        cyfa_chunk,
+        "qk_rmsnorm_fwd",
+        lambda q, k, qw, kw, *_a, **_kw: (
+            q.clone(),
+            k.clone(),
+            torch.ones(q.numel() // q.shape[-1], dtype=torch.float32),
+            torch.ones(k.numel() // k.shape[-1], dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(cyfa_chunk, "chunk_local_cumsum", lambda g, **_kw: g.float().clone())
+    monkeypatch.setattr(cyfa_chunk, "chunk_global_cumsum", lambda x, **_kw: x.float().clone())
+    monkeypatch.setattr(cyfa_chunk, "cyfa_clock_cumsum", lambda delta, **_kw: delta.float().clone())
+    monkeypatch.setattr(
+        cyfa_chunk,
+        "_point_write",
+        lambda lambdas, _beta, M, dtype: torch.zeros((*lambdas.shape, M), dtype=dtype),
+    )
+    monkeypatch.setattr(
+        cyfa_chunk,
+        "_scalar_decay_fused_readout_fwd",
+        lambda *, q, write, **_kw: (
+            torch.zeros((*q.shape[:-1], write.shape[-1]), dtype=q.dtype),
+            torch.zeros((*q.shape[:-1], write.shape[-1]), dtype=q.dtype),
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        cyfa_chunk,
+        "_scalar_decay_fwd",
+        lambda *, v, **_kw: (v.clone(), None),
+    )
+    monkeypatch.setattr(
+        cyfa_chunk,
+        "_scalar_decay_bwd",
+        lambda *, q, k, v, g_cumsum, do, **_kw: (
+            torch.ones_like(q),
+            torch.ones_like(k),
+            torch.ones_like(v),
+            torch.zeros_like(g_cumsum),
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        cyfa_chunk,
+        "_readout_backward",
+        lambda lambdas, dweights, raw_logits, _rt: (
+            torch.zeros_like(raw_logits),
+            torch.zeros_like(raw_logits),
+            torch.ones_like(raw_logits),
+            torch.zeros_like(lambdas),
+        ),
+    )
+    monkeypatch.setattr(
+        cyfa_chunk,
+        "_readout_table_grad_dual",
+        lambda _l, _p, _dw, _dl, _rl, rt: torch.zeros_like(rt),
+    )
+    monkeypatch.setattr(
+        cyfa_chunk,
+        "_point_write_backward",
+        lambda _dwk, _dwv, lambdas, beta: (torch.zeros_like(lambdas), torch.zeros_like(beta)),
+    )
+
+    B, T, H, K, V, M = 1, 8, 2, 16, 16, 4
+    q = torch.randn(B, T, H, K, requires_grad=True)
+    k = torch.randn(B, T, H, K, requires_grad=True)
+    v = torch.randn(B, T, H, V, requires_grad=True)
+    g = torch.randn(B, T, H, requires_grad=True)
+    delta = torch.randn(B, T, H, requires_grad=True)
+    beta = torch.randn(B, T, H, requires_grad=True)
+    readout = torch.randn(H, M - 1, requires_grad=True)
+    q_norm_weight = torch.randn(K, requires_grad=True)
+    k_norm_weight = torch.randn(K, requires_grad=True)
+
+    if backend == "eager_direct":
+        rstd = torch.ones(B * T * H, dtype=torch.float32)
+        raw = torch.zeros(B, T, H, M)
+        readout_table = cyfa_chunk.build_readout_table(readout.detach())
+        outs = cyfa_chunk._chunk_cyfa_bwd_op(
+            q.detach(), k.detach(), v.detach(), q_norm_weight.detach(), k_norm_weight.detach(),
+            delta.detach(), beta.detach(), g.detach(), delta.detach(), readout_table,
+            raw, raw, None, None, None, rstd, rstd,
+            torch.ones_like(v), None, None, None,
+            1e-6, 1e-6, 1.0, None, None, True,
+        )
+        dq_w, dk_w = outs[7], outs[8]
+        assert dq_w.untyped_storage().data_ptr() != dk_w.untyped_storage().data_ptr()
+        assert torch.allclose(dq_w, torch.full((K,), 3.0))
+        assert torch.allclose(dk_w, torch.full((K,), 5.0))
+        return
+
+    def fn(q, k, v, g, delta, beta, readout_in, q_norm_weight, k_norm_weight):
+        out, _ = cyfa_chunk.chunk_cyfa(
+            q=q, k=k, v=v, g=g, delta=delta, beta=beta,
+            readout=readout_in,
+            q_norm_weight=q_norm_weight,
+            k_norm_weight=k_norm_weight,
+            q_norm_eps=1e-6,
+            k_norm_eps=1e-6,
+        )
+        return out.sum()
+
+    compiled = torch.compile(fn, backend=backend, fullgraph=True)
+    loss = compiled(q, k, v, g, delta, beta, readout, q_norm_weight, k_norm_weight)
+    loss.backward()
+    assert q_norm_weight.grad is not None and k_norm_weight.grad is not None
+    assert q_norm_weight.grad.untyped_storage().data_ptr() != k_norm_weight.grad.untyped_storage().data_ptr()
+    torch.testing.assert_close(q_norm_weight.grad, torch.full((K,), 3.0))
+    torch.testing.assert_close(k_norm_weight.grad, torch.full((K,), 5.0))
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("view_kind", ["slice", "reshape"])
+@pytest.mark.parametrize("op_name", ["gdn", "kda", "gdp", "log_linear"])
+def test_varlen_contiguous_view_zero_backward_rebuilds(monkeypatch, backend: str, view_kind: str, op_name: str):
+    import fla.ops.gated_delta_product.chunk as gdp_chunk
+    import fla.ops.gated_delta_rule.chunk as gdn_chunk
+    import fla.ops.kda.chunk as kda_chunk
+    import fla.ops.log_linear_attn.chunk as lla_chunk
+    import fla.ops.utils.index as index_mod
+
+    stage = {"in_bwd": False}
+    bwd_rebuilds = [0]
+    orig_segmented_arange = index_mod._segmented_arange
+    orig_diff = torch.diff
+
+    def spy_segmented_arange(counts):
+        if stage["in_bwd"]:
+            bwd_rebuilds[0] += 1
+        return orig_segmented_arange(counts)
+
+    def spy_diff(*args, **kwargs):
+        if stage["in_bwd"]:
+            bwd_rebuilds[0] += 1
+        return orig_diff(*args, **kwargs)
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", spy_segmented_arange)
+    monkeypatch.setattr(torch, "diff", spy_diff)
+
+    def make_cu(T: int, dtype: torch.dtype) -> torch.Tensor:
+        if view_kind == "slice":
+            cu = torch.tensor([-1, 0, T // 3, T, -1], dtype=dtype)[1:4]
+        else:
+            cu = torch.tensor([[0, T // 3, T]], dtype=dtype).reshape(-1)
+        assert cu.is_contiguous()
+        assert cu._base is not None
+        return cu
+
+    if op_name == "gdn":
+        monkeypatch.setattr(
+            gdn_chunk,
+            "chunk_gated_delta_rule_fwd",
+            lambda q, k, v, g, beta, scale, *_a, **_kw: (
+                g.float().clone(), v * scale, k.new_empty(k.shape[0], k.shape[1], v.shape[2], 64),
+                None, None, beta, None, None, None,
+            ),
+        )
+        monkeypatch.setattr(
+            gdn_chunk,
+            "chunk_gated_delta_rule_bwd",
+            lambda *, q, k, v, g, beta, do, scale, **_kw: (
+                torch.zeros_like(q), torch.zeros_like(k), do * scale,
+                torch.zeros_like(beta), torch.zeros_like(g), None, None, None,
+            ),
+        )
+        T = 16
+        cu = make_cu(T, torch.int32)
+        inputs = (
+            torch.randn(1, T, 2, 4, requires_grad=True),
+            torch.randn(1, T, 2, 4, requires_grad=True),
+            torch.randn(1, T, 2, 4, requires_grad=True),
+            torch.randn(1, T, 2, requires_grad=True),
+            torch.randn(1, T, 2, requires_grad=True),
+            cu,
+        )
+
+        def fn(q, k, v, g, beta, cu):
+            return gdn_chunk.chunk_gated_delta_rule(q, k, v, g, beta, cu_seqlens=cu)[0].sum()
+    elif op_name == "kda":
+        monkeypatch.setattr(
+            kda_chunk,
+            "chunk_kda_fwd",
+            lambda q, k, v, g, beta, scale, *_a, **_kw: (
+                v * scale, None, g.float().clone(),
+                k.new_empty(k.shape[0], k.shape[1], v.shape[2], 64),
+                k.new_empty(k.shape[0], k.shape[1], v.shape[2], 64),
+                None, None, None, None, None, None, None,
+            ),
+        )
+        monkeypatch.setattr(
+            kda_chunk,
+            "chunk_kda_bwd",
+            lambda *, q, k, v, beta, scale, do, g, **_kw: (
+                torch.zeros_like(q), torch.zeros_like(k), do * scale,
+                torch.zeros_like(beta), torch.zeros_like(g), None, None, None,
+            ),
+        )
+        T = 16
+        cu = make_cu(T, torch.int32)
+        inputs = (
+            torch.randn(1, T, 2, 4, requires_grad=True),
+            torch.randn(1, T, 2, 4, requires_grad=True),
+            torch.randn(1, T, 2, 4, requires_grad=True),
+            torch.randn(1, T, 2, 4, requires_grad=True),
+            torch.randn(1, T, 2, requires_grad=True),
+            cu,
+        )
+
+        def fn(q, k, v, g, beta, cu):
+            return kda_chunk.chunk_kda(q, k, v, g, beta, cu_seqlens=cu)[0].sum()
+    elif op_name == "gdp":
+        monkeypatch.setattr(
+            gdp_chunk,
+            "chunk_gated_delta_product_fwd",
+            lambda *, q, k, v, g, beta, scale, num_householder, **_kw: (
+                g.float().clone(),
+                beta.float().clone(),
+                v[:, ::num_householder] * scale,
+                k.new_empty(k.shape[0], k.shape[1], k.shape[2], 64),
+                None,
+                None,
+            ),
+        )
+        monkeypatch.setattr(
+            gdp_chunk,
+            "chunk_gated_delta_product_bwd",
+            lambda *, q, k, v, beta, **_kw: (
+                torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v),
+                torch.zeros_like(beta), torch.zeros_like(q[..., 0]), None,
+            ),
+        )
+        T = 16
+        cu = make_cu(T, torch.int32)
+        inputs = (
+            torch.randn(1, T, 2, 4, dtype=torch.bfloat16, requires_grad=True),
+            torch.randn(1, T * 2, 2, 4, dtype=torch.bfloat16, requires_grad=True),
+            torch.randn(1, T * 2, 2, 4, dtype=torch.bfloat16, requires_grad=True),
+            torch.randn(1, T, 2, dtype=torch.bfloat16, requires_grad=True),
+            torch.randn(1, T * 2, 2, dtype=torch.bfloat16, requires_grad=True),
+            cu,
+        )
+
+        def fn(q, k, v, g, beta, cu):
+            return gdp_chunk.chunk_gated_delta_product(
+                q, k, v, g, beta, num_householder=2, cu_seqlens=cu,
+            )[0].float().sum()
+    else:
+        class _NoopKernel:
+            def __getitem__(self, _grid):
+                return lambda **_kwargs: None
+
+        monkeypatch.setattr(lla_chunk, "chunkwise_fwd_kernel", _NoopKernel())
+        monkeypatch.setattr(lla_chunk, "chunkwise_bwd_kernel_hdqgl", _NoopKernel())
+        monkeypatch.setattr(lla_chunk, "chunkwise_bwd_kernel_dhg", _NoopKernel())
+        monkeypatch.setattr(lla_chunk, "chunkwise_bwd_kernel_dkg", _NoopKernel())
+        monkeypatch.setattr(lla_chunk, "chunkwise_bwd_kernel_dv", _NoopKernel())
+        monkeypatch.setattr(lla_chunk, "chunkwise_bwd_kernel_diag", _NoopKernel())
+        monkeypatch.setattr(lla_chunk, "chunk_local_cumsum", lambda g, **_kw: g.float().clone())
+
+        T = 128
+        cu = make_cu(T, torch.long)
+        inputs = (
+            torch.randn(1, T, 2, 64, requires_grad=True),
+            torch.randn(1, T, 2, 64, requires_grad=True),
+            torch.randn(1, T, 2, 4, requires_grad=True),
+            torch.randn(1, T, 2, requires_grad=True),
+            torch.randn(1, T, 2, 4, requires_grad=True),
+            cu,
+        )
+
+        def fn(q, k, v, g, ls, cu):
+            return lla_chunk.chunk_log_linear_attn(
+                q, k, v, g, ls, output_final_state=False, cu_seqlens=cu,
+            )[0].sum()
+
+    compiled = torch.compile(fn, backend=backend, fullgraph=True)
+    loss = compiled(*inputs)
+    stage["in_bwd"] = True
+    loss.backward()
+    assert bwd_rebuilds[0] == 0, f"Expected 0 backward metadata rebuilds for {op_name} ({view_kind}), got {bwd_rebuilds[0]}"
+
+
+def test_weak_tensor_cache_views_fake_bypass_and_token_cache_bound(monkeypatch):
+    import gc
+    import weakref
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import fla.ops.utils.index as index_mod
+    from fla import utils
+    from fla.utils import weak_tensor_cache
+
+    calls = {"n": 0}
+
+    @weak_tensor_cache
+    def compute(cu):
+        calls["n"] += 1
+        return cu + 1
+
+    @weak_tensor_cache
+    def returning_view(cu):
+        calls["n"] += 1
+        return cu.view(-1)
+
+    # Different Python view wrappers over the same storage slice share a cache entry.
+    base = torch.tensor([-1, 0, 6, 16, -1], dtype=torch.int32)
+    v1 = base[1:4]
+    v2 = base[1:4]
+    v_other = base[0:3]
+    out1 = compute(v1)
+    assert compute(v2) is out1
+    assert calls["n"] == 1
+    # Different storage offset misses cleanly.
+    out_other = compute(v_other)
+    assert out_other is not out1
+    assert calls["n"] == 2
+    # In-place mutation of base invalidates views via shared version counter.
+    base[2] = 9
+    assert compute(v2) is not out1
+    assert calls["n"] == 3
+
+    # Returning a distinct view aliasing input storage must not pin storage past GC.
+    storage_ref = weakref.ref(base.untyped_storage())
+    returning_view(v1)
+    del out1, out_other, v1, v2, v_other, base
+    gc.collect()
+    assert storage_ref() is None
+
+    # FakeTensor inputs must bypass weak_tensor_cache completely (even outside torch.compile).
+    prev_calls = calls["n"]
+    with FakeTensorMode():
+        ft = torch.tensor([0, 6, 16], dtype=torch.int32)
+        compute(ft)
+        compute(ft)
+    assert calls["n"] == prev_calls + 2
+
+    # FLA_TENSOR_CACHE_SIZE <= 0 disables weak_tensor_cache.
+    t = torch.tensor([0, 8], dtype=torch.int32)
+    out_enabled = compute(t)
+    assert compute(t) is out_enabled
+    monkeypatch.setattr(utils, "FLA_TENSOR_CACHE_SIZE", 0)
+    assert compute(t) is not out_enabled
+
+    # Token-level helpers remain bounded by tensor_cache (FLA_TENSOR_CACHE_SIZE).
+    monkeypatch.setattr(utils, "FLA_TENSOR_CACHE_SIZE", 4)
+    for helper in (
+        index_mod.prepare_position_ids,
+        index_mod.prepare_sequence_ids,
+        index_mod.prepare_token_indices,
+    ):
+        cell_deques = [
+            cell.cell_contents
+            for cell in (helper.__closure__ or ())
+            if hasattr(cell.cell_contents, "maxlen")
+        ]
+        assert len(cell_deques) == 1 and cell_deques[0].maxlen == utils.FLA_TENSOR_CACHE_SIZE

@@ -2075,7 +2075,7 @@ def _chunk_cyfa_bwd_op(
             dbeta.to(beta),
             dreadout_table,
             dq_norm_weight,
-            dk_norm_weight,
+            dk_norm_weight.clone(),
             dhk0 if dhk0 is not None else empty_dummy(q_saved, dtype=torch.float32),
             dhv0 if dhv0 is not None else empty_dummy(q_saved, dtype=torch.float32),
             dlambda0 if dlambda0 is not None else empty_dummy(q_saved, dtype=torch.float32),

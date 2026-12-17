@@ -103,6 +103,7 @@ def _causal_conv1d_cp_bwd_op(
             cu_seqlens=cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
             layout_fallback=layout_fallback,
         )
         return (

@@ -516,7 +516,13 @@ def _fused_recurrent_slstm_bwd_op(
             dh0_out = empty_dummy(dy, torch.float32)
             dc0_out = empty_dummy(dy, torch.float32)
             dn0_out = empty_dummy(dy, torch.float32)
-        return dgs.to(dy.dtype), d_recurrent_weight.to(recurrent_weight), dh0_out, dc0_out, dn0_out
+        return (
+            dgs.to(dy.dtype),
+            d_recurrent_weight.to(recurrent_weight).contiguous(),
+            dh0_out,
+            dc0_out,
+            dn0_out,
+        )
 
 
 @_fused_recurrent_slstm_bwd_op.register_fake

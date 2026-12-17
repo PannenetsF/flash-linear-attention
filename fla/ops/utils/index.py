@@ -42,12 +42,12 @@ def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
     return torch.diff(cu_seqlens)
 
 
-@weak_tensor_cache
+@tensor_cache
 def prepare_lens_from_mask(mask: torch.BoolTensor) -> torch.LongTensor:
     return mask.sum(dim=-1, dtype=torch.int32)
 
 
-@weak_tensor_cache
+@tensor_cache
 def prepare_cu_seqlens_from_lens(
     lens: torch.LongTensor,
     dtype: torch.dtype | None = torch.int32,
@@ -55,7 +55,7 @@ def prepare_cu_seqlens_from_lens(
     return F.pad(lens.cumsum(dim=0, dtype=dtype), (1, 0))
 
 
-@weak_tensor_cache
+@tensor_cache
 def prepare_cu_seqlens_from_mask(
     mask: torch.BoolTensor,
     dtype: torch.dtype | None = torch.int32,
@@ -134,21 +134,21 @@ def _segmented_arange(counts: torch.LongTensor) -> tuple[torch.LongTensor, torch
     return seg_id, intra_idx
 
 
-@weak_tensor_cache
+@tensor_cache
 def prepare_position_ids(cu_seqlens: torch.LongTensor, cu_seqlens_cpu: torch.LongTensor | None = None) -> torch.LongTensor:
     src = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens
     _, position_ids = _segmented_arange(prepare_lens(src))
     return position_ids.to(cu_seqlens)
 
 
-@weak_tensor_cache
+@tensor_cache
 def prepare_sequence_ids(cu_seqlens: torch.LongTensor, cu_seqlens_cpu: torch.LongTensor | None = None) -> torch.LongTensor:
     # Empty segments have no position-0 token, so deriving ids from positions shifts them.
     src = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens
     return _segmented_arange(prepare_lens(src))[0].to(cu_seqlens)
 
 
-@weak_tensor_cache
+@tensor_cache
 def prepare_token_indices(cu_seqlens: torch.LongTensor, cu_seqlens_cpu: torch.LongTensor | None = None) -> torch.LongTensor:
     position_ids = prepare_position_ids(cu_seqlens, cu_seqlens_cpu)
     return torch.stack([prepare_sequence_ids(cu_seqlens, cu_seqlens_cpu), position_ids], 1).to(cu_seqlens)
