@@ -3049,22 +3049,25 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
     custom_op_mod._BWD_CU_CACHE.clear()
     custom_op_mod._BWD_RECENT_CACHE.clear()
     custom_op_mod._BWD_LIVE_OWNERS.clear()
+    custom_op_mod._OP_CACHE_STORE.clear()
+    custom_op_mod._OP_CACHE_PAYLOAD_LRU.clear()
     for step in range(3):
         q_t, k_t, v_t, g_t, b_t = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta)]
         counts["fwd"] = 0
         counts["bwd"] = 0
         counts["phase"] = "fwd"
         out = compiled(q_t, k_t, v_t, g_t, b_t, cu)
-        assert len(custom_op_mod._BWD_LIVE_OWNERS) == 1
-        assert len(custom_op_mod._BWD_CU_CACHE) == 1
+        assert len(custom_op_mod._OP_CACHE_PAYLOAD_LRU) == 1
+        assert len(custom_op_mod._BWD_CU_CACHE) == 0
         counts["phase"] = "bwd"
         out.sum().backward()
-        expected_fwd = 1 if step == 0 else 0
-        assert counts["fwd"] == expected_fwd, (
-            f"Expected {expected_fwd} device-only fwd build(s) on step {step} ({op_kind}), got {counts['fwd']}"
+        assert counts["fwd"] == 1, (
+            f"Expected 1 device-only fwd build on step {step} ({op_kind}), got {counts['fwd']}"
         )
         assert counts["bwd"] == 0, f"Expected 0 device-only bwd rebuilds ({op_kind}), got {counts['bwd']}"
-        # Completed training graph retires immediately from live backward cache.
+        # Completed training graph retires immediately from live token cache.
+        assert len(custom_op_mod._OP_CACHE_PAYLOAD_LRU) == 0
+        assert len(custom_op_mod._OP_CACHE_STORE) == 0
         assert len(custom_op_mod._BWD_LIVE_OWNERS) == 0
         assert len(custom_op_mod._BWD_CU_CACHE) == 0
     fin_count = sum(1 for info in weakref.finalize._registry.values() if info.weakref() is cu)
@@ -3104,7 +3107,7 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
             fullgraph=True,
         )
         custom_op_mod._BWD_RECENT_CACHE.clear()
-        for step_idx, retain in enumerate((False, True, False)):
+        for retain in (False, True, False):
             x_t = torch.randn(1, 96, 16, requires_grad=True)
             counts["fwd"] = 0
             counts["bwd"] = 0
@@ -3113,7 +3116,7 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
             counts["phase"] = "bwd"
             y_t.sum().backward(retain_graph=retain)
             assert x_t.grad is not None
-            assert counts["fwd"] == (1 if step_idx == 0 else 0)
+            assert counts["fwd"] == 1
             assert counts["bwd"] == 0
 
     del cu
@@ -4685,6 +4688,7 @@ def test_cse_and_checkpoint_remat_retire_live_metadata(monkeypatch, backend: str
             cop._CPU_TENSOR_LAST_CDATA, cop._WATCH_CPU_OWNERS,
             cop._BWD_CU_CACHE, cop._BWD_RECENT_CACHE, cop._BWD_LIVE_OWNERS,
             cop._BWD_TENSOR_LAST_CDATA, cop._WATCH_BWD_OWNERS,
+            cop._OP_CACHE_STORE, cop._OP_CACHE_PAYLOAD_LRU,
         ):
             c.clear()
 
@@ -4705,9 +4709,9 @@ def test_cse_and_checkpoint_remat_retire_live_metadata(monkeypatch, backend: str
             x = torch.randn(1, 16, 4, requires_grad=True)
             y = torch.randn(1, 16, 4, requires_grad=True)
             out = cse_fn(x, y, cu)
-            assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._BWD_CU_CACHE)) == 1
+            assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._OP_CACHE_PAYLOAD_LRU)) == 1
             out.sum().backward()
-            assert len(cop._CPU_VARLEN_LIVE) == 0 and len(cop._BWD_CU_CACHE) == 0
+            assert len(cop._CPU_VARLEN_LIVE) == 0 and len(cop._OP_CACHE_PAYLOAD_LRU) == 0 and len(cop._BWD_CU_CACHE) == 0
         assert len(cop._CPU_VARLEN_CACHE) <= 4 and len(cop._BWD_RECENT_CACHE) <= 4
 
         # 2) Activation checkpointing: rematerialized fwd + bwd incur 0 rebuilds and 0 live retention.
@@ -4726,11 +4730,11 @@ def test_cse_and_checkpoint_remat_retire_live_metadata(monkeypatch, backend: str
         for cu in cus:
             x = torch.randn(1, 16, 4, requires_grad=True)
             out = ckpt_fn(x, cu)
-            assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._BWD_CU_CACHE)) == 1
+            assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._OP_CACHE_PAYLOAD_LRU)) == 1
             after_fwd = rebuilds[0]
             out.sum().backward()
             assert rebuilds[0] == after_fwd, (mode, backend, "remat/bwd rebuilt!")
-            assert len(cop._CPU_VARLEN_LIVE) == 0 and len(cop._BWD_CU_CACHE) == 0
+            assert len(cop._CPU_VARLEN_LIVE) == 0 and len(cop._OP_CACHE_PAYLOAD_LRU) == 0 and len(cop._BWD_CU_CACHE) == 0
         assert len(cop._CPU_VARLEN_CACHE) <= 4 and len(cop._BWD_RECENT_CACHE) <= 4
 
 
@@ -4789,14 +4793,14 @@ def test_graph_scoped_leases_prevent_premature_retirement(monkeypatch, backend: 
         yb = single_fn(torch.randn(1, 16, 4, requires_grad=True), cu_shared)
         ya.sum().backward(retain_graph=True)
         ya.sum().backward(retain_graph=False)
-        assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._BWD_CU_CACHE)) == 1
+        assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._OP_CACHE_PAYLOAD_LRU)) == 1
         for i in range(7):
             cu_u = torch.tensor([0, 1 + i, 16], dtype=torch.long)
             single_fn(torch.randn(1, 16, 4, requires_grad=True), cu_u).sum().backward()
         before_b = rebuilds[0]
         yb.sum().backward()
         assert rebuilds[0] == before_b, (mode, backend, "retain_graph prematurely retired Graph B")
-        assert len(cop._CPU_VARLEN_LIVE) == 0 and len(cop._BWD_CU_CACHE) == 0
+        assert len(cop._CPU_VARLEN_LIVE) == 0 and len(cop._OP_CACHE_PAYLOAD_LRU) == 0 and len(cop._BWD_CU_CACHE) == 0
 
         # 2) Graph A has forward CSE (1 fwd, 2 bwds), then 7 unrelated steps -> Graph B hits with 0 rebuilds.
         torch._dynamo.reset()
@@ -4816,7 +4820,7 @@ def test_graph_scoped_leases_prevent_premature_retirement(monkeypatch, backend: 
         before_b = rebuilds[0]
         yb.sum().backward()
         assert rebuilds[0] == before_b, (mode, backend, "fwd-CSE prematurely retired Graph B")
-        assert len(cop._CPU_VARLEN_LIVE) == 0 and len(cop._BWD_CU_CACHE) == 0
+        assert len(cop._CPU_VARLEN_LIVE) == 0 and len(cop._OP_CACHE_PAYLOAD_LRU) == 0 and len(cop._BWD_CU_CACHE) == 0
 
     # 3) Dropped graph, view/multi-output partial diff, `autograd.grad`, and pure in-place mutation.
     monkeypatch.setattr(cop, "_CPU_SNAPSHOT_MAX_NUMEL", 65536)
@@ -4989,6 +4993,7 @@ def test_token_scoped_leases_mixed_outputs_compiled_autograd_nested_grad_and_ret
             cop._BWD_TENSOR_LAST_CDATA,
             cop._WATCH_BWD_OWNERS,
             cop._OP_CACHE_STORE,
+            cop._OP_CACHE_PAYLOAD_LRU,
         ):
             c.clear()
 
@@ -5000,6 +5005,11 @@ def test_token_scoped_leases_mixed_outputs_compiled_autograd_nested_grad_and_ret
         torch._dynamo.reset()
         _clear_all()
         upstream = torch.compile(lambda t: t.cos(), backend=backend, fullgraph=True)
+        compiled_pressure = torch.compile(
+            lambda x, c: ts_ops.token_shift(x, cu_seqlens=c),
+            backend=backend,
+            fullgraph=True,
+        )
 
         @torch.compile(backend=backend, fullgraph=True)
         def mixed_block(first, second, cu):
@@ -5016,21 +5026,28 @@ def test_token_scoped_leases_mixed_outputs_compiled_autograd_nested_grad_and_ret
         assert len(cop._CPU_VARLEN_LIVE) == 0
         assert len(cop._BWD_CU_CACHE) == 0
         assert len(cop._OP_CACHE_STORE) == 0
+        assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0
 
-        # Running `first`'s backward must not retire `out`'s lease.
+        # Running `first`'s backward must not retire `out`'s lease even after compiled LRU eviction.
         _clear_all()
         rebuilds[0] = 0
         first = upstream(torch.randn(1, 16, 4, requires_grad=True))
         sec = torch.randn(1, 16, 4, requires_grad=True)
         fv, _ot, ov = mixed_block(first, sec, cu)
         assert rebuilds[0] == 1
+        target_cpu_key = next(iter(cop._CPU_VARLEN_CACHE)) if mode == "cpu" else None
         fv.sum().backward()
-        for k in range(7):
+        for split in (1, 2, 3, 4, 5, 7, 8):
             with torch.no_grad():
-                ts_ops.token_shift(
+                compiled_pressure(
                     torch.randn(1, 16, 4),
-                    cu_seqlens=torch.tensor([0, 1 + k, 16], dtype=torch.long),
+                    torch.tensor([0, split, 16], dtype=torch.long),
                 )
+        if mode == "cpu":
+            assert target_cpu_key not in cop._CPU_VARLEN_CACHE
+            assert target_cpu_key in cop._CPU_VARLEN_LIVE
+        else:
+            assert len(cop._OP_CACHE_PAYLOAD_LRU) == 1
         before_bwd = rebuilds[0]
         ov.sum().backward()
         assert rebuilds[0] == before_bwd, (mode, backend, "upstream backward retired downstream lease")
@@ -5038,6 +5055,7 @@ def test_token_scoped_leases_mixed_outputs_compiled_autograd_nested_grad_and_ret
         assert len(cop._CPU_VARLEN_LIVE) == 0
         assert len(cop._BWD_CU_CACHE) == 0
         assert len(cop._OP_CACHE_STORE) == 0
+        assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0
 
         # 2) Fullgraph Compiled Autograd.
         torch._dynamo.reset()
@@ -5056,11 +5074,17 @@ def test_token_scoped_leases_mixed_outputs_compiled_autograd_nested_grad_and_ret
         assert len(cop._CPU_VARLEN_LIVE) == 0
         assert len(cop._BWD_CU_CACHE) == 0
         assert len(cop._OP_CACHE_STORE) == 0
+        assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0
 
-        # 3) Nested `no_grad()` -> `enable_grad()`.
+        # 3) Nested `no_grad()` -> `enable_grad()` with real compiled LRU eviction pressure.
         torch._dynamo.reset()
         _clear_all()
         rebuilds[0] = 0
+        compiled_pressure = torch.compile(
+            lambda x, c: ts_ops.token_shift(x, cu_seqlens=c),
+            backend=backend,
+            fullgraph=True,
+        )
 
         @torch.compile(backend=backend, fullgraph=True)
         def nested_enable_grad(x, c):
@@ -5071,13 +5095,19 @@ def test_token_scoped_leases_mixed_outputs_compiled_autograd_nested_grad_and_ret
             x_ng = torch.randn(1, 16, 4, requires_grad=True)
             y_ng = nested_enable_grad(x_ng, cu)
         assert y_ng.requires_grad
-        assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._BWD_CU_CACHE)) == 1
-        for k in range(7):
+        assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._OP_CACHE_PAYLOAD_LRU)) == 1
+        target_cpu_key = next(iter(cop._CPU_VARLEN_CACHE)) if mode == "cpu" else None
+        for split in (1, 2, 3, 4, 5, 7, 8):
             with torch.no_grad():
-                ts_ops.token_shift(
+                compiled_pressure(
                     torch.randn(1, 16, 4),
-                    cu_seqlens=torch.tensor([0, 1 + k, 16], dtype=torch.long),
+                    torch.tensor([0, split, 16], dtype=torch.long),
                 )
+        if mode == "cpu":
+            assert target_cpu_key not in cop._CPU_VARLEN_CACHE
+            assert target_cpu_key in cop._CPU_VARLEN_LIVE
+        else:
+            assert len(cop._OP_CACHE_PAYLOAD_LRU) == 1
         before_ng = rebuilds[0]
         y_ng.sum().backward()
         assert rebuilds[0] == before_ng, (mode, backend, "nested enable_grad rebuilt metadata")
@@ -5085,6 +5115,7 @@ def test_token_scoped_leases_mixed_outputs_compiled_autograd_nested_grad_and_ret
         assert len(cop._CPU_VARLEN_LIVE) == 0
         assert len(cop._BWD_CU_CACHE) == 0
         assert len(cop._OP_CACHE_STORE) == 0
+        assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0
 
         # 4) `retain_graph=False` -> `retain_graph=True` -> `retain_graph=False` with `dynamic=True`.
         torch._dynamo.reset()
@@ -5100,9 +5131,216 @@ def test_token_scoped_leases_mixed_outputs_compiled_autograd_nested_grad_and_ret
         cu_dyn = torch.tensor([0, 7, 20], dtype=torch.long)
         y_dyn = dyn_ts(torch.randn(1, 20, 4, requires_grad=True), cu_dyn)
         y_dyn.sum().backward(retain_graph=True)
-        assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._BWD_CU_CACHE)) == 1
+        assert (len(cop._CPU_VARLEN_LIVE) if mode == "cpu" else len(cop._OP_CACHE_PAYLOAD_LRU)) == 1
         y_dyn.sum().backward(retain_graph=False)
         gc.collect()
         assert len(cop._CPU_VARLEN_LIVE) == 0
         assert len(cop._BWD_CU_CACHE) == 0
         assert len(cop._OP_CACHE_STORE) == 0
+        assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_mutated_backing_storage_set_never_reuses_stale_varlen_indices(monkeypatch, backend: str):
+    """[Round 17 P1] Mutating a shared backing storage in place and re-wrapping
+    via `torch.empty(0).set_(backing)` (same `storage._cdata` and reset `_version == 1`)
+    must never inherit stale `chunk_indices` from a previous completed iteration."""
+    import fla.modules.token_shift.ops as ts_ops
+    import fla.ops.utils.index as index_mod
+
+    seen: list[tuple[str, list[list[int]]]] = []
+
+    def spy_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        ci = index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        seen.append(("fwd", ci.tolist()))
+        return x * float(len(ci)), None
+
+    def spy_ts_bwd(dy, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        ci = index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        seen.append(("bwd", ci.tolist()))
+        return dy * float(len(ci)), None
+
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", spy_ts_fwd)
+    monkeypatch.setattr(ts_ops, "token_shift_bwd", spy_ts_bwd)
+
+    torch._dynamo.reset()
+    run = torch.compile(lambda x, c: ts_ops.token_shift(x, cu_seqlens=c), backend=backend, fullgraph=True)
+
+    backing = torch.full((65537,), 128, dtype=torch.int64)
+    backing[0] = 0
+    expected = {64: [[0, 0], [1, 0]], 65: [[0, 0], [0, 1], [1, 0]]}
+    for split in (64, 65, 64):
+        backing[1] = split
+        cu = torch.empty(0, dtype=torch.int64).set_(backing)
+        x = torch.randn(1, 128, 4, requires_grad=True)
+        y = run(x, cu)
+        y.sum().backward()
+        assert seen[-2] == ("fwd", expected[split]), (backend, split, seen[-2])
+        assert seen[-1] == ("bwd", expected[split]), (backend, split, seen[-1])
+        assert torch.allclose(y, x * float(len(expected[split])))
+        assert torch.allclose(x.grad, torch.full_like(x, float(len(expected[split]))))
+
+
+def test_token_payload_global_cap_and_cpu_snapshot_deduplication(monkeypatch):
+    """[Round 17 P2-1 & P2-2]
+    1. Simultaneously in-flight oversized graphs must obey `_varlen_live_limit`
+       across `_OP_CACHE_PAYLOAD_LRU` (evicting oldest cached metadata tensors
+       while allowing evicted graphs to rebuild safely in backward).
+    2. Many separately compiled blocks sharing the same CPU `cu_seqlens` must
+       deduplicate to a single canonical `bytes` snapshot across all token
+       leases, `_CPU_VARLEN_LIVE`, and `_CPU_VARLEN_CACHE`."""
+    import gc
+
+    import fla.modules.token_shift.ops as ts_ops
+    import fla.ops.utils.index as index_mod
+    import fla.utils.custom_op as cop
+
+    def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return x * 2.0, None
+
+    def fake_ts_bwd(dy, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return dy * 2.0, None
+
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+    monkeypatch.setattr(ts_ops, "token_shift_bwd", fake_ts_bwd)
+
+    # 1) Global payload cap across 1,280 in-flight oversized graphs.
+    torch._dynamo.reset()
+    cop._OP_CACHE_STORE.clear()
+    cop._OP_CACHE_PAYLOAD_LRU.clear()
+    live_limit = cop._varlen_live_limit(cop._tensor_cache_max_size())
+    run = torch.compile(lambda x, c: ts_ops.token_shift(x, cu_seqlens=c), backend="aot_eager", fullgraph=True)
+
+    outs = []
+    cus = []
+    for _ in range(live_limit + 256):
+        cu_i = torch.full((65537,), 128, dtype=torch.int64)
+        cu_i[0] = 0
+        cu_i[1] = 64
+        x_i = torch.randn(1, 128, 4, requires_grad=True)
+        outs.append(run(x_i, cu_i))
+        cus.append(cu_i)
+
+    non_empty_tokens = sum(1 for entry in cop._OP_CACHE_STORE.values() if entry[1])
+    assert len(cop._OP_CACHE_PAYLOAD_LRU) == live_limit
+    assert non_empty_tokens == live_limit
+    # Evicted early graph still completes backward cleanly via safe recompute.
+    outs[0].sum().backward()
+    outs.clear()
+    cus.clear()
+    gc.collect()
+    assert len(cop._OP_CACHE_STORE) == 0
+    assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0
+
+    # 2) 64 separately compiled blocks sharing a 65,536-elem CPU `cu_seqlens` hold 1 bytes snapshot.
+    cop._CPU_VARLEN_CACHE.clear()
+    cop._CPU_VARLEN_LIVE.clear()
+    cop._OP_CACHE_STORE.clear()
+    cu64 = torch.full((65536,), 128, dtype=torch.long)
+    cu64[0] = 0
+    cu64[1] = 64
+    h = torch.randn(1, 128, 4, requires_grad=True)
+    for _ in range(64):
+        h = run(h, cu64)
+    snap_ids = set()
+    for entry in cop._OP_CACHE_STORE.values():
+        lease = entry[3]
+        if lease is not None:
+            for kind, k in lease.entries:
+                if kind == "cpu":
+                    snap_ids.add(id(k[4]))
+    for k in cop._CPU_VARLEN_LIVE:
+        snap_ids.add(id(k[4]))
+    for k in cop._CPU_VARLEN_CACHE:
+        snap_ids.add(id(k[4]))
+    assert len(cop._OP_CACHE_STORE) == 64
+    assert len(snap_ids) == 1, f"Expected 1 canonical snapshot across 64 leases, got {len(snap_ids)}"
+    h.sum().backward()
+    del h
+    gc.collect()
+    assert len(cop._CPU_VARLEN_LIVE) == 0
+    assert len(cop._OP_CACHE_STORE) == 0
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_saved_tensors_hooks_detach_save_on_cpu_and_clone(monkeypatch, backend: str):
+    """[Round 17 P2-3] Storage-preserving `saved_tensors_hooks` (`pack=detach`
+    and `save_on_cpu()`) must preserve token leases across compiled LRU pressure
+    with 0 backward rebuilds and synchronous post-backward cleanup; storage-
+    replacing `pack=clone` must release immediately on pack (0 leaks) and
+    complete backward safely."""
+    import gc
+
+    import fla.modules.token_shift.ops as ts_ops
+    import fla.ops.utils.index as index_mod
+    import fla.utils.custom_op as cop
+
+    rebuilds = [0]
+    orig_seg = index_mod._segmented_arange
+
+    def counted_seg(*args, **kwargs):
+        rebuilds[0] += 1
+        return orig_seg(*args, **kwargs)
+
+    def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return x * 2.0, None
+
+    def fake_ts_bwd(dy, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return dy * 2.0, None
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counted_seg)
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+    monkeypatch.setattr(ts_ops, "token_shift_bwd", fake_ts_bwd)
+
+    torch._dynamo.reset()
+    run = torch.compile(lambda x, c: ts_ops.token_shift(x, cu_seqlens=c), backend=backend, fullgraph=True)
+
+    for cu_mode, cu_h in (
+        ("cpu", torch.tensor([0, 64, 128], dtype=torch.long)),
+        ("oversized", torch.cat([torch.tensor([0, 64], dtype=torch.long), torch.full((65535,), 128, dtype=torch.long)])),
+    ):
+        for hook_name, hook_ctx in (
+            ("detach", lambda: torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach(), lambda t: t)),
+            ("save_on_cpu", lambda: torch.autograd.graph.save_on_cpu()),
+        ):
+            cop._CPU_VARLEN_CACHE.clear()
+            cop._CPU_VARLEN_LIVE.clear()
+            cop._OP_CACHE_STORE.clear()
+            cop._OP_CACHE_PAYLOAD_LRU.clear()
+            rebuilds[0] = 0
+            x_h = torch.randn(1, 128, 4, requires_grad=True)
+            with hook_ctx():
+                y_h = run(x_h, cu_h)
+            assert rebuilds[0] == 1
+            target_cpu_key = next(iter(cop._CPU_VARLEN_CACHE)) if cu_mode == "cpu" else None
+            for k in range(7):
+                with torch.no_grad():
+                    run(torch.randn(1, 128, 4), torch.tensor([0, 1 + k, 128], dtype=torch.long))
+            if cu_mode == "cpu":
+                assert target_cpu_key not in cop._CPU_VARLEN_CACHE
+                assert target_cpu_key in cop._CPU_VARLEN_LIVE
+            before_bwd = rebuilds[0]
+            y_h.sum().backward()
+            assert rebuilds[0] == before_bwd, (backend, cu_mode, hook_name, "rebuilt metadata in backward")
+            assert len(cop._CPU_VARLEN_LIVE) == 0
+            assert len(cop._OP_CACHE_STORE) == 0
+            assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0
+
+        # Storage-replacing `clone()` hook releases immediately on pack (0 leaks) and safely finishes bwd.
+        x_c = torch.randn(1, 128, 4, requires_grad=True)
+        with torch.autograd.graph.saved_tensors_hooks(lambda t: t.clone(), lambda t: t):
+            y_c = run(x_c, cu_h)
+        y_c.sum().backward()
+        assert x_c.grad is not None
+        gc.collect()
+        assert len(cop._CPU_VARLEN_LIVE) == 0
+        assert len(cop._OP_CACHE_STORE) == 0
+        assert len(cop._OP_CACHE_PAYLOAD_LRU) == 0

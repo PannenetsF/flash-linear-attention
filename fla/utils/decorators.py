@@ -312,13 +312,16 @@ def tensor_cache(
     immediately upon backward completion so completed training iterations stay bounded to
     ``FLA_TENSOR_CACHE_SIZE``, while forward-only inference (``save_for_bwd=False``, ``no_grad``,
     ``inference_mode``) stays strictly bounded by ``FLA_TENSOR_CACHE_SIZE`` with zero live-storage retention.
-    For device-only or oversized ``cu_seqlens``, forward layers within one compiled graph share
-    an SSA-scoped ``meta_token`` cache (fail-closed when stream identity is unknown), and in-flight training
-    forwards publish and merge heterogeneous schedules into the backward-only ``_BWD_CU_CACHE`` (globally
-    bounded to ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)`` entries and retiring completed entries into a
-    ``FLA_TENSOR_CACHE_SIZE`` recent LRU; exceeding that many simultaneously in-flight entries evicts the
-    oldest entry and may rebuild metadata in backward, which on device-only inputs can incur a host
-    synchronization unless ``cu_seqlens_cpu`` or precomputed ``chunk_indices`` is passed).
+    For device-only or oversized ``cu_seqlens``, each compiled graph's metadata is
+    strictly scoped to its saved 1-byte host ``meta_token`` (merged across stacked
+    layers via FX CSE and preserved across checkpoint rematerialization and
+    backward, with non-empty token payloads globally capped in
+    ``_OP_CACHE_PAYLOAD_LRU`` to ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)``;
+    direct non-token callers fall back to ``_BWD_CU_CACHE`` with the same global
+    cap; exceeding that many simultaneously in-flight graphs evicts the oldest
+    payload and safely rebuilds metadata in backward, which on device-only inputs
+    can incur a host synchronization unless ``cu_seqlens_cpu`` or precomputed
+    ``chunk_indices`` is passed).
 
     Calls with inference tensor inputs bypass the cache because those tensors have no mutation counter.
     Dynamic metadata in captured graphs must use graph-compatible preparation, such as ``prepare_chunk_indices_static``.
