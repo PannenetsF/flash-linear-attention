@@ -342,6 +342,7 @@ def _launch_fused_recurrent_precond_kda_fwd(
     else:
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
+    out_buf = out if out.is_contiguous() else out.contiguous()
     NK = triton.cdiv(K, BK)
     grid = (triton.cdiv(V, BV) * NK * N * HV,)
     fused_recurrent_precond_kda_fwd_kernel[grid](
@@ -354,7 +355,7 @@ def _launch_fused_recurrent_precond_kda_fwd(
         beta=beta,
         A_log=A_log,
         dt_bias=dt_bias,
-        o=out,
+        o=out_buf,
         h0=initial_state,
         ht=final_state,
         a0=initial_A_state,
@@ -387,6 +388,8 @@ def _launch_fused_recurrent_precond_kda_fwd(
         num_warps=4,
         num_stages=2,
     )
+    if out_buf is not out:
+        out.copy_(out_buf)
 
 
 @torch.library.custom_op("fla::fused_recurrent_precond_kda_fwd", mutates_args=())
@@ -451,7 +454,7 @@ def _fused_recurrent_precond_kda_fwd_op(
         B, _, _, K = k.shape
         HV, V = v.shape[2], v.shape[3]
         N = B if cu_seqlens is None else len(cu_seqlens) - 1
-        out = torch.zeros_like(v)
+        out = torch.zeros_like(v, memory_format=torch.contiguous_format)
         if output_final_state:
             if transpose_state_layout:
                 final_state = q.new_empty(N, HV, V, K, dtype=torch.float32)
@@ -733,7 +736,7 @@ def fused_recurrent_precond_kda_fwd(
         HV, V = v.shape[2], v.shape[3]
         N = B if cu_seqlens is None else len(cu_seqlens) - 1
         if out is None:
-            out = torch.zeros_like(v)
+            out = torch.zeros_like(v, memory_format=torch.contiguous_format)
         else:
             assert out.shape == v.shape
         if inplace_final_state:
@@ -813,7 +816,7 @@ def fused_recurrent_precond_kda_fwd(
     HV, V = v.shape[2], v.shape[3]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     if out is None:
-        out = torch.zeros_like(v)
+        out = torch.zeros_like(v, memory_format=torch.contiguous_format)
     else:
         assert out.shape == v.shape
     if inplace_final_state:

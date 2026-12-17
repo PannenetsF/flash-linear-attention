@@ -5,8 +5,6 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-import sys
-import weakref
 from collections.abc import Sequence
 
 import torch
@@ -16,7 +14,7 @@ from fla.ops.cp import FLACPContext
 from fla.ops.gated_delta_product.chunk_bwd import chunk_gated_delta_product_bwd
 from fla.ops.gated_delta_product.chunk_fwd import chunk_gated_delta_product_fwd
 from fla.ops.utils.index import prepare_chunk_indices
-from fla.utils import FLA_DISABLE_TENSOR_CACHE, autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, weak_tensor_cache
 from fla.utils.custom_op import (
     call_contiguous_op,
     cp_h0_batch_size,
@@ -28,71 +26,20 @@ from fla.utils.custom_op import (
     unpack_cp_context,
 )
 
-# Weakref-backed cache keyed by id(cu_seqlens) so an arbitrary number of in-flight
-# microbatches retain their scaled dp chunk_indices between forward and backward
-# without eviction, while automatically freeing entries once cu_seqlens is GC'd.
-_DP_CHUNK_INDICES_CACHE: dict[
-    int,
-    dict[tuple[int, int], tuple[weakref.ReferenceType, int, weakref.ReferenceType | None, int | None, torch.LongTensor]],
-] = {}
 
-
+@weak_tensor_cache
 def _prepare_dp_chunk_indices(
     cu_seqlens: torch.LongTensor,
     num_householder: int,
     chunk_size: int = 64,
     cu_seqlens_cpu: torch.LongTensor | None = None,
 ) -> torch.LongTensor:
-    utils_module = sys.modules.get('fla.utils')
-    cache_disabled = getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE)
-    can_cache = (
-        not cache_disabled
-        and not cu_seqlens.is_inference()
-        and (cu_seqlens_cpu is None or not cu_seqlens_cpu.is_inference())
-    )
-    cu_id = id(cu_seqlens)
-    subkey = (num_householder, chunk_size)
-    if can_cache:
-        bucket = _DP_CHUNK_INDICES_CACHE.get(cu_id)
-        if bucket is not None:
-            entry = bucket.get(subkey)
-            if entry is not None:
-                cu_ref, cu_ver, cpu_ref, cpu_ver, cached = entry
-                if (
-                    cu_ref() is cu_seqlens
-                    and cu_ver == cu_seqlens._version
-                    and (
-                        (cu_seqlens_cpu is None and cpu_ref is None)
-                        or (
-                            cu_seqlens_cpu is not None
-                            and cpu_ref is not None
-                            and cpu_ref() is cu_seqlens_cpu
-                            and cpu_ver == cu_seqlens_cpu._version
-                        )
-                    )
-                ):
-                    return cached
-
     cu_seqlens_cpu_dp = cu_seqlens_cpu * num_householder if cu_seqlens_cpu is not None else None
-    result = prepare_chunk_indices(
+    return prepare_chunk_indices(
         cu_seqlens=cu_seqlens * num_householder,
         chunk_size=chunk_size,
         cu_seqlens_cpu=cu_seqlens_cpu_dp,
     )
-    if can_cache:
-        bucket = _DP_CHUNK_INDICES_CACHE.get(cu_id)
-        if bucket is None:
-            bucket = {}
-            _DP_CHUNK_INDICES_CACHE[cu_id] = bucket
-            weakref.finalize(cu_seqlens, _DP_CHUNK_INDICES_CACHE.pop, cu_id, None)
-        bucket[subkey] = (
-            weakref.ref(cu_seqlens),
-            cu_seqlens._version,
-            weakref.ref(cu_seqlens_cpu) if cu_seqlens_cpu is not None else None,
-            cu_seqlens_cpu._version if cu_seqlens_cpu is not None else None,
-            result,
-        )
-    return result
 
 
 class ChunkGatedDeltaProductFunction(torch.autograd.Function):

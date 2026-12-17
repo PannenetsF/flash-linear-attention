@@ -144,7 +144,7 @@ def _causal_conv1d_cp_setup_context(ctx, inputs, output):
 def _causal_conv1d_cp_backward(ctx, dy):
     x, weight, bias, residual, initial_state, cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
     if dy is None:
-        dy = torch.zeros_like(x)
+        dy = torch.zeros_like(x, memory_format=torch.contiguous_format)
     dx, dw, db, dh0 = _causal_conv1d_cp_bwd_op(
         x, dy, weight, bias, residual, initial_state, ctx.activation,
         cu_seqlens, cu_seqlens_cpu, chunk_indices, ctx.chunk_size,

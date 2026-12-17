@@ -14,6 +14,7 @@ from fla.utils.decorators import (
     input_guard,
     require_version,
     tensor_cache,
+    weak_tensor_cache,
 )
 from fla.utils.env import (
     FLA_CACHE_RESULTS,

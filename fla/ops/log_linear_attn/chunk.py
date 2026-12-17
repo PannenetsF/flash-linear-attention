@@ -17,7 +17,14 @@ from einops import reduce
 
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.op import exp, unflatten_program_id
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard, maxnreg_kwargs
+from fla.utils import (
+    autocast_custom_bwd,
+    autocast_custom_fwd,
+    autotune_cache_kwargs,
+    input_guard,
+    maxnreg_kwargs,
+    weak_tensor_cache,
+)
 from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 BLOCK_K = 64
@@ -1143,6 +1150,11 @@ def _log_linear_num_levels(seq_len: int, chunk_size: int = 64) -> int:
     return max_level + 2
 
 
+@weak_tensor_cache
+def _prepare_max_sequence_length(cu_seqlens: torch.Tensor) -> int:
+    return int(torch.diff(cu_seqlens).max().item())
+
+
 class ChunkLogLinearAttentionFunction(torch.autograd.Function):
 
     @staticmethod
@@ -1192,10 +1204,10 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         else:
             if len(cu_seqlens) <= 1:
                 raise ValueError("cu_seqlens must contain at least two entries")
-            sequence_lengths = torch.diff(cu_seqlens)
             if offsets is not None:
-                sequence_lengths = sequence_lengths + offsets
-            actual_max_seq_len = sequence_lengths.max().item()
+                actual_max_seq_len = (torch.diff(cu_seqlens) + offsets).max().item()
+            else:
+                actual_max_seq_len = _prepare_max_sequence_length(cu_seqlens)
             B = len(cu_seqlens) - 1
         if max_sequence_length is not None:
             if max_sequence_length <= 0:
@@ -1618,10 +1630,10 @@ def _chunk_log_linear_attn_fwd_op(
         else:
             if len(cu_seqlens) <= 1:
                 raise ValueError("cu_seqlens must contain at least two entries")
-            sequence_lengths = torch.diff(cu_seqlens)
             if offsets is not None:
-                sequence_lengths = sequence_lengths + offsets
-            actual_max_seq_len = sequence_lengths.max().item()
+                actual_max_seq_len = (torch.diff(cu_seqlens) + offsets).max().item()
+            else:
+                actual_max_seq_len = _prepare_max_sequence_length(cu_seqlens)
             B = len(cu_seqlens) - 1
         if max_sequence_length is not None:
             if max_sequence_length <= 0:
@@ -1890,7 +1902,7 @@ def _chunk_log_linear_attn_bwd_op(
         if cu_seqlens is None:
             max_sequence_length = T
         else:
-            max_sequence_length = torch.diff(cu_seqlens).max().item()
+            max_sequence_length = _prepare_max_sequence_length(cu_seqlens)
             B = len(cu_seqlens) - 1
         NT = ceil_div(max_sequence_length, BT)
 

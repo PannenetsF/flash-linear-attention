@@ -10,6 +10,7 @@ import functools
 import inspect
 import sys
 import warnings
+import weakref
 from collections import deque
 from collections.abc import Callable
 from enum import Enum
@@ -86,6 +87,162 @@ def tensor_cache(
 
         result = fn(*args, **kwargs)
         cached.append((args, kwargs, versions, result))
+        return result
+
+    return wrapper
+
+
+class _SelfResultRef:
+    __slots__ = ("index",)
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+
+
+def weak_tensor_cache(
+    fn: Callable[..., Any],
+) -> Callable[..., Any]:
+    """
+    Memoize pure tensor-metadata computations for the lifetime of their input tensors.
+
+    Unlike :func:`tensor_cache`, which keeps a bounded strong-reference ``deque``,
+    ``weak_tensor_cache`` stores entries keyed by canonicalized arguments and tensor
+    identities/versions, and attaches :func:`weakref.finalize` callbacks to every
+    input tensor. Cached entries stay resident while all input tensors are alive
+    (e.g., across arbitrarily many in-flight microbatches saved for autograd backward)
+    and are automatically reclaimed as soon as any input tensor is garbage collected.
+
+    Positional and keyword arguments are canonicalized against ``fn``'s signature so
+    equivalent calls share the same cache entry. Calls with inference tensors,
+    non-weakrefable/fake tensors, unhashable non-tensor arguments, active
+    ``torch.compile`` tracing, or ``FLA_DISABLE_TENSOR_CACHE`` enabled bypass the cache.
+    """
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())
+    has_var_args = any(
+        p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for p in params
+    )
+    param_names = tuple(p.name for p in params)
+    param_defaults = {
+        p.name: p.default
+        for p in params
+        if p.default is not inspect.Parameter.empty
+    }
+    n_params = len(param_names)
+
+    # cache[key] = (refs, versions, tids, stored_result)
+    cache: dict[tuple[Any, ...], tuple[tuple[weakref.ReferenceType, ...], tuple[int, ...], tuple[int, ...], Any]] = {}
+    # tracked[tid] = (weakref_to_tensor, set_of_cache_keys_referencing_tid)
+    tracked: dict[int, tuple[weakref.ReferenceType, set[tuple[Any, ...]]]] = {}
+
+    def cache_disabled() -> bool:
+        utils_module = sys.modules.get('fla.utils')
+        return getattr(utils_module, 'FLA_DISABLE_TENSOR_CACHE', FLA_DISABLE_TENSOR_CACHE)
+
+    def _evict_tensor(tid: int, expected_ref: weakref.ReferenceType) -> None:
+        bucket = tracked.get(tid)
+        if bucket is None or bucket[0] is not expected_ref:
+            return
+        tracked.pop(tid, None)
+        for key in bucket[1]:
+            removed = cache.pop(key, None)
+            if removed is not None:
+                for other_tid in removed[2]:
+                    if other_tid != tid:
+                        other_bucket = tracked.get(other_tid)
+                        if other_bucket is not None:
+                            other_bucket[1].discard(key)
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        if cache_disabled() or torch.compiler.is_compiling():
+            return fn(*args, **kwargs)
+
+        if not has_var_args:
+            if not kwargs and len(args) == n_params:
+                bound = args
+            else:
+                n_pos = len(args)
+                if n_pos > n_params:
+                    return fn(*args, **kwargs)
+                bound_list = list(args)
+                matched_kw = 0
+                for name in param_names[n_pos:]:
+                    if name in kwargs:
+                        bound_list.append(kwargs[name])
+                        matched_kw += 1
+                    elif name in param_defaults:
+                        bound_list.append(param_defaults[name])
+                    else:
+                        return fn(*args, **kwargs)
+                if matched_kw != len(kwargs):
+                    return fn(*args, **kwargs)
+                bound = tuple(bound_list)
+        else:
+            try:
+                bound_obj = sig.bind(*args, **kwargs)
+            except TypeError:
+                return fn(*args, **kwargs)
+            bound_obj.apply_defaults()
+            bound = tuple(bound_obj.arguments.values())
+
+        tensors: list[tuple[int, torch.Tensor]] = []
+        key_parts: list[Any] = []
+        for idx, arg in enumerate(bound):
+            if isinstance(arg, torch.Tensor):
+                if arg.is_inference():
+                    return fn(*args, **kwargs)
+                tid = id(arg)
+                tensors.append((idx, arg))
+                key_parts.append(("T", tid))
+            else:
+                try:
+                    hash(arg)
+                except TypeError:
+                    return fn(*args, **kwargs)
+                key_parts.append(("V", type(arg), arg))
+
+        if not tensors:
+            return fn(*args, **kwargs)
+
+        key = tuple(key_parts)
+        versions = tuple(t._version for _, t in tensors)
+
+        entry = cache.get(key)
+        if entry is not None:
+            refs, cached_versions, _tids, cached_result = entry
+            if cached_versions == versions and all(
+                ref() is t for ref, (_, t) in zip(refs, tensors, strict=True)
+            ):
+                if isinstance(cached_result, _SelfResultRef):
+                    return bound[cached_result.index]
+                return cached_result
+
+        result = fn(*args, **kwargs)
+
+        try:
+            refs = tuple(weakref.ref(t) for _, t in tensors)
+        except TypeError:
+            return result
+
+        stored_result: Any = result
+        for idx, t in tensors:
+            if result is t:
+                stored_result = _SelfResultRef(idx)
+                break
+
+        tids = tuple(id(t) for _, t in tensors)
+        cache[key] = (refs, versions, tids, stored_result)
+        for (_, t), ref, tid in zip(tensors, refs, tids, strict=True):
+            bucket = tracked.get(tid)
+            if bucket is None or bucket[0]() is not t:
+                if bucket is not None:
+                    _evict_tensor(tid, bucket[0])
+                tracked[tid] = (ref, {key})
+                weakref.finalize(t, _evict_tensor, tid, ref)
+            else:
+                bucket[1].add(key)
         return result
 
     return wrapper

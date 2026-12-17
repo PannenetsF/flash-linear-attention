@@ -680,7 +680,7 @@ def compute_dh0_triton(
     N = initial_state.shape[0]
     T = dy.shape[1]
 
-    dh0 = torch.zeros_like(initial_state)
+    dh0 = torch.zeros_like(initial_state, memory_format=torch.contiguous_format)
 
     BD = 32
     grid = (triton.cdiv(D, BD) * N,)
@@ -756,7 +756,7 @@ def causal_conv1d_bwd(
             cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_indices=chunk_indices,
         )
-    dx = torch.empty_like(x)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     dw = weight.new_empty(B*NT, *weight.shape, dtype=torch.float) if weight is not None else None
     db = bias.new_empty(B*NT, *bias.shape, dtype=torch.float) if bias is not None else None
 

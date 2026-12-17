@@ -1076,3 +1076,296 @@ def test_non_contiguous_qkv_zero_backward_contiguous_copies(monkeypatch, backend
     assert bwd_called[0] == 1
     assert bwd_non_contig_inputs == [], f"Unexpected non-contiguous inputs copied in backward: {bwd_non_contig_inputs}"
 
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_causal_conv1d_cp_bwd_non_contiguous_input(monkeypatch, backend: str, dynamic: bool):
+    import fla.modules.causal_conv1d.cp as conv_cp
+    import fla.modules.causal_conv1d.ops as conv_ops
+    from fla.ops.cp.context import FLACPContext
+
+    bwd_dx_contiguous: list[bool] = []
+
+    class _FwdKernel:
+        def __getitem__(self, _grid):
+            def _launch(*, x, y, weight, **_kw):
+                y.copy_(x * weight[:, 0].view(1, 1, -1))
+            return _launch
+
+    class _BwdKernel:
+        def __getitem__(self, _grid):
+            def _launch(*, dy, dx, dw, weight, **_kw):
+                bwd_dx_contiguous.append(dx.is_contiguous())
+                dx.copy_(dy * weight[:, 0].view(1, 1, -1))
+                if dw is not None:
+                    dw.zero_()
+            return _launch
+
+    monkeypatch.setattr(conv_ops, "causal_conv1d_fwd_kernel", _FwdKernel())
+    monkeypatch.setattr(conv_ops, "causal_conv1d_bwd_kernel", _BwdKernel())
+
+    cu = torch.tensor([0, 8, 16], dtype=torch.int32)
+    cp_ctx = FLACPContext(
+        cu_seqlens=cu,
+        pre_num_ranks=0,
+        post_num_ranks=0,
+        pre_num_conv_tokens=0,
+        is_last_rank=True,
+        is_first_rank=True,
+        conv1d_kernel_size=3,
+        group=None,
+    )
+
+    torch.manual_seed(0)
+    x_base = torch.randn(1, 8, 16, requires_grad=True)
+    w_base = torch.randn(8, 3, requires_grad=True)
+
+    def run(use_compile: bool):
+        x_leaf = x_base.detach().clone().requires_grad_(True)
+        w = w_base.detach().clone().requires_grad_(True)
+
+        def fn(x_in, weight):
+            x_t = x_in.transpose(-1, -2)
+            assert not x_t.is_contiguous()
+            y = conv_cp.causal_conv1d_cp(x=x_t, weight=weight, cp_context=cp_ctx)
+            return y
+
+        runner = torch.compile(fn, backend=backend, fullgraph=True, dynamic=dynamic) if use_compile else fn
+        y = runner(x_leaf, w)
+        y.sum().backward()
+        return y.detach(), x_leaf.grad.detach()
+
+    y_e, gx_e = run(False)
+    bwd_dx_contiguous.clear()
+    y_c, gx_c = run(True)
+    assert bwd_dx_contiguous == [True]
+    torch.testing.assert_close(y_c, y_e)
+    torch.testing.assert_close(gx_c, gx_e)
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("explicit_out", [False, True])
+def test_precond_kda_inplace_non_contiguous_v_and_out(monkeypatch, backend: str, explicit_out: bool):
+    import fla.ops.precond_kda.fused_recurrent as pkda_fr
+
+    class _ContiguousPointerKernel:
+        """Emulates fused_recurrent_precond_kda_fwd_kernel contiguous flat writes into o."""
+
+        def __getitem__(self, _grid):
+            def _launch(*, v, o, h0, ht, a0, at, **_kw):
+                assert v.is_contiguous(), "kernel requires contiguous v"
+                assert o.is_contiguous(), "kernel writes o with contiguous pointer arithmetic"
+                o.copy_(v * 2.0 + 0.5)
+                if ht is not None and h0 is not None and ht is not h0:
+                    ht.copy_(h0 + 1.0)
+                elif ht is not None:
+                    ht.add_(1.0)
+                if at is not None and a0 is not None and at is not a0:
+                    at.copy_(a0 + 1.0)
+                elif at is not None:
+                    at.add_(1.0)
+            return _launch
+
+    monkeypatch.setattr(pkda_fr, "fused_recurrent_precond_kda_fwd_kernel", _ContiguousPointerKernel())
+
+    torch.manual_seed(0)
+    B, T, H, K, V = 2, 4, 2, 8, 8
+    q = torch.randn(B, T, H, K)
+    k = torch.randn(B, T, H, K)
+    v_storage = torch.randn(B, T, V, H)
+    g = torch.randn(B, T, H, K)
+    g_atk = torch.randn(B, T, H, K)
+    beta_atk = torch.randn(B, T, H)
+    beta = torch.randn(B, T, H)
+    h0_base = torch.randn(B, H, K, V)
+    a0_base = torch.randn(B, H, K)
+
+    def run(use_compile: bool):
+        h0 = h0_base.clone()
+        a0 = a0_base.clone()
+        v_nc = v_storage.clone().transpose(-1, -2)
+        assert not v_nc.is_contiguous()
+        out_buf = torch.empty(B, T, V, H).transpose(-1, -2) if explicit_out else None
+        if out_buf is not None:
+            assert not out_buf.is_contiguous()
+
+        def fn(q, k, v, g, g_atk, beta_atk, beta, h0, a0, out):
+            return pkda_fr.fused_recurrent_precond_kda_fwd(
+                q=q, k=k, v=v, g=g, g_atk=g_atk, beta_atk=beta_atk, beta=beta,
+                scale=1.0, initial_state=h0, initial_A_state=a0,
+                output_final_state=True, inplace_final_state=True, out=out,
+            )
+
+        runner = torch.compile(fn, backend=backend, fullgraph=True) if use_compile else fn
+        o, ht, at = runner(q, k, v_nc, g, g_atk, beta_atk, beta, h0, a0, out_buf)
+        if out_buf is not None:
+            assert o is out_buf
+        return o, ht, at
+
+    o_e, ht_e, at_e = run(False)
+    o_c, ht_c, at_c = run(True)
+    torch.testing.assert_close(o_c, o_e)
+    torch.testing.assert_close(ht_c, ht_e)
+    torch.testing.assert_close(at_c, at_e)
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("op_name", ["gdn", "kda"])
+def test_varlen_multi_microbatch_zero_backward_index_rebuilds(monkeypatch, backend: str, op_name: str):
+    import fla.ops.gated_delta_rule.chunk as gdn_chunk
+    import fla.ops.kda.chunk as kda_chunk
+    import fla.ops.utils.index as index_mod
+
+    stage = {"phase": "fwd"}
+    segmented_calls: list[str] = []
+    orig_segmented_arange = index_mod._segmented_arange
+
+    def spy_segmented_arange(counts):
+        segmented_calls.append(stage["phase"])
+        return orig_segmented_arange(counts)
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", spy_segmented_arange)
+
+    if op_name == "gdn":
+        def stub_fwd(q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens=None, chunk_indices=None, **_kw):
+            assert chunk_indices is not None
+            A = k.new_empty(k.shape[0], k.shape[1], v.shape[2], 64)
+            return g.float().clone(), v * scale, A, None, None, beta, None, None, None
+
+        def stub_bwd(q, k, v, g, beta, A, initial_state, do, dht, scale, cu_seqlens=None, chunk_indices=None, **_kw):
+            assert chunk_indices is not None
+            return torch.zeros_like(q), torch.zeros_like(k), do * scale, torch.zeros_like(beta), torch.zeros_like(g), None, None, None
+
+        monkeypatch.setattr(gdn_chunk, "chunk_gated_delta_rule_fwd", stub_fwd)
+        monkeypatch.setattr(gdn_chunk, "chunk_gated_delta_rule_bwd", stub_bwd)
+
+        def fn(q, k, v, g, beta, cu):
+            o, _ = gdn_chunk.chunk_gated_delta_rule(q, k, v, g, beta, cu_seqlens=cu)
+            return o.sum()
+    else:
+        def stub_fwd(q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens=None, chunk_indices=None, **_kw):
+            assert chunk_indices is not None
+            Aqk = k.new_empty(k.shape[0], k.shape[1], v.shape[2], 64)
+            Akk = k.new_empty(k.shape[0], k.shape[1], v.shape[2], 64)
+            return v * scale, None, g.float().clone(), Aqk, Akk, None, None, None, None, None, None, None
+
+        def stub_bwd(q, k, v, beta, Aqk, Akk, scale, initial_state, do, dht, g, cu_seqlens=None, chunk_indices=None, **_kw):
+            assert chunk_indices is not None
+            return torch.zeros_like(q), torch.zeros_like(k), do * scale, torch.zeros_like(beta), torch.zeros_like(g), None, None, None
+
+        monkeypatch.setattr(kda_chunk, "chunk_kda_fwd", stub_fwd)
+        monkeypatch.setattr(kda_chunk, "chunk_kda_bwd", stub_bwd)
+
+        def fn(q, k, v, g, beta, cu):
+            o, _ = kda_chunk.chunk_kda(q, k, v, g, beta, cu_seqlens=cu)
+            return o.sum()
+
+    compiled = torch.compile(fn, backend=backend, fullgraph=True)
+    losses = []
+    # 9 distinct microbatches exceeds FLA_TENSOR_CACHE_SIZE (default 4).
+    for i in range(9):
+        T = 16
+        q = torch.randn(1, T, 2, 4, requires_grad=True)
+        k = torch.randn(1, T, 2, 4, requires_grad=True)
+        v = torch.randn(1, T, 2, 4, requires_grad=True)
+        g = torch.randn(1, T, 2, 4, requires_grad=True) if op_name == "kda" else torch.randn(1, T, 2, requires_grad=True)
+        beta = torch.randn(1, T, 2, requires_grad=True)
+        cu = torch.tensor([0, 4 + (i % 5), T], dtype=torch.int32)
+        losses.append(compiled(q, k, v, g, beta, cu))
+
+    stage["phase"] = "bwd"
+    for loss in reversed(losses):
+        loss.backward()
+
+    assert segmented_calls.count("fwd") == 9
+    assert "bwd" not in segmented_calls, f"Unexpected backward _segmented_arange rebuilds: {segmented_calls}"
+
+
+def test_weak_tensor_cache_lifetime_canonicalization_and_gc():
+    import gc
+    import weakref
+
+    from fla.utils import weak_tensor_cache
+
+    calls = {"n": 0}
+
+    @weak_tensor_cache
+    def compute(cu, chunk_size=64, cu_cpu=None):
+        calls["n"] += 1
+        return cu + chunk_size
+
+    @weak_tensor_cache
+    def identity_on_cpu(cu):
+        calls["n"] += 1
+        return cu
+
+    # 9 live tensors must all remain cached without eviction.
+    tensors = [torch.tensor([0, i + 1], dtype=torch.int32) for i in range(9)]
+    outs = [compute(t, 64) for t in tensors]
+    assert calls["n"] == 9
+    for t, out in zip(tensors, outs, strict=True):
+        # Canonicalized positional vs keyword arguments share the same entry.
+        assert compute(cu=t, chunk_size=64, cu_cpu=None) is out
+    assert calls["n"] == 9
+
+    # In-place mutation invalidates immediately.
+    tensors[0].add_(1)
+    assert compute(tensors[0], 64) is not outs[0]
+    assert calls["n"] == 10
+
+    # Self-returning function must not keep the input tensor alive past GC.
+    t_self = torch.tensor([0, 16], dtype=torch.int32)
+    ref_self = weakref.ref(t_self)
+    assert identity_on_cpu(t_self) is t_self
+    del t_self
+    gc.collect()
+    assert ref_self() is None
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("max_seq_len", [None, 128])
+def test_log_linear_attn_varlen_backward_zero_host_sync(monkeypatch, backend: str, max_seq_len: int | None):
+    import fla.ops.log_linear_attn.chunk as lla_chunk
+
+    class _NoopKernel:
+        def __getitem__(self, _grid):
+            return lambda **_kwargs: None
+
+    monkeypatch.setattr(lla_chunk, "chunkwise_fwd_kernel", _NoopKernel())
+    monkeypatch.setattr(lla_chunk, "chunkwise_bwd_kernel_hdqgl", _NoopKernel())
+    monkeypatch.setattr(lla_chunk, "chunkwise_bwd_kernel_dhg", _NoopKernel())
+    monkeypatch.setattr(lla_chunk, "chunkwise_bwd_kernel_dkg", _NoopKernel())
+    monkeypatch.setattr(lla_chunk, "chunkwise_bwd_kernel_dv", _NoopKernel())
+    monkeypatch.setattr(lla_chunk, "chunkwise_bwd_kernel_diag", _NoopKernel())
+    monkeypatch.setattr(lla_chunk, "chunk_local_cumsum", lambda g, **_kw: g.float().clone())
+
+    stage = {"in_bwd": False}
+    bwd_diff_calls = [0]
+    orig_diff = torch.diff
+
+    def spy_diff(*args, **kwargs):
+        if stage["in_bwd"]:
+            bwd_diff_calls[0] += 1
+        return orig_diff(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "diff", spy_diff)
+
+    T, G, H, K, V, L = 128, 2, 2, 64, 4, 4
+    q = torch.randn(1, T, G, K, requires_grad=True)
+    k = torch.randn(1, T, G, K, requires_grad=True)
+    v = torch.randn(1, T, H, V, requires_grad=True)
+    g = torch.randn(1, T, H, requires_grad=True)
+    ls = torch.randn(1, T, H, L, requires_grad=True)
+    cu = torch.tensor([0, 40, 128], dtype=torch.long)
+
+    def fn(q, k, v, g, ls, cu):
+        o, _ = lla_chunk.chunk_log_linear_attn(
+            q, k, v, g, ls, output_final_state=False, cu_seqlens=cu, max_sequence_length=max_seq_len,
+        )
+        return o.sum()
+
+    compiled = torch.compile(fn, backend=backend, fullgraph=True)
+    loss = compiled(q, k, v, g, ls, cu)
+    stage["in_bwd"] = True
+    loss.backward()
+    assert bwd_diff_calls[0] == 0, f"Expected 0 backward torch.diff calls, got {bwd_diff_calls[0]}"
