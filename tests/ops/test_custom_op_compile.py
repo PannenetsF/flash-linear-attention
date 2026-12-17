@@ -2811,7 +2811,8 @@ def test_fused_recurrent_delta_rule_initial_state_grad_modes_opcheck_and_compile
 
 def test_cpu_varlen_live_in_place_mutation_bounded_entries_and_finalizers():
     """In-place mutation of a persistent cu_seqlens must retire its prior live key
-    immediately and keep at most 1 live entry and 1 weakref.finalize per tensor."""
+    immediately, register zero weakref.finalize objects, and keep at most 1 live entry
+    and 1 weakref per tensor."""
     import gc
     import weakref
 
@@ -2843,7 +2844,8 @@ def test_cpu_varlen_live_in_place_mutation_bounded_entries_and_finalizers():
     assert len(_CPU_VARLEN_CACHE) <= utils.FLA_TENSOR_CACHE_SIZE
     assert len(_CPU_VARLEN_LIVE) == 1, f"Expected 1 live key after in-place mutations, got {len(_CPU_VARLEN_LIVE)}"
     assert len(_CPU_LIVE_OWNERS) == 1
-    assert _count_finalizers_for(cu) == 1, f"Expected 1 finalizer on cu, got {_count_finalizers_for(cu)}"
+    assert _count_finalizers_for(cu) == 0, f"Expected 0 finalizers on cu, got {_count_finalizers_for(cu)}"
+    assert weakref.getweakrefcount(cu) == 1
 
     # Second tensor sharing the same value keeps the entry alive when the first mutates.
     cu2 = cu.clone()
@@ -2854,8 +2856,10 @@ def test_cpu_varlen_live_in_place_mutation_bounded_entries_and_finalizers():
     with custom_op_ctx(ref, cu_seqlens=cu):
         pass
     assert len(_CPU_VARLEN_LIVE) == 2
-    assert _count_finalizers_for(cu) == 1
-    assert _count_finalizers_for(cu2) == 1
+    assert _count_finalizers_for(cu) == 0
+    assert _count_finalizers_for(cu2) == 0
+    assert weakref.getweakrefcount(cu) == 1
+    assert weakref.getweakrefcount(cu2) == 1
 
     del cu, cu2
     gc.collect()
@@ -2864,8 +2868,8 @@ def test_cpu_varlen_live_in_place_mutation_bounded_entries_and_finalizers():
 
 
 def test_bwd_cu_cache_bounded_finalizers_on_repeated_publish_and_eviction():
-    """_publish_bwd_cu_cache must keep at most 1 weakref.finalize per live cu tensor
-    and detach finalizers immediately on LRU eviction."""
+    """_publish_bwd_cu_cache must register zero weakref.finalize objects, keep at most
+    1 weakref per live cu tensor, and detach owner refs immediately on LRU eviction."""
     import gc
     import weakref
 
@@ -2889,18 +2893,20 @@ def test_bwd_cu_cache_bounded_finalizers_on_repeated_publish_and_eviction():
         _publish_bwd_cu_cache(cu, {"step": i})
     assert len(_BWD_CU_CACHE) == 1
     assert len(_BWD_LIVE_OWNERS) == 1
-    assert _count_finalizers_for(cu) == 1
+    assert _count_finalizers_for(cu) == 0
+    assert weakref.getweakrefcount(cu) == 1
     assert _lookup_bwd_cu_cache(cu) == {"step": 499}
 
-    # In-place mutation changes _version/key -> retires old key & keeps 1 finalizer.
+    # In-place mutation changes _version/key -> retires old key & keeps 1 weakref.
     for i in range(100):
         cu[1] = 10 + (i % 20)
         _publish_bwd_cu_cache(cu, {"mut": i})
     assert len(_BWD_CU_CACHE) == 1
     assert len(_BWD_LIVE_OWNERS) == 1
-    assert _count_finalizers_for(cu) == 1
+    assert _count_finalizers_for(cu) == 0
+    assert weakref.getweakrefcount(cu) == 1
 
-    # Exceeding bwd_limit detaches evicted tensors' finalizers immediately.
+    # Exceeding bwd_limit detaches evicted tensors' weakrefs immediately.
     bwd_limit = max(64, utils.FLA_TENSOR_CACHE_SIZE * 16)
     tensors = [torch.tensor([0, i + 1, i + 2], dtype=torch.long) for i in range(bwd_limit + 20)]
     for idx, t in enumerate(tensors):
@@ -2908,8 +2914,9 @@ def test_bwd_cu_cache_bounded_finalizers_on_repeated_publish_and_eviction():
     assert len(_BWD_CU_CACHE) <= bwd_limit
     assert len(_BWD_LIVE_OWNERS) <= bwd_limit
     assert _count_finalizers_for(cu) == 0
-    assert _count_finalizers_for(tensors[0]) == 0
-    assert _count_finalizers_for(tensors[-1]) == 1
+    assert weakref.getweakrefcount(cu) == 0
+    assert weakref.getweakrefcount(tensors[0]) == 0
+    assert weakref.getweakrefcount(tensors[-1]) == 1
 
     del cu, tensors, t
     gc.collect()
@@ -3028,7 +3035,7 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
     g = -torch.rand(*g_shape)
     beta = torch.sigmoid(torch.randn(1, 96, 2))
 
-    # 1) Training (4 stacked layers: 1 fwd build, 0 bwd rebuilds, 1 finalizer on cu).
+    # 1) Training (4 stacked layers: 1 fwd build, 0 bwd rebuilds, 0 finalizers, 1 owner).
     import weakref
 
     custom_op_mod._BWD_CU_CACHE.clear()
@@ -3044,7 +3051,8 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
         assert counts["fwd"] == 1, f"Expected 1 device-only fwd build ({op_kind}), got {counts['fwd']}"
         assert counts["bwd"] == 0, f"Expected 0 device-only bwd rebuilds ({op_kind}), got {counts['bwd']}"
     fin_count = sum(1 for info in weakref.finalize._registry.values() if info.weakref() is cu)
-    assert fin_count == 1, f"Expected 1 finalizer on cu across repeated runs, got {fin_count}"
+    assert fin_count == 0, f"Expected 0 finalizers on cu across repeated runs, got {fin_count}"
+    assert len(custom_op_mod._BWD_LIVE_OWNERS) == 1
 
     # 2) Stacked inference under torch.no_grad() and torch.inference_mode() runs cleanly
     #    without aliasing or cache leaks (PyTorch's inference AOT path does not run
@@ -3130,10 +3138,12 @@ def test_compiled_non_contiguous_varlen_metadata_retain_graph_switch(
             index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
         return dy * 2.0, None
 
-    def fake_conv_fwd(x, **_kw):
+    def fake_conv_fwd(x, chunk_indices=None, **_kw):
+        assert chunk_indices is None or chunk_indices.is_contiguous()
         return x * 3.0, None
 
-    def fake_conv_bwd(x, dy, weight=None, bias=None, residual=None, initial_state=None, **_kw):
+    def fake_conv_bwd(x, dy, weight=None, bias=None, residual=None, initial_state=None, chunk_indices=None, **_kw):
+        assert chunk_indices is None or chunk_indices.is_contiguous()
         return (
             dy * 3.0,
             torch.zeros_like(weight) if weight is not None else None,
@@ -3205,3 +3215,225 @@ def test_compiled_non_contiguous_varlen_metadata_retain_graph_switch(
         assert x.grad is not None and w.grad is not None
         assert counts["fwd"] == (1 if step == 0 else 0)
         assert counts["bwd"] == 0
+
+    # 3) Explicit non-contiguous CP chunk_indices (stride == (4, 2)) via both
+    #    causal_conv1d_cp and public causal_conv1d(..., cp_context=cp_ctx).
+    base_idx = index_mod.prepare_chunk_indices(cu.contiguous(), 64)
+    strided_idx = torch.stack([base_idx, base_idx], dim=2)[:, :, 0]
+    assert strided_idx.stride() == (4, 2) and not strided_idx.is_contiguous()
+
+    for run_explicit in (
+        lambda x_i, w_i, idx_i: causal_conv1d_cp(x_i, w_i, chunk_indices=idx_i, cp_context=cp_ctx),
+        lambda x_i, w_i, idx_i: conv_ops.causal_conv1d(x_i, w_i, chunk_indices=idx_i, cp_context=cp_ctx)[0],
+    ):
+        c_exp = torch.compile(run_explicit, backend=backend, fullgraph=fullgraph, dynamic=dynamic)
+        for retain in (False, True, False):
+            x = torch.randn(1, 96, 16, requires_grad=True)
+            w = torch.randn(16, 4, requires_grad=True)
+            y = c_exp(x, w, strided_idx)
+            y.sum().backward(retain_graph=retain)
+            if retain:
+                y.sum().backward(retain_graph=False)
+            assert x.grad is not None and w.grad is not None
+
+
+def test_varlen_cache_cyclic_gc_no_deadlock_subprocess():
+    """Cyclic GC triggered while populating _CPU_LIVE_OWNERS / _BWD_LIVE_OWNERS
+    must never deadlock on _VARLEN_CACHE_LOCK."""
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import gc
+import torch
+import fla.utils.custom_op as cop
+
+for thresh in (None, (50, 5, 5)):
+    old_thresh = gc.get_threshold()
+    try:
+        if thresh is not None:
+            gc.set_threshold(*thresh)
+        for i in range(6000):
+            cu = torch.tensor([0, 4 + (i % 7), 16], dtype=torch.long)
+            cyc = [cu]
+            cyc.append(cyc)
+            cop._get_cpu_varlen_cache(cu, None)
+        del cu, cyc
+        for i in range(6000):
+            cu = torch.tensor([0, 4 + (i % 7), 16], dtype=torch.long)
+            cyc = [cu]
+            cyc.append(cyc)
+            cop._publish_bwd_cu_cache(cu, {"k": i})
+        del cu, cyc
+        gc.collect()
+        assert len(cop._BWD_CU_CACHE) == 0, len(cop._BWD_CU_CACHE)
+        assert len(cop._BWD_LIVE_OWNERS) == 0, len(cop._BWD_LIVE_OWNERS)
+        assert len(cop._CPU_VARLEN_LIVE) == 0, len(cop._CPU_VARLEN_LIVE)
+        assert len(cop._CPU_LIVE_OWNERS) == 0, len(cop._CPU_LIVE_OWNERS)
+    finally:
+        gc.set_threshold(*old_thresh)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess failed ({proc.returncode}):\n{proc.stderr}"
+
+
+def test_inner_op_cache_evicts_expired_temporary_storage_entries(monkeypatch):
+    """Inner _OpCache dictionaries must prune expired storage-keyed ('T') entries
+    for dead temporary tensors, and GDP chunk_fwd_h must derive chunk_offsets from
+    the verified cu_seqlens without accumulating expired derived-tensor results."""
+    import gc
+
+    import fla.ops.gated_delta_product.chunk_fwd_h as gdp_fwd_h
+    import fla.ops.utils.index as index_mod
+    import fla.utils.custom_op as cop
+    import fla.utils.decorators as dec
+
+    # 1) Oversized CPU fallback with repeated temporary oversized tensors.
+    cop._BWD_CU_CACHE.clear()
+    cop._BWD_LIVE_OWNERS.clear()
+    n_big = dec._CPU_SNAPSHOT_MAX_NUMEL + 32
+    cu_big = torch.arange(0, n_big, dtype=torch.long) * 16
+    with cop.custom_op_ctx(cu_big, cu_seqlens=cu_big):
+        index_mod.prepare_chunk_indices(cu_big, 64)
+        for _ in range(16):
+            tmp_big = torch.arange(0, n_big, dtype=torch.long) * 8
+            index_mod.prepare_chunk_indices(tmp_big, 64)
+            del tmp_big
+        gc.collect()
+    outer_cache = cop._lookup_bwd_cu_cache(cu_big)
+    assert outer_cache is not None
+    expired = [k for k, (swrs, _, _) in outer_cache.items() if any(s.expired() for s in swrs)]
+    assert len(expired) == 0
+    assert len(outer_cache) == 2
+    del cu_big, outer_cache
+    gc.collect()
+    assert len(cop._BWD_CU_CACHE) == 0
+
+    # 2) GDP chunk_fwd_h under simulated device-style storage keying.
+    class _DummyGrid:
+        def __getitem__(self, _grid):
+            return lambda *a, **kw: None
+
+    monkeypatch.setattr(dec, "_cpu_int_tensor_snapshot", lambda _t: None)
+    monkeypatch.setattr(gdp_fwd_h, "chunk_gated_delta_product_fwd_kernel_h_blockdim64", _DummyGrid())
+    cu_gdp = torch.tensor([0, 64, 128], dtype=torch.long)
+    cache_gdp = dec._OpCache()
+    with dec._enter_op_cache(cache_gdp):
+        for _ in range(16):
+            k = torch.randn(1, 128, 2, 16)
+            w = torch.randn(1, 128, 2, 16)
+            u = torch.randn(1, 128, 2, 16)
+            gdp_fwd_h.chunk_gated_delta_product_fwd_h(
+                k=k,
+                w=w,
+                u=u,
+                g=None,
+                initial_state=None,
+                output_final_state=False,
+                chunk_size=64,
+                save_new_value=False,
+                cu_seqlens=cu_gdp,
+                num_householder=2,
+            )
+    gc.collect()
+    dec._prune_expired_op_cache(cache_gdp)
+    expired_gdp = [k for k, (swrs, _, _) in cache_gdp.items() if any(s.expired() for s in swrs)]
+    assert len(expired_gdp) == 0
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_bwd_cu_cache_temporary_view_and_post_gc_alias_safety(
+    monkeypatch, backend: str, dynamic: bool,
+):
+    """Device-only backward cache must hit when forward receives a temporary
+    contiguous view (`cu.view(-1)`) or a SavedVariable-only temporary tensor,
+    must survive post-compile `gc.collect()` without being evicted by temporary
+    alias collection, and must reclaim all entries once the backing storage dies."""
+    import gc
+    import weakref
+
+    import fla.modules.token_shift.ops as ts_ops
+    import fla.ops.utils.index as index_mod
+    import fla.utils.custom_op as cop
+    import fla.utils.decorators as dec
+
+    monkeypatch.setattr(dec, "_CPU_SNAPSHOT_MAX_NUMEL", 0)
+    monkeypatch.setattr(cop, "_CPU_SNAPSHOT_MAX_NUMEL", 0)
+
+    orig_seg = index_mod._segmented_arange
+    counts = {"fwd": 0, "bwd": 0, "phase": "fwd"}
+
+    def counted_seg(*args, **kwargs):
+        counts[counts["phase"]] += 1
+        return orig_seg(*args, **kwargs)
+
+    def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return x * 2.0, None
+
+    def fake_ts_bwd(dy, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return dy * 2.0, None
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counted_seg)
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+    monkeypatch.setattr(ts_ops, "token_shift_bwd", fake_ts_bwd)
+
+    torch._dynamo.reset()
+    cop._BWD_CU_CACHE.clear()
+    cop._BWD_LIVE_OWNERS.clear()
+    compiled = torch.compile(
+        lambda x_i, cu_i: ts_ops.token_shift(x_i, cu_seqlens=cu_i),
+        backend=backend,
+        fullgraph=True,
+        dynamic=dynamic,
+    )
+
+    # 1) Temporary view `cu.view(-1)` passed directly into compiled callable.
+    cu = torch.tensor([0, 8, 16], dtype=torch.long)
+    x = torch.randn(1, 16, 8, requires_grad=True)
+    counts["fwd"] = counts["bwd"] = 0
+    counts["phase"] = "fwd"
+    y = compiled(x, cu.view(-1))
+    gc.collect()
+    counts["phase"] = "bwd"
+    y.sum().backward()
+    assert counts["fwd"] == 1
+    assert counts["bwd"] == 0
+
+    # 2) Publishing through a temporary alias must not evict `cu`'s entry after GC,
+    #    and repeated publishes must not accumulate weakrefs on `cu`.
+    w0 = weakref.getweakrefcount(cu)
+    for step in range(100):
+        cop._publish_bwd_cu_cache(cu, {"k": step})
+        cop._publish_bwd_cu_cache(cu.view(-1), {"k": step + 1000})
+    gc.collect()
+    assert weakref.getweakrefcount(cu) - w0 <= 1
+    assert cop._lookup_bwd_cu_cache(cu) == {"k": 1099}
+
+    # 3) SavedVariable-only temporary tensor (no Python ref alive during backward).
+    x2 = torch.randn(1, 16, 8, requires_grad=True)
+    counts["fwd"] = counts["bwd"] = 0
+    counts["phase"] = "fwd"
+    y2 = compiled(x2, torch.tensor([0, 8, 16], dtype=torch.long).view(-1))
+    gc.collect()
+    counts["phase"] = "bwd"
+    y2.sum().backward()
+    assert counts["fwd"] == 1
+    assert counts["bwd"] == 0
+
+    del x, y, x2, y2, cu
+    gc.collect()
+    assert len(cop._BWD_CU_CACHE) == 0
+    assert len(cop._BWD_LIVE_OWNERS) == 0

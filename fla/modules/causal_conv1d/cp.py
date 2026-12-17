@@ -172,7 +172,7 @@ _causal_conv1d_cp_fwd_op.register_autograd(
 )
 
 
-@input_guard(no_guard_contiguous=['x'])
+@input_guard(no_guard_contiguous=['x', 'chunk_indices'])
 def causal_conv1d_cp(
     x: torch.Tensor,
     weight: torch.Tensor,

@@ -997,7 +997,7 @@ class CausalConv1dFunction(torch.autograd.Function):
         return dx, dw, db, dr, dh0, None, None, None, None, None, None
 
 
-@input_guard(no_guard_contiguous=["x"])
+@input_guard(no_guard_contiguous=["x", "chunk_indices"])
 def causal_conv1d(
     x: torch.Tensor,
     weight: torch.Tensor | None = None,

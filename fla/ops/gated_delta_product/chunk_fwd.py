@@ -15,7 +15,7 @@ from fla.ops.delta_rule.wy_fast import recompute_w_u_fwd as dn_recompute_w_u_fwd
 from fla.ops.gated_delta_product.chunk_fwd_h import chunk_gated_delta_product_fwd_h
 from fla.ops.gated_delta_product.chunk_fwd_o import chunk_gated_delta_product_fwd_o
 from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
-from fla.ops.utils import chunk_local_cumsum, solve_tril
+from fla.ops.utils import chunk_local_cumsum, prepare_chunk_offsets, solve_tril
 from fla.ops.utils.constant import RCP_LN2
 
 
@@ -103,6 +103,7 @@ def chunk_gated_delta_product_fwd(
             context=cp_context,
         )
 
+    chunk_offsets = prepare_chunk_offsets(cu_seqlens, 64) if cu_seqlens is not None else None
     h, v_new, final_state = chunk_gated_delta_product_fwd_h(
         k=k,
         w=w,
@@ -113,6 +114,7 @@ def chunk_gated_delta_product_fwd(
         cu_seqlens=cu_seqlens_dp,
         num_householder=num_householder,
         chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
     )
     if cp_context is not None:
         initial_state = compress_h0(initial_state, context=cp_context)

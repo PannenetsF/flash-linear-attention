@@ -11,7 +11,6 @@ import inspect
 import sys
 import threading
 import warnings
-import weakref
 from collections import deque
 from collections.abc import Callable
 from enum import Enum
@@ -20,6 +19,7 @@ from typing import Any
 import torch
 from packaging import version as package_version
 from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
+from torch.multiprocessing.reductions import StorageWeakRef as _StorageWeakRef
 
 from fla import __version__
 from fla.utils.env import FLA_DISABLE_TENSOR_CACHE, FLA_TENSOR_CACHE_SIZE
@@ -29,6 +29,38 @@ _OP_CACHE_LOCK = threading.Lock()
 _ACTIVE_OP_CACHE_DEPTH = 0
 _OP_CACHE_LOCAL = threading.local()
 _CPU_SNAPSHOT_MAX_NUMEL = 65536
+
+
+class _OpCache(dict):
+    """Dict subclass tracking storage-keyed entries for fast expired-entry pruning."""
+
+    __slots__ = ("_storage_keys",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._storage_keys: set[Any] = set()
+
+
+def _prune_expired_op_cache(op_cache: dict[Any, Any]) -> None:
+    """Remove any storage-keyed entries whose backing C++ `StorageImpl` has expired."""
+    if isinstance(op_cache, _OpCache):
+        storage_keys = op_cache._storage_keys
+        if not storage_keys:
+            return
+        for key in tuple(storage_keys):
+            entry = op_cache.get(key)
+            if entry is None:
+                storage_keys.discard(key)
+                continue
+            swrs = entry[0]
+            if not swrs or any(swr.expired() for swr in swrs):
+                op_cache.pop(key, None)
+                storage_keys.discard(key)
+        return
+    for key, entry in list(op_cache.items()):
+        swrs = entry[0]
+        if swrs and any(swr.expired() for swr in swrs):
+            op_cache.pop(key, None)
 
 
 @contextlib.contextmanager
@@ -94,16 +126,16 @@ class _SelfResultRef:
         self.index = index
 
 
-def _aliases_any_storage(value: Any, storage_ids: set[int]) -> bool:
+def _aliases_any_storage(value: Any, storage_cdatas: set[int]) -> bool:
     if isinstance(value, torch.Tensor):
         if _is_fake_tensor(value) or value.layout != torch.strided:
             return False
         try:
-            return id(value.untyped_storage()) in storage_ids
+            return value.untyped_storage()._cdata in storage_cdatas
         except (RuntimeError, NotImplementedError):
             return False
     if isinstance(value, (tuple, list)):
-        return any(_aliases_any_storage(item, storage_ids) for item in value)
+        return any(_aliases_any_storage(item, storage_cdatas) for item in value)
     return False
 
 
@@ -190,7 +222,6 @@ def _op_cache_call(
                 storage_tensors.append((idx, arg, storage))
                 key_parts.append((
                     "T",
-                    id(storage),
                     storage._cdata,
                     storage.data_ptr(),
                     arg.device,
@@ -214,36 +245,42 @@ def _op_cache_call(
 
     entry = op_cache.get(key)
     if entry is not None:
-        refs, cached_versions, cached_result = entry
-        if cached_versions == versions and all(
-            ref() is s for ref, (_, _, s) in zip(refs, storage_tensors, strict=True)
-        ):
+        swrs, cached_versions, cached_result = entry
+        if cached_versions == versions and not any(swr.expired() for swr in swrs):
             if isinstance(cached_result, _SelfResultRef):
                 return bound[cached_result.index]
             return cached_result
+        if swrs and any(swr.expired() for swr in swrs):
+            op_cache.pop(key, None)
+            if isinstance(op_cache, _OpCache):
+                op_cache._storage_keys.discard(key)
 
     result = fn(*args, **kwargs)
 
-    all_storage_ids = {id(s) for _, _, s in all_tensors}
-    unique_storages: dict[int, torch.UntypedStorage] = {}
-    for _, _, s in storage_tensors:
-        unique_storages.setdefault(id(s), s)
-    try:
-        unique_refs = {sid: weakref.ref(s) for sid, s in unique_storages.items()}
-    except TypeError:
-        return result
-
+    all_storage_cdatas = {s._cdata for _, _, s in all_tensors}
     stored_result: Any = result
     for idx, t, _ in all_tensors:
         if result is t:
             stored_result = _SelfResultRef(idx)
             break
     else:
-        if _aliases_any_storage(stored_result, all_storage_ids):
+        if _aliases_any_storage(stored_result, all_storage_cdatas):
             return result
 
-    refs = tuple(unique_refs[id(s)] for _, _, s in storage_tensors)
-    op_cache[key] = (refs, versions, stored_result)
+    if storage_tensors:
+        _prune_expired_op_cache(op_cache)
+        unique_storages: dict[int, torch.UntypedStorage] = {}
+        for _, _, s in storage_tensors:
+            unique_storages.setdefault(s._cdata, s)
+        try:
+            swrs = tuple(_StorageWeakRef(s) for s in unique_storages.values())
+        except (RuntimeError, NotImplementedError, TypeError):
+            return result
+        op_cache[key] = (swrs, versions, stored_result)
+        if isinstance(op_cache, _OpCache):
+            op_cache._storage_keys.add(key)
+    else:
+        op_cache[key] = ((), versions, stored_result)
     return result
 
 
