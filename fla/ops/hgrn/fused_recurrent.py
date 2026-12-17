@@ -416,6 +416,14 @@ def fused_recurrent_hgrn(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
+    if not torch.compiler.is_compiling():
+        return FusedRecurrentHGRNFunction.apply(
+            x,
+            g,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+        )
     o, final_state = _fused_recurrent_hgrn_fwd_op(
         x,
         g,

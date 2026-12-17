@@ -1418,6 +1418,10 @@ def chunk_abc(
             Final state of shape `[B, H, K, M]` and `[B, H, M, V]` if `output_final_state=True` else `None`.
     """
     q, k, v, s = map(lambda x: x.transpose(1, 2), (q, k, v, s))
+    if not torch.compiler.is_compiling():
+        o, final_state = ChunkABCFunction.apply(q, k, v, s, initial_state, output_final_state)
+        o = o.transpose(1, 2)
+        return o, final_state
     h0_k = initial_state[0] if initial_state is not None else None
     h0_v = initial_state[1] if initial_state is not None else None
     o, ht_k, ht_v, *_ = _chunk_abc_fwd_op(

@@ -327,9 +327,9 @@ def _chunk_delta_rule_fwd_fake(
     if save_for_bwd:
         A = k.new_empty(B, T, H, chunk_size)
         q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
-        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
     else:
         A = empty_dummy(k)
         q_norm = empty_dummy(q)
@@ -589,6 +589,20 @@ def chunk_delta_rule(
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
     scale = k.shape[-1] ** -0.5 if scale is None else scale
+    if not torch.compiler.is_compiling():
+        return ChunkDeltaRuleFunction.apply(
+            q,
+            k,
+            v,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            chunk_size,
+        )
     o, final_state, *_ = _chunk_delta_rule_fwd_op(
         q,
         k,

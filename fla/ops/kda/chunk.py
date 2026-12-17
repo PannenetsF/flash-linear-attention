@@ -65,6 +65,7 @@ class ChunkKDAFunction(torch.autograd.Function):
         cp_context: FLACPContext | None = None,
         use_graph: bool = False,
         max_num_seqs: int | None = None,
+        chunk_indices: torch.LongTensor | None = None,
     ):
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
@@ -75,7 +76,7 @@ class ChunkKDAFunction(torch.autograd.Function):
         if use_beta_sigmoid_in_kernel:
             beta = fused_beta_sigmoid(x=beta_raw, scale=2.0 if allow_neg_eigval else 1.0)
 
-        chunk_indices, chunk_offsets = None, None
+        chunk_offsets = None
         if cu_seqlens is not None:
             if use_graph:
                 if max_num_seqs is None:
@@ -91,7 +92,7 @@ class ChunkKDAFunction(torch.autograd.Function):
                     chunk_size=chunk_size,
                     nt_max=nt_max,
                 )
-            else:
+            elif chunk_indices is None:
                 chunk_indices = prepare_chunk_indices(
                     cu_seqlens=cu_seqlens,
                     chunk_size=chunk_size,
@@ -223,7 +224,7 @@ class ChunkKDAFunction(torch.autograd.Function):
         return (dq.to(q, copy=ctx.use_graph), dk.to(k, copy=ctx.use_graph), dv.to(v, copy=ctx.use_graph),
                 dg.to(g_input), db.to(beta_raw), dA, dbias, None, dh0,
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None)
+                None, None, None)
 
 
 def _prepare_kda_chunk_indices(
@@ -331,6 +332,12 @@ def _chunk_kda_fwd_op(
             q.shape[1], cu_seqlens, cu_seqlens_cpu, chunk_size, use_graph, max_num_seqs, chunk_indices,
         )
 
+        need_h = return_intermediate_states or (disable_recompute and save_for_bwd)
+        h_nt = (
+            varlen_nt_max(q.shape[1], chunk_size, cu_seqlens)
+            if (need_h and not return_intermediate_states and cu_seqlens is not None and not use_graph and chunk_indices is None)
+            else None
+        )
         (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg, v_new, h, cp_h0) = chunk_kda_fwd(
             q=q_norm,
             k=k_norm,
@@ -355,15 +362,12 @@ def _chunk_kda_fwd_op(
             chunk_size=chunk_size,
             cp_context=cp_context,
             use_graph=use_graph,
+            h_nt=h_nt,
         )
         o = o.type_as(q)
         final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
-        need_h = return_intermediate_states or (disable_recompute and save_for_bwd)
         if need_h and h is not None:
-            if not return_intermediate_states and cu_seqlens is not None and not use_graph and chunk_indices is None:
-                h_out = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
-            else:
-                h_out = h
+            h_out = pad_varlen_h(h, h_nt) if h_nt is not None else h
         else:
             h_out = empty_dummy(k)
         if save_for_bwd and not return_intermediate_states:
@@ -503,9 +507,9 @@ def _chunk_kda_fwd_fake(
         Aqk = k.new_empty(B, T, HV, chunk_size)
         Akk = k.new_empty(B, T, HV, chunk_size)
         q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
-        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
         beta_post = torch.empty_like(beta) if use_beta_sigmoid_in_kernel else empty_dummy(beta)
         cp_n = cp_h0_batch_size(cp_group_name, cp_meta)
         if cp_n > 0:
@@ -1316,6 +1320,35 @@ def chunk_kda(
 
     if scale is None:
         scale = K ** -0.5
+    if not torch.compiler.is_compiling():
+        return ChunkKDAFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log,
+            dt_bias,
+            scale,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+            use_gate_in_kernel,
+            use_beta_sigmoid_in_kernel,
+            allow_neg_eigval,
+            state_v_first,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            safe_gate,
+            lower_bound,
+            chunk_size,
+            disable_recompute,
+            return_intermediate_states,
+            cp_context,
+            use_graph,
+            max_num_seqs,
+            chunk_indices,
+        )
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
     o, final_state, h, *_ = _chunk_kda_fwd_op(
         q,

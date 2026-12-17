@@ -453,7 +453,10 @@ def token_shift(
         if x.ndim != 3 or x.shape[0] != 1:
             raise ValueError(f"Expected input shape [1, T, D] when `cu_seqlens` is provided, got {tuple(x.shape)}.")
 
-    y, cache_out = _token_shift_fwd_op(x, cu_seqlens, cache, bool(output_cache), chunk_indices, cu_seqlens_cpu, 64)
+    if not torch.compiler.is_compiling():
+        y, cache_out = TokenShift.apply(x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu)
+    else:
+        y, cache_out = _token_shift_fwd_op(x, cu_seqlens, cache, bool(output_cache), chunk_indices, cu_seqlens_cpu, 64)
     if output_cache:
         return y, cache_out
     return y

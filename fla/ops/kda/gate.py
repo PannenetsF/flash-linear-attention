@@ -483,4 +483,6 @@ def fused_kda_gate(
     Returns:
         Output tensor of shape `[..., H, K]`.
     """
+    if not torch.compiler.is_compiling():
+        return KDAGateFunction.apply(g, A_log, dt_bias, lower_bound, output_dtype)
     return _fused_kda_gate_fwd_op(g, A_log, dt_bias, lower_bound, output_dtype)

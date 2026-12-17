@@ -135,6 +135,11 @@ def _chunk_triadic_gdn_fwd_op(
             else chunk_indices
         )
         save_states = disable_recompute and save_for_bwd
+        h_nt = (
+            varlen_nt_max(q.shape[1], chunk_size, cu_seqlens)
+            if (save_states and cu_seqlens is not None and chunk_indices is None)
+            else None
+        )
         g_cumsum, Ai, Aqk, h, v_new, o, final_state = chunk_triadic_gdn_fwd(
             q=q,
             k=k,
@@ -150,6 +155,7 @@ def _chunk_triadic_gdn_fwd_op(
             chunk_indices=chunk_indices_eff,
             chunk_size=chunk_size,
             save_states=save_states,
+            h_nt=h_nt,
         )
         final_state_out = final_state if final_state is not None else empty_dummy(k, torch.float32)
         if save_for_bwd:
@@ -157,10 +163,7 @@ def _chunk_triadic_gdn_fwd_op(
             Ai_out = Ai
             Aqk_out = Aqk
             if save_states and h is not None:
-                if cu_seqlens is not None and chunk_indices is None:
-                    h_out = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
-                else:
-                    h_out = h
+                h_out = pad_varlen_h(h, h_nt) if h_nt is not None else h
             else:
                 h_out = empty_dummy(k)
             v_new_out = v_new if (save_states and v_new is not None) else empty_dummy(v)
@@ -525,6 +528,22 @@ def chunk_triadic_gdn(
             )
     if scale is None:
         scale = K ** -0.5
+    if not torch.compiler.is_compiling():
+        return ChunkTriadicGDNFunction.apply(
+            q,
+            k,
+            v,
+            k2,
+            q2,
+            g,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            chunk_indices,
+            disable_recompute,
+        )
     o, final_state, *_ = _chunk_triadic_gdn_fwd_op(
         q,
         k,

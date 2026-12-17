@@ -48,6 +48,7 @@ def chunk_kda_fwd(
     chunk_size: int = 64,
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
+    h_nt: int | None = None,
 ):
     B, T, _, K = q.shape
     HV = v.shape[2]
@@ -205,6 +206,7 @@ def chunk_kda_fwd(
             cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
+            **({"h_nt": h_nt} if h_nt is not None else {}),
         )
 
         o = chunk_gla_fwd_o_gk(

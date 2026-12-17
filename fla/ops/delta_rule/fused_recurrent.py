@@ -548,9 +548,9 @@ def _fused_recurrent_delta_rule_fwd_fake(
     if save_for_bwd:
         u = torch.empty_like(v)
         q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
-        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
     else:
         u = empty_dummy(v)
         q_norm = empty_dummy(q)
@@ -777,6 +777,18 @@ def fused_recurrent_delta_rule(
         assert scale > 0, "scale must be positive"
     if beta is None:
         beta = torch.ones_like(q[..., 0])
+    if not torch.compiler.is_compiling():
+        return FusedRecurrentFunction.apply(
+            q,
+            k,
+            v,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+            cu_seqlens,
+        )
     o, final_state, *_ = _fused_recurrent_delta_rule_fwd_op(
         q,
         k,

@@ -37,6 +37,7 @@ def chunk_gated_delta_rule_fwd(
     return_intermediate_states: bool = False,
     disable_recompute: bool = False,
     use_graph: bool = False,
+    h_nt: int | None = None,
 ):
     g_input = g if use_gate_in_kernel else None
     g = chunk_gate_cumsum_fwd(
@@ -87,6 +88,7 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_offsets=chunk_offsets,
+        **({"h_nt": h_nt} if h_nt is not None else {}),
     )
 
     if cp_context is not None:

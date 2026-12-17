@@ -571,5 +571,7 @@ def fused_addcmul_rwkv7(
     """
     if hidden_states.shape[1] == 1:
         return naive_addcmul_rwkv7(hidden_states=hidden_states, delta=delta, xr=xr, xw=xw, xk=xk, xv=xv, xa=xa, xg=xg)
+    if not torch.compiler.is_compiling():
+        return FusedAddcmulRWKV7Function.apply(hidden_states, delta, xr, xw, xk, xv, xa, xg)
     yr, yw, yk, yv, ya, yg = _fused_addcmul_rwkv7_fwd_op(hidden_states, delta, xr, xw, xk, xv, xa, xg)
     return yr, yw, yk, yv, ya, yg if xg is not None else None

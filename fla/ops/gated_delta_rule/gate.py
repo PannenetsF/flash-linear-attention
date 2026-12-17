@@ -322,4 +322,6 @@ def fused_gdn_gate(
     Returns:
         Output tensor of shape `[..., HV]`.
     """
+    if not torch.compiler.is_compiling():
+        return GDNGateFunction.apply(g, A_log, dt_bias, output_dtype)
     return _fused_gdn_gate_fwd_op(g, A_log, dt_bias, output_dtype)

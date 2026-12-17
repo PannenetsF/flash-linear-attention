@@ -285,6 +285,12 @@ def _chunk_gated_delta_rule_fwd_op(
         else:
             chunk_indices_eff = chunk_indices
 
+        need_h = return_intermediate_states or (disable_recompute and save_for_bwd)
+        h_nt = (
+            varlen_nt_max(q.shape[1], chunk_size, cu_seqlens)
+            if (need_h and not return_intermediate_states and cu_seqlens is not None and not use_graph and chunk_indices is None)
+            else None
+        )
         g_cumsum, o, A, final_state, cp_h0, _g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
             q=q_norm,
             k=k_norm,
@@ -306,15 +312,12 @@ def _chunk_gated_delta_rule_fwd_op(
             return_intermediate_states=return_intermediate_states,
             disable_recompute=disable_recompute,
             use_graph=use_graph and cu_seqlens is not None,
+            h_nt=h_nt,
         )
         o = o.to(q.dtype)
         final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
-        need_h = return_intermediate_states or (disable_recompute and save_for_bwd)
         if need_h and h is not None:
-            if not return_intermediate_states and cu_seqlens is not None and not use_graph and chunk_indices is None:
-                h_out = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
-            else:
-                h_out = h
+            h_out = pad_varlen_h(h, h_nt) if h_nt is not None else h
         else:
             h_out = empty_dummy(k)
         if save_for_bwd and not return_intermediate_states:
@@ -431,9 +434,9 @@ def _chunk_gated_delta_rule_fwd_fake(
         g_out = torch.empty_like(g, dtype=torch.float32)
         A = k.new_empty(B, T, HV, chunk_size)
         q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
-        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
         beta_post = torch.empty_like(beta) if use_beta_sigmoid_in_kernel else empty_dummy(beta)
         cp_n = cp_h0_batch_size(cp_group_name, cp_meta)
         if cp_n > 0:
@@ -1084,6 +1087,32 @@ def chunk_gated_delta_rule(
 
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if not torch.compiler.is_compiling():
+        return ChunkGatedDeltaRuleFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            state_v_first,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            chunk_indices,
+            use_qk_l2norm_in_kernel,
+            use_gate_in_kernel,
+            A_log,
+            dt_bias,
+            use_beta_sigmoid_in_kernel,
+            allow_neg_eigval,
+            cp_context,
+            chunk_size,
+            return_intermediate_states,
+            disable_recompute,
+            use_graph,
+        )
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
     o, final_state, h, *_ = _chunk_gated_delta_rule_fwd_op(
         q,

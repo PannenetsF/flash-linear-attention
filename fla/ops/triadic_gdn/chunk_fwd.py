@@ -352,6 +352,7 @@ def chunk_triadic_gdn_fwd_h(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
     chunk_size: int = 64,
+    h_nt: int | None = None,
 ):
     """
     Runs the chunk recurrence. Computes the output when `q` is given,
@@ -366,7 +367,8 @@ def chunk_triadic_gdn_fwd_h(
     BV, num_warps = get_state_block_size(K, E)
 
     o = torch.empty_like(v) if q is not None else None
-    h = k.new_empty(B, NT, H, E, K, V) if save_states else None
+    NT_h = max(NT, h_nt) if h_nt is not None else NT
+    h = k.new_empty(B, NT_h, H, E, K, V) if save_states else None
     v_new = torch.empty_like(v) if save_states else None
     final_state = k.new_empty(N, H, E, K, V, dtype=torch.float32) if output_final_state else None
     chunk_triadic_gdn_fwd_kernel_h[(triton.cdiv(V, BV), N * H)](
@@ -416,6 +418,7 @@ def chunk_triadic_gdn_fwd(
     chunk_indices: torch.LongTensor | None = None,
     chunk_size: int = 64,
     save_states: bool = False,
+    h_nt: int | None = None,
 ):
     if cu_seqlens is not None and chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
@@ -449,5 +452,6 @@ def chunk_triadic_gdn_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
+        h_nt=h_nt,
     )
     return g, Ai, Aqk, h, v_new, o, final_state

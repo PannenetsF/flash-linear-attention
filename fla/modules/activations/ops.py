@@ -787,25 +787,29 @@ def sigmoidglu_fwdbwd_kernel(
         tl.store(z + row * stride_z_row + col, b_z.to(z.dtype.element_ty), mask=mask)
 
 
+def _sigmoidglu_fwd_impl(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    assert x.shape == y.shape, f"sigmoidglu_fwd: shape mismatch x={x.shape} y={y.shape}"
+    x, stride_x_row = prepare_input(x=x)
+    y, stride_y_row = prepare_input(x=y)
+    T, D = x.numel(), x.shape[-1]
+    z = alloc_output(x=x, contiguous=output_contiguous)
+    sigmoidglu_fwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
+        x=x,
+        y=y,
+        z=z,
+        stride_x_row=stride_x_row,
+        stride_y_row=stride_y_row,
+        stride_z_row=D,
+        T=T,
+        D=D,
+    )
+    return z
+
+
 @torch.library.custom_op("fla::sigmoidglu_fwd", mutates_args=())
 def _sigmoidglu_fwd_op(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     with custom_op_ctx(x):
-        assert x.shape == y.shape, f"sigmoidglu_fwd: shape mismatch x={x.shape} y={y.shape}"
-        x, stride_x_row = prepare_input(x=x)
-        y, stride_y_row = prepare_input(x=y)
-        T, D = x.numel(), x.shape[-1]
-        z = alloc_output(x=x, contiguous=output_contiguous)
-        sigmoidglu_fwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
-            x=x,
-            y=y,
-            z=z,
-            stride_x_row=stride_x_row,
-            stride_y_row=stride_y_row,
-            stride_z_row=D,
-            T=T,
-            D=D,
-        )
-        return z
+        return _sigmoidglu_fwd_impl(x, y, output_contiguous)
 
 
 @_sigmoidglu_fwd_op.register_fake
@@ -815,7 +819,46 @@ def _sigmoidglu_fwd_fake(x: torch.Tensor, y: torch.Tensor, output_contiguous: bo
 
 
 def sigmoidglu_fwd(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _sigmoidglu_fwd_impl(x, y, output_contiguous)
     return _sigmoidglu_fwd_op(x, y, bool(output_contiguous))
+
+
+def _sigmoidglu_fwdbwd_impl(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    g: torch.Tensor,
+    use_weight: bool = False,
+    output_contiguous: bool = False,
+):
+    assert x.shape == y.shape == g.shape, f"sigmoidglu_fwdbwd: shape mismatch x={x.shape} y={y.shape} g={g.shape}"
+    x, stride_x_row = prepare_input(x=x)
+    y, stride_y_row = prepare_input(x=y)
+    g, stride_g_row = prepare_input(x=g)
+    T, D = x.numel(), x.shape[-1]
+    dx = alloc_output(x=x, contiguous=output_contiguous)
+    dy = alloc_output(x=y, contiguous=output_contiguous)
+    if use_weight:
+        z = alloc_output(x=x, contiguous=output_contiguous)
+    else:
+        z = None
+    sigmoidglu_fwdbwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
+        x=x,
+        y=y,
+        g=g,
+        dx=dx,
+        dy=dy,
+        z=z,
+        stride_x_row=stride_x_row,
+        stride_y_row=stride_y_row,
+        stride_g_row=stride_g_row,
+        stride_dx_row=D,
+        stride_dy_row=D,
+        stride_z_row=D if z is not None else 0,
+        T=T,
+        D=D,
+    )
+    return dx, dy, z
 
 
 @torch.library.custom_op("fla::sigmoidglu_fwdbwd", mutates_args=())
@@ -827,33 +870,7 @@ def _sigmoidglu_fwdbwd_op(
     output_contiguous: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     with custom_op_ctx(x):
-        assert x.shape == y.shape == g.shape, f"sigmoidglu_fwdbwd: shape mismatch x={x.shape} y={y.shape} g={g.shape}"
-        x, stride_x_row = prepare_input(x=x)
-        y, stride_y_row = prepare_input(x=y)
-        g, stride_g_row = prepare_input(x=g)
-        T, D = x.numel(), x.shape[-1]
-        dx = alloc_output(x=x, contiguous=output_contiguous)
-        dy = alloc_output(x=y, contiguous=output_contiguous)
-        if use_weight:
-            z = alloc_output(x=x, contiguous=output_contiguous)
-        else:
-            z = None
-        sigmoidglu_fwdbwd_kernel[lambda meta: (triton.cdiv(T, meta['B']),)](
-            x=x,
-            y=y,
-            g=g,
-            dx=dx,
-            dy=dy,
-            z=z,
-            stride_x_row=stride_x_row,
-            stride_y_row=stride_y_row,
-            stride_g_row=stride_g_row,
-            stride_dx_row=D,
-            stride_dy_row=D,
-            stride_z_row=D if z is not None else 0,
-            T=T,
-            D=D,
-        )
+        dx, dy, z = _sigmoidglu_fwdbwd_impl(x, y, g, use_weight, output_contiguous)
         return dx, dy, z if z is not None else empty_dummy(x)
 
 
@@ -879,7 +896,10 @@ def sigmoidglu_fwdbwd(
     use_weight: bool = False,
     output_contiguous: bool = False,
 ):
-    dx, dy, z = _sigmoidglu_fwdbwd_op(x, y, g, bool(use_weight), bool(output_contiguous))
+    if not torch.compiler.is_compiling():
+        dx, dy, z = _sigmoidglu_fwdbwd_impl(x, y, g, use_weight, output_contiguous)
+    else:
+        dx, dy, z = _sigmoidglu_fwdbwd_op(x, y, g, bool(use_weight), bool(output_contiguous))
     if use_weight:
         return dx, dy, z
     return dx, dy

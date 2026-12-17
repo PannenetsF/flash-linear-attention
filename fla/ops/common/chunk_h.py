@@ -324,6 +324,7 @@ def chunk_fwd_h(
     split_size: int | None = None,
     states_in_fp32: bool = False,
     chunk_indices: torch.LongTensor | None = None,
+    h_nt: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
@@ -339,7 +340,8 @@ def chunk_fwd_h(
 
     # `state_v_first` stores the states in V-first `[V, K]` layout instead of `[K, V]`
     state_shape = (V, K) if state_v_first else (K, V)
-    h = k.new_empty(B, NS, H, *state_shape, dtype=k.dtype if not states_in_fp32 else torch.float)
+    NS_h = max(NS, h_nt) if h_nt is not None else NS
+    h = k.new_empty(B, NS_h, H, *state_shape, dtype=k.dtype if not states_in_fp32 else torch.float)
     ht = k.new_empty(N, H, *state_shape, dtype=torch.float) if output_final_state else None
     def grid(meta): return (triton.cdiv(K, meta['BK']) * triton.cdiv(V, meta['BV']) * N * H,)
     chunk_fwd_kernel_h[grid](

@@ -692,6 +692,18 @@ def fused_recurrent_slstm(
     else:
         h0 = c0 = n0 = m0 = None
 
+    if not torch.compiler.is_compiling():
+        return FusedRecurrentSLSTMFunction.apply(
+            x,
+            recurrent_weight,
+            h0,
+            c0,
+            n0,
+            m0,
+            output_final_state,
+            cu_seqlens,
+        )
+
     y, ht, ct, nt, mt, *_ = _fused_recurrent_slstm_fwd_op(
         x,
         recurrent_weight,

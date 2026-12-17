@@ -2128,6 +2128,19 @@ def chunk_log_linear_attn(
     if scale is None:
         scale = q.shape[-1] ** -0.5
 
+    if not torch.compiler.is_compiling():
+        return ChunkLogLinearAttentionFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            level_scales,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            scale,
+        )
+
     if initial_state is not None:
         h0 = initial_state.ht
         offsets = initial_state.offsets

@@ -1586,6 +1586,20 @@ def chunk_rwkv6(
             )
     if scale is None:
         scale = r.shape[-1] ** -0.5
+    if not torch.compiler.is_compiling():
+        return ChunkRWKV6Function.apply(
+            r,
+            k,
+            v,
+            w,
+            u,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            chunk_size,
+        )
     if chunk_size is None:
         chunk_size = 64
     o, final_state, _ = _chunk_rwkv6_fwd_op(

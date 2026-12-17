@@ -417,9 +417,9 @@ def _chunk_gated_oja_rule_fwd_fake(
         gv_out = torch.empty_like(gv, dtype=torch.float32)
         A = k.new_empty(B, T, H, chunk_size)
         q_norm = torch.empty_like(q) if use_q_l2norm else empty_dummy(q)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_q_l2norm else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_q_l2norm else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k) if use_k_l2norm else empty_dummy(k)
-        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_k_l2norm else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_k_l2norm else empty_dummy(k, torch.float32)
     else:
         gv_out = empty_dummy(gv, torch.float32)
         A = empty_dummy(k)
@@ -658,6 +658,22 @@ def chunk_gated_oja_rule(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if not torch.compiler.is_compiling():
+        return ChunkOJAFunction.apply(
+            q,
+            k,
+            v,
+            gv,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            use_q_l2norm,
+            use_k_l2norm,
+            chunk_size,
+        )
     o, final_state, *_ = _chunk_gated_oja_rule_fwd_op(
         q,
         k,

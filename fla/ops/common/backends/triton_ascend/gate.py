@@ -74,15 +74,19 @@ def fused_beta_sigmoid_bwd_kernel(x, dy, dx, scale, n_elements, BLOCK_SIZE: tl.c
     tl.store(dx + offs, b_dx.to(dx.dtype.element_ty), mask=mask)
 
 
+def _fused_beta_sigmoid_fwd_npu_impl(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    x = x.contiguous()
+    y = torch.empty_like(x, dtype=torch.float32)
+    n_elements = x.numel()
+    grid, block = _beta_sigmoid_launch_config(n_elements=n_elements, is_backward=False)
+    fused_beta_sigmoid_fwd_kernel[grid](x=x, y=y, scale=scale, n_elements=n_elements, BLOCK_SIZE=block)
+    return y
+
+
 @torch.library.custom_op("fla::fused_beta_sigmoid_fwd_npu", mutates_args=())
 def _fused_beta_sigmoid_fwd_npu_op(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     with custom_op_ctx(x):
-        x = x.contiguous()
-        y = torch.empty_like(x, dtype=torch.float32)
-        n_elements = x.numel()
-        grid, block = _beta_sigmoid_launch_config(n_elements=n_elements, is_backward=False)
-        fused_beta_sigmoid_fwd_kernel[grid](x=x, y=y, scale=scale, n_elements=n_elements, BLOCK_SIZE=block)
-        return y
+        return _fused_beta_sigmoid_fwd_npu_impl(x, scale)
 
 
 @_fused_beta_sigmoid_fwd_npu_op.register_fake
@@ -92,19 +96,25 @@ def _fused_beta_sigmoid_fwd_npu_fake(x: torch.Tensor, scale: float = 1.0) -> tor
 
 @register(fused_beta_sigmoid_fwd, backend=TritonAscendBackend)
 def fused_beta_sigmoid_fwd_npu(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _fused_beta_sigmoid_fwd_npu_impl(x, scale)
     return _fused_beta_sigmoid_fwd_npu_op(x, float(scale))
+
+
+def _fused_beta_sigmoid_bwd_npu_impl(x: torch.Tensor, dy: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    x = x.contiguous()
+    dy = dy.contiguous()
+    dx = torch.empty_like(x)
+    n_elements = x.numel()
+    grid, block = _beta_sigmoid_launch_config(n_elements=n_elements, is_backward=True)
+    fused_beta_sigmoid_bwd_kernel[grid](x=x, dy=dy, dx=dx, scale=scale, n_elements=n_elements, BLOCK_SIZE=block)
+    return dx
 
 
 @torch.library.custom_op("fla::fused_beta_sigmoid_bwd_npu", mutates_args=())
 def _fused_beta_sigmoid_bwd_npu_op(x: torch.Tensor, dy: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     with custom_op_ctx(x):
-        x = x.contiguous()
-        dy = dy.contiguous()
-        dx = torch.empty_like(x)
-        n_elements = x.numel()
-        grid, block = _beta_sigmoid_launch_config(n_elements=n_elements, is_backward=True)
-        fused_beta_sigmoid_bwd_kernel[grid](x=x, dy=dy, dx=dx, scale=scale, n_elements=n_elements, BLOCK_SIZE=block)
-        return dx
+        return _fused_beta_sigmoid_bwd_npu_impl(x, dy, scale)
 
 
 @_fused_beta_sigmoid_bwd_npu_op.register_fake
@@ -114,6 +124,8 @@ def _fused_beta_sigmoid_bwd_npu_fake(x: torch.Tensor, dy: torch.Tensor, scale: f
 
 @register(fused_beta_sigmoid_bwd, backend=TritonAscendBackend)
 def fused_beta_sigmoid_bwd_npu(x: torch.Tensor, dy: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _fused_beta_sigmoid_bwd_npu_impl(x, dy, scale)
     return _fused_beta_sigmoid_bwd_npu_op(x, dy, float(scale))
 
 

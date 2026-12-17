@@ -608,6 +608,8 @@ def parallel_path_attn(
     if g is not None:
         assert g.shape[:3] == q.shape[:3], 'g should have the same number of heads as q'
     assert q.shape[-2] % k.shape[-2] == 0, 'the number of query heads should be divisible by the number of key heads'
+    if not torch.compiler.is_compiling():
+        return ParallelPATHAttentionFunction.apply(q, k, v, w, beta, g, scale, cu_seqlens, use_cache)
     o, k_cache, *_ = _parallel_path_attn_fwd_op(
         q,
         k,

@@ -377,6 +377,7 @@ def chunk_fwd_h_npu(
     split_size: int | None = None,
     states_in_fp32: bool = False,
     chunk_indices: torch.LongTensor | None = None,
+    h_nt: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size

@@ -74,6 +74,7 @@ def chunk_dplr_fwd(
     chunk_indices: torch.LongTensor | None = None,
     disable_recompute: bool = False,
     cp_context: FLACPContext | None = None,
+    h_nt: int | None = None,
 ):
     gi, ge = chunk_rwkv6_fwd_cumsum(
         gk,
@@ -136,6 +137,7 @@ def chunk_dplr_fwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
+        h_nt=h_nt,
     )
 
     if cp_context is not None:
@@ -182,6 +184,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
         chunk_size: int | None = None,
         disable_recompute: bool = False,
         cp_context: FLACPContext | None = None,
+        chunk_indices: torch.LongTensor | None = None,
     ):
         if chunk_size is None:
             if TRITON_ABOVE_3_4_0 and lower_bound is not None and gate_bound_is_safe(lower_bound, 64):
@@ -201,8 +204,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             # the caller-asserted gate bound licenses the same centered
             # tensor-core scheme as safe_gate=True
             safe_gate = True
-        chunk_indices = None
-        if cu_seqlens is not None:
+        if cu_seqlens is not None and chunk_indices is None:
             chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
 
         # retain the CP boundary states for backward recomputation
@@ -462,7 +464,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
 
         return (
             dq.to(q), dk.to(k), dv.to(v), da.to(a), db.to(b), dgk.to(gk),
-            None, dh0, None, None, None, None, None, None, None, None,
+            None, dh0, None, None, None, None, None, None, None, None, None,
         )
 
 
@@ -700,6 +702,11 @@ def _chunk_dplr_delta_rule_triton_fwd_op(
             else chunk_indices
         )
         need_cache = disable_recompute and save_for_bwd
+        h_nt = (
+            varlen_nt_max(q.shape[1], chunk_size, cu_seqlens)
+            if (need_cache and cu_seqlens is not None and chunk_indices is None)
+            else None
+        )
         o, final_state, cp_h0, cache = chunk_dplr_fwd(
             q=q,
             k=k,
@@ -716,6 +723,7 @@ def _chunk_dplr_delta_rule_triton_fwd_op(
             chunk_indices=chunk_indices_eff,
             disable_recompute=need_cache,
             cp_context=cp_context,
+            h_nt=h_nt,
         )
         o = o.to(q.dtype)
         final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
@@ -726,8 +734,8 @@ def _chunk_dplr_delta_rule_triton_fwd_op(
         )
         if need_cache and cache is not None:
             gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv = cache
-            if cu_seqlens is not None and chunk_indices is None:
-                h = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
+            if h_nt is not None:
+                h = pad_varlen_h(h, h_nt)
         else:
             gi = empty_dummy(gk, torch.float32)
             ge = empty_dummy(gk, torch.float32)
@@ -1338,6 +1346,26 @@ def chunk_dplr_delta_rule(
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
     scale = k.shape[-1] ** -0.5 if scale is None else scale
+    if not torch.compiler.is_compiling():
+        return ChunkDPLRDeltaRuleFunction.apply(
+            q,
+            k,
+            v,
+            a,
+            b,
+            gk,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            safe_gate,
+            lower_bound,
+            chunk_size,
+            disable_recompute,
+            cp_context,
+            chunk_indices,
+        )
     if chunk_size is None:
         if TRITON_ABOVE_3_4_0 and lower_bound is not None and gate_bound_is_safe(lower_bound, 64):
             chunk_size = 64

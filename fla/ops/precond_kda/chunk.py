@@ -57,6 +57,7 @@ def chunk_precond_kda_fwd(
     eps: float = 1e-6,
     log_atk_scale: torch.Tensor = None,
     transpose_state_layout: bool = False,
+    h_nt: int | None = None,
 ):
     """
     Forward pass for preconditioned KDA.
@@ -125,6 +126,7 @@ def chunk_precond_kda_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         state_v_first=transpose_state_layout,
+        **({"h_nt": h_nt} if h_nt is not None else {}),
     )
 
     # Step 4: Output computation
@@ -679,6 +681,12 @@ def _chunk_precond_kda_fwd_op(
             chunk_indices=ci,
             use_gate=use_gate_in_kernel,
         )
+        need_h = return_intermediate_states or (save_for_bwd and disable_recompute)
+        h_nt = (
+            varlen_nt_max(q.shape[1], chunk_size, cu_seqlens)
+            if (need_h and not return_intermediate_states and cu_seqlens is not None and chunk_indices is None)
+            else None
+        )
         o, Aqk, Akk, final_state, at, w, u, kg, v_new, h = chunk_precond_kda_fwd(
             q=q_norm,
             k=k_norm,
@@ -702,16 +710,13 @@ def _chunk_precond_kda_fwd_op(
             eps=eps,
             log_atk_scale=log_atk_scale_eff,
             transpose_state_layout=transpose_state_layout,
+            h_nt=h_nt,
         )
         o = o.to(q.dtype)
         final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
         at_out = at if at is not None else empty_dummy(q, torch.float32)
-        need_h = return_intermediate_states or (save_for_bwd and disable_recompute)
         if need_h:
-            if not return_intermediate_states and cu_seqlens is not None and chunk_indices is None:
-                h_out = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
-            else:
-                h_out = h
+            h_out = pad_varlen_h(h, h_nt) if h_nt is not None else h
         else:
             h_out = empty_dummy(k)
         if save_for_bwd:
@@ -833,9 +838,9 @@ def _chunk_precond_kda_fwd_fake(
         Aqk = k.new_empty(B, T, H, chunk_size)
         Akk = k.new_empty(B, T, H, chunk_size)
         q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
-        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
         if disable_recompute:
             w = torch.empty_like(k)
             u = torch.empty_like(v)
@@ -1554,6 +1559,41 @@ def chunk_precond_kda(
     if use_gate_in_kernel:
         assert "A_log" in kwargs, "A_log must be provided when use_gate_in_kernel=True."
         A_log, dt_bias = kwargs["A_log"], kwargs.get("dt_bias")
+
+    if not torch.compiler.is_compiling():
+        H = k.shape[2]
+        if log_atk_scale is None:
+            log_atk_scale = torch.full((H,), -0.2, device=k.device, dtype=torch.float32)
+        return ChunkPrecondKDAFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            g_atk,
+            beta_atk,
+            beta,
+            scale,
+            initial_state,
+            initial_A_state,
+            output_final_state,
+            True,   # use_qk_l2norm_in_kernel (always True)
+            use_gate_in_kernel,
+            A_log,
+            dt_bias,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            chunk_indices,
+            safe_gate,
+            cp_context,
+            transpose_state_layout,
+            x,
+            eps,
+            log_atk_scale,
+            lower_bound,
+            solve_tril_precision,
+            disable_recompute,
+            return_intermediate_states,
+        )
 
     o, final_state, at, h, *_ = _chunk_precond_kda_fwd_op(
         q,

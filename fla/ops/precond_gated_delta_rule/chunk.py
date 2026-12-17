@@ -547,9 +547,9 @@ def _chunk_precond_gated_delta_rule_fwd_fake(
         g_out = torch.empty_like(g, dtype=torch.float32)
         A = k.new_empty(B, T, HV, 64)
         q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
-        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
     else:
         g_out = empty_dummy(g, torch.float32)
         A = empty_dummy(k)
@@ -1033,6 +1033,29 @@ def chunk_precond_gated_delta_rule(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
+
+    if not torch.compiler.is_compiling():
+        return ChunkPrecondGatedDeltaRuleFunction.apply(
+            q,
+            k,
+            v,
+            g_atk,
+            g,
+            beta_atk,
+            beta,
+            scale,
+            initial_state,
+            initial_A_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            cp_context,
+            transpose_state_layout,
+            x,
+            eps,
+            log_atk_scale,
+        )
 
     o, h_final, a_final, *_ = _chunk_precond_gated_delta_rule_fwd_op(
         q,

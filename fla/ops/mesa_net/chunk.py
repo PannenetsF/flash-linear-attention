@@ -458,9 +458,9 @@ def _chunk_mesa_net_fwd_fake(
         g_out = torch.empty_like(g, dtype=torch.float32)
         q_star = torch.empty_like(q, dtype=torch.float16)
         q_norm = torch.empty_like(q, dtype=torch.float16) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float16)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k, dtype=torch.float16) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float16)
-        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
     else:
         g_out = empty_dummy(g, torch.float32)
         q_star = empty_dummy(q, torch.float16)
@@ -815,6 +815,22 @@ def chunk_mesa_net(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {h_kv_init.shape[0]}.",
             )
+    if not torch.compiler.is_compiling():
+        return ChunkMesaNetFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            lamb,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            max_CG_iteration,
+            h_kk_init,
+            h_kv_init,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+        )
     o, final_state_kk, final_state_kv, *_ = _chunk_mesa_net_fwd_op(
         q,
         k,

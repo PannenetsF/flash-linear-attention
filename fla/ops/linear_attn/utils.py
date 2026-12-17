@@ -137,7 +137,7 @@ def _stateful_normalize_fwd_op(
                 z_state_out = k_cum.new_zeros(len(cu_seqlens) - 1, 1, *k.shape[2:])
             z_state_out = torch.where(nonempty, z_state_out, z_init if z_init is not None else 0).contiguous()
         else:
-            z_state_out = (k_cum[:, :1] if reverse else k_cum[:, -1:]).contiguous()
+            z_state_out = (k_cum[:, :1] if reverse else k_cum[:, -1:]).clone()
         k_cum_out = k_cum if save_for_bwd else empty_dummy(k, torch.float32)
         denom_out = denom if save_for_bwd else empty_dummy(q, torch.float32)
         return o_out, z_state_out, k_cum_out, denom_out
@@ -302,6 +302,8 @@ def normalize_with_z_state(
     boundary needed to chain into the next chunk. Varlen path broadcasts z_init and
     extracts the boundary per-sequence.
     """
+    if not torch.compiler.is_compiling():
+        return StatefulNormalizeFunction.apply(o, q, k, scale, z_init, reverse, cu_seqlens)
     o_out, z_state_out, _, _ = _stateful_normalize_fwd_op(
         o,
         q,

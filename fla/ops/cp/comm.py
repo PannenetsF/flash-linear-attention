@@ -267,6 +267,10 @@ def send_recv(
         torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
             Received tensor `recv` when `length` is `None`, or `(x_view, recv)` when `length` is provided.
     """
+    if not torch.compiler.is_compiling():
+        if length is None:
+            return SendRecvFunction.apply(x, group, reverse)
+        return SendRecvSliceFunction.apply(x, group, length, dim, reverse)
     group_name = pack_process_group(group)
     if length is None:
         return _send_recv_fwd_op(x, bool(reverse), group_name)
@@ -521,6 +525,8 @@ def send_recv_zigzag(
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             `(x_view, front_recv, back_recv)` corresponding to `x` and the received front and back boundary slices.
     """
+    if not torch.compiler.is_compiling():
+        return SendRecvZigzagFunction.apply(x, group, length, dim, reverse)
     dim = dim % x.ndim
     T = x.shape[dim]
     if length <= 0:

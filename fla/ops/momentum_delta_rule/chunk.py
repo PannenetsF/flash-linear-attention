@@ -216,11 +216,11 @@ def _chunk_momentum_delta_rule_fwd_fake(
             final_S,
             final_M,
             torch.empty_like(q),
-            q.new_empty(B * T * H, dtype=torch.float32),
+            q.new_empty(q.shape[:-1], dtype=torch.float32),
             torch.empty_like(k),
-            k.new_empty(B * T * H, dtype=torch.float32),
+            k.new_empty(k.shape[:-1], dtype=torch.float32),
             torch.empty_like(p),
-            p.new_empty(B * T * H, dtype=torch.float32),
+            p.new_empty(p.shape[:-1], dtype=torch.float32),
         )
     return (
         o,
@@ -507,6 +507,13 @@ def chunk_momentum_delta_rule(q, k, v, log_alpha, log_mu, p=None, beta=None, eta
     if cu_seqlens is not None:
         raise NotImplementedError(
             "Variable-length `cu_seqlens` is not yet supported for the full momentum reference path.")
+    if not torch.compiler.is_compiling():
+        o, final_S, final_M = ChunkMomentumDeltaRuleFunction.apply(
+            q, k, v, p, log_alpha, log_mu, beta, eta, scale, initial_S, initial_M,
+            output_final_state, cu_seqlens, use_qk_l2norm_in_kernel, use_p_times_alpha, chunk_size,
+        )
+        final_state = torch.stack([final_S, final_M], dim=0) if output_final_state else None
+        return o, final_state
     o, final_S, final_M, *_ = _chunk_momentum_delta_rule_fwd_op(
         q,
         k,

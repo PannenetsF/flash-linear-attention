@@ -429,11 +429,11 @@ def _chunk_comba_fwd_fake(
         g_out = torch.empty_like(g, dtype=torch.float32)
         A = k.new_empty(B, T, HV, 64)
         q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
-        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
         p_norm = torch.empty_like(p) if use_qk_l2norm_in_kernel else empty_dummy(p)
-        p_rstd = p.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(p, torch.float32)
+        p_rstd = p.new_empty(p.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(p, torch.float32)
     else:
         g0 = empty_dummy(g, torch.float32)
         g_out = empty_dummy(g, torch.float32)
@@ -750,6 +750,21 @@ def chunk_comba(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if not torch.compiler.is_compiling():
+        return ChunkCombaFunction.apply(
+            q,
+            k,
+            v,
+            p,
+            g,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+            cu_seqlens,
+            cu_seqlens_cpu,
+        )
     o, final_state, *_ = _chunk_comba_fwd_op(
         q,
         k,

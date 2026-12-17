@@ -508,21 +508,33 @@ def chunk_gka(
         `chunk_simple_gla` kernels it relies on hit illegal memory accesses, so a `RuntimeError` is raised instead.
     """
     h_kk0, h_kv0, scale = check_gka_inputs(q, k, v, g, gk, alpha, scale, num_iter, initial_state, cu_seqlens)
-    save_for_bwd = needs_backward(q, k, gk, h_kk0)
-
-    x, h_kk_out, _, _ = _chunk_gka_solve_fwd_op(
-        q,
-        k,
-        gk,
-        float(ridge_ratio),
-        int(num_iter),
-        h_kk0,
-        bool(output_final_state),
-        cu_seqlens,
-        cu_seqlens_cpu,
-        save_for_bwd,
-    )
-    h_kk = h_kk_out if output_final_state else None
+    if not torch.compiler.is_compiling():
+        x, h_kk = ChunkGKASolveFunction.apply(
+            q,
+            k,
+            gk,
+            ridge_ratio,
+            num_iter,
+            h_kk0,
+            output_final_state,
+            cu_seqlens,
+            cu_seqlens_cpu,
+        )
+    else:
+        save_for_bwd = needs_backward(q, k, gk, h_kk0)
+        x, h_kk_out, _, _ = _chunk_gka_solve_fwd_op(
+            q,
+            k,
+            gk,
+            float(ridge_ratio),
+            int(num_iter),
+            h_kk0,
+            bool(output_final_state),
+            cu_seqlens,
+            cu_seqlens_cpu,
+            save_for_bwd,
+        )
+        h_kk = h_kk_out if output_final_state else None
     q_mix = x if alpha is None else (q + alpha[..., None] * (x - q)).to(q.dtype)
     o, h_kv = chunk_simple_gla(
         q=q_mix,

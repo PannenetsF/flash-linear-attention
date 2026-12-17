@@ -590,6 +590,20 @@ def chunk_iplr_delta_rule(
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
     scale = k.shape[-1] ** -0.5 if scale is None else scale
+    if not torch.compiler.is_compiling():
+        return ChunkGeneralizedIPLRDeltaRuleFunction.apply(
+            q,
+            k,
+            v,
+            a,
+            b,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            chunk_size,
+        )
     if chunk_size is None:
         chunk_size = 64
     o, final_state = _chunk_iplr_delta_rule_fwd_op(

@@ -842,6 +842,18 @@ def fused_chunk(
         raise ValueError("Only one of `g` or `g_gamma` should be provided.")
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if not torch.compiler.is_compiling():
+        return FusedChunkFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            g_gamma,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+        )
     chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
     o, final_state, *_ = _fused_chunk_fwd_op(
         q,

@@ -432,5 +432,7 @@ def chunk_hgrn(
     initial_state: torch.Tensor = None,
     output_final_state: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if not torch.compiler.is_compiling():
+        return ChunkHGRNFunction.apply(x, g, initial_state, output_final_state)
     o, final_state = _chunk_hgrn_fwd_op(x, g, initial_state, output_final_state)
     return o, final_state if output_final_state else None

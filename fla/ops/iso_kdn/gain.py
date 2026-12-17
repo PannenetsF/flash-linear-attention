@@ -833,6 +833,18 @@ def iso_kdn_gain(
         info_scale = K
     if not info_scale > 0:
         raise ValueError(f"`info_scale` must be positive, got {info_scale}.")
+    if not torch.compiler.is_compiling():
+        chunk_indices = prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu) if cu_seqlens is not None else None
+        return IsoKDNGainFunction.apply(
+            g,
+            omega,
+            r,
+            info_scale / K,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            chunk_indices,
+        )
     beta, final_state, *_ = _iso_kdn_gain_fwd_op(
         g,
         omega,

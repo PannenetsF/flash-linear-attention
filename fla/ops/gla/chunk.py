@@ -1219,6 +1219,7 @@ def chunk_gla_fwd(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    h_nt: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if g_cumsum is None:
         g_cumsum = chunk_local_cumsum(
@@ -1242,6 +1243,7 @@ def chunk_gla_fwd(
         states_in_fp32=False,
         state_v_first=state_v_first,
         chunk_indices=chunk_indices,
+        **({"h_nt": h_nt} if h_nt is not None else {}),
     )
 
     # the intra A is kept in fp32
@@ -1395,16 +1397,15 @@ class ChunkGLAFunction(torch.autograd.Function):
         cu_seqlens,
         cu_seqlens_cpu,
         return_intermediate_states,
+        chunk_indices=None,
     ):
         chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
-        if cu_seqlens is not None:
+        if cu_seqlens is not None and chunk_indices is None:
             chunk_indices = prepare_chunk_indices(
                 cu_seqlens,
                 chunk_size,
                 cu_seqlens_cpu=cu_seqlens_cpu,
             )
-        else:
-            chunk_indices = None
 
         g_cumsum, A, h, ht, o = chunk_gla_fwd(
             q=q,
@@ -1456,7 +1457,7 @@ class ChunkGLAFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
         )
-        return dq.to(q), dk.to(k), dv.to(v), dg, None, dh0, None, None, None, None, None
+        return dq.to(q), dk.to(k), dv.to(v), dg, None, dh0, None, None, None, None, None, None
 
 
 @torch.library.custom_op("fla::chunk_gla_fwd", mutates_args=())
@@ -1828,6 +1829,21 @@ def chunk_gla(
         assert initial_state.dtype == torch.float32, "initial_state must be in float32."
     assert q.shape == k.shape == g.shape, "q, k, g must have the same shape."
     assert v.shape == (*q.shape[:3], v.shape[-1]), "v must be of shape (batch size, seq len, num of head, head dim)."
+    if not torch.compiler.is_compiling():
+        return ChunkGLAFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            scale,
+            initial_state,
+            output_final_state,
+            state_v_first,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            return_intermediate_states,
+            chunk_indices,
+        )
     save_for_bwd = (not return_intermediate_states) and needs_backward(q, k, v, g, initial_state)
     o, ht, h, _, _ = _chunk_gla_fwd_op(
         q,

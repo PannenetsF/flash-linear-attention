@@ -266,6 +266,27 @@ def causal_conv1d_cp(
             )
             initial_state = torch.cat((front_state, back_state), dim=0)
 
+    if not torch.compiler.is_compiling():
+        # import here to avoid circular dependency
+        from fla.modules.causal_conv1d.ops import CausalConv1dFunction
+
+        if chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        y, _ = CausalConv1dFunction.apply(
+            x,
+            weight,
+            bias,
+            residual,
+            initial_state,
+            False,
+            activation,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            chunk_indices,
+            chunk_size,
+        )
+        return y
+
     return _causal_conv1d_cp_fwd_op(
         x,
         weight,

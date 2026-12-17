@@ -384,13 +384,19 @@ def fused_recurrent_momentum_delta_rule(q, k, v, log_alpha, log_mu, p=None, beta
         assert_inference_only(q, k, v, p, log_alpha, log_mu, beta, eta, initial_S, initial_M)
     if inplace_final_state:
         assert initial_state is not None, "inplace_final_state=True requires an initial_state"
-    want_final_state = bool(output_final_state or inplace_final_state)
-    save_for_bwd = needs_backward(q, k, v, p, log_alpha, log_mu, beta, eta, initial_S, initial_M)
-    o, final_S, final_M, *_ = _fused_recurrent_momentum_delta_rule_fwd_op(
-        q, k, v, p, log_alpha, log_mu, beta, eta, float(scale), initial_S, initial_M,
-        want_final_state, cu_seqlens, bool(use_qk_l2norm_in_kernel), bool(use_p_times_alpha),
-        save_for_bwd,
-    )
+    if not torch.compiler.is_compiling():
+        o, final_S, final_M = FusedRecurrentMomentumDeltaRuleFunction.apply(
+            q, k, v, p, log_alpha, log_mu, beta, eta, scale, initial_S, initial_M,
+            output_final_state or inplace_final_state, cu_seqlens, use_qk_l2norm_in_kernel, use_p_times_alpha,
+        )
+    else:
+        want_final_state = bool(output_final_state or inplace_final_state)
+        save_for_bwd = needs_backward(q, k, v, p, log_alpha, log_mu, beta, eta, initial_S, initial_M)
+        o, final_S, final_M, *_ = _fused_recurrent_momentum_delta_rule_fwd_op(
+            q, k, v, p, log_alpha, log_mu, beta, eta, float(scale), initial_S, initial_M,
+            want_final_state, cu_seqlens, bool(use_qk_l2norm_in_kernel), bool(use_p_times_alpha),
+            save_for_bwd,
+        )
     if out is not None:
         assert out.shape == v.shape
         o = out.copy_(o)

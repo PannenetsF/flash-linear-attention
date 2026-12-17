@@ -330,6 +330,24 @@ def fused_recurrent_gka(
             `output_final_state=True`, else `None`.
     """
     h_kk0, h_kv0, scale = check_gka_inputs(q, k, v, g, gk, alpha, scale, num_iter, initial_state, cu_seqlens)
+    if not torch.compiler.is_compiling():
+        o, h_kk, h_kv = FusedRecurrentGKAFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            gk,
+            alpha,
+            scale,
+            ridge_ratio,
+            num_iter,
+            h_kk0,
+            h_kv0,
+            output_final_state,
+            cu_seqlens,
+        )
+        final_state = (h_kk, h_kv) if output_final_state else None
+        return o, final_state
     o, h_kk, h_kv = _fused_recurrent_gka_fwd_op(
         q,
         k,

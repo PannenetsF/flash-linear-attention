@@ -421,6 +421,8 @@ def fused_additive_gate(
         expected_shape = (N, 1, *x.shape[2:])
         if initial_state.shape != expected_shape:
             raise ValueError(f"initial_state must have shape {expected_shape}, got {tuple(initial_state.shape)}.")
+    if not torch.compiler.is_compiling():
+        return FusedAdditiveGateFunction.apply(x, initial_state, cu_seqlens, output_dtype, gate_dtype)
     k, g, final_state, _ = _fused_additive_gate_fwd_op(
         x,
         initial_state,

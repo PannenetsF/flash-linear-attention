@@ -289,9 +289,9 @@ def _chunk_gated_delta_product_fwd_fake(
         )
         A = k.new_empty(B, T_dp, H, 64)
         q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
-        k_rstd = k.new_empty(B * T_dp * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
         cp_n = cp_h0_batch_size(cp_group_name, cp_meta)
         if cp_n > 0:
             cp_h0 = q.new_empty(cp_n, H, K, V, dtype=torch.float32)
@@ -640,6 +640,22 @@ def chunk_gated_delta_product(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if not torch.compiler.is_compiling():
+        return ChunkGatedDeltaProductFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            num_householder,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            cp_context,
+        )
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
     o, final_state, *_ = _chunk_gated_delta_product_fwd_op(
         q,

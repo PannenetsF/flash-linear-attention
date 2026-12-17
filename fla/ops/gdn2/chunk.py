@@ -83,16 +83,15 @@ class ChunkGDN2Function(torch.autograd.Function):
         return_intermediate_states: bool,
         state_v_first: bool,
         cp_context: FLACPContext | None = None,
+        chunk_indices: torch.LongTensor | None = None,
     ):
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
             q, q_rstd = l2norm_fwd(q)
             k, k_rstd = l2norm_fwd(k)
 
-        chunk_indices = (
-            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-            if cu_seqlens is not None else None
-        )
+        if cu_seqlens is not None and chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
 
         g_input = g
 
@@ -210,6 +209,7 @@ class ChunkGDN2Function(torch.autograd.Function):
             None,                    # return_intermediate_states
             None,                    # state_v_first
             None,                    # cp_context
+            None,                    # chunk_indices
         )
 
 
@@ -282,6 +282,11 @@ def _chunk_gdn2_fwd_op(
             if (cu_seqlens is not None and chunk_indices is None)
             else chunk_indices
         )
+        h_nt = (
+            varlen_nt_max(q.shape[1], chunk_size, cu_seqlens)
+            if (not return_intermediate_states and disable_recompute and save_for_bwd and cu_seqlens is not None and chunk_indices is None)
+            else None
+        )
         (
             o,
             final_state,
@@ -318,16 +323,14 @@ def _chunk_gdn2_fwd_op(
             return_intermediate_states=return_intermediate_states,
             state_v_first=state_v_first,
             cp_context=cp_context,
+            h_nt=h_nt,
         )
         o = o.type_as(q)
         final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
         if return_intermediate_states:
             h_out = h.type_as(k)
         elif disable_recompute and save_for_bwd and h is not None:
-            if cu_seqlens is not None and chunk_indices is None:
-                h_out = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
-            else:
-                h_out = h
+            h_out = pad_varlen_h(h, h_nt) if h_nt is not None else h
         else:
             h_out = empty_dummy(k)
         if save_for_bwd and not return_intermediate_states:
@@ -457,9 +460,9 @@ def _chunk_gdn2_fwd_fake(
         Aqk = k.new_empty(B, T, H, chunk_size)
         Akk = k.new_empty(B, T, H, chunk_size)
         q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
-        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
         k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
-        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
         cp_n = cp_h0_batch_size(cp_group_name, cp_meta)
         if cp_n > 0:
             cp_h0 = q.new_empty(cp_n, H, *state_dims, dtype=torch.float32)
@@ -1129,6 +1132,33 @@ def chunk_gdn2(
 
     if scale is None:
         scale = k.shape[-1] ** -0.5
+
+    if not torch.compiler.is_compiling():
+        return ChunkGDN2Function.apply(
+            q,
+            k,
+            v,
+            g,
+            b,
+            w,
+            A_log,
+            dt_bias,
+            scale,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+            use_gate_in_kernel,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            safe_gate,
+            lower_bound,
+            chunk_size,
+            disable_recompute,
+            return_intermediate_states,
+            state_v_first,
+            cp_context,
+            chunk_indices,
+        )
 
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
     o, final_state, h, *_ = _chunk_gdn2_fwd_op(

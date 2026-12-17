@@ -359,4 +359,6 @@ def gate_output_correction(
         y (torch.Tensor):
             Corrected and gated output tensor with the same shape as `o`.
     """
+    if not torch.compiler.is_compiling():
+        return GateOutputCorrectionFunction.apply(o, r, k, r_k, v, g)
     return _gate_output_correction_fwd_op(o, r, k, r_k, v, g)

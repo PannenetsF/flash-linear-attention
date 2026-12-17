@@ -597,6 +597,21 @@ def chunk_simple_gla(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if not torch.compiler.is_compiling():
+        return ChunkSimpleGLAFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            g_gamma,
+            scale,
+            initial_state,
+            output_final_state,
+            state_v_first,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            chunk_size,
+        )
     o, final_state, _ = _chunk_simple_gla_fwd_op(
         q,
         k,

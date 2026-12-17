@@ -2039,7 +2039,7 @@ def _chunk_cyfa_bwd_op(
         if initial_lambda is None:
             dlambda0 = None
         elif cu_seqlens is None:
-            dlambda0 = ddelta[:, 0].contiguous()
+            dlambda0 = ddelta[:, 0].clone()
         else:
             starts = cu_seqlens[:-1].to(dtype=torch.long).clamp(max=phase_force.shape[1] - 1)
             nonempty = cu_seqlens[1:] > cu_seqlens[:-1]
@@ -2250,15 +2250,39 @@ def chunk_cyfa(
     readout_table = build_readout_table(readout)
     if checkpoint_level not in (0, 1):
         raise ValueError("`checkpoint_level` must be either 0 or 1.")
-    save_for_bwd = needs_backward(
-        q, k, v, g, delta, beta, readout_table,
-        q_norm_weight, k_norm_weight, initial_k, initial_v, initial_lambda,
-    )
     effective_checkpoint_level = 0 if (
         checkpoint_level == 0
         and torch.is_grad_enabled()
         and any(tensor.requires_grad for tensor in (q, k, v, g, delta, beta, readout_table))
     ) else 1
+    if not torch.compiler.is_compiling():
+        out, fk, fv, fl = ChunkCyFAFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            delta,
+            beta,
+            readout_table,
+            q_norm_weight,
+            k_norm_weight,
+            float(q_norm_eps),
+            float(k_norm_eps),
+            float(scale),
+            initial_k,
+            initial_v,
+            initial_lambda,
+            bool(output_final_state),
+            cu_seqlens,
+            cu_seqlens_cpu,
+            effective_checkpoint_level,
+        )
+        final_state = (fk, fv, fl) if output_final_state else None
+        return out, final_state
+    save_for_bwd = needs_backward(
+        q, k, v, g, delta, beta, readout_table,
+        q_norm_weight, k_norm_weight, initial_k, initial_v, initial_lambda,
+    )
     out, fk, fv, fl, *_ = _chunk_cyfa_fwd_op(
         q,
         k,

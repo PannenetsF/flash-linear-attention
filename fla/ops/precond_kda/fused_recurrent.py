@@ -640,6 +640,61 @@ def fused_recurrent_precond_kda_fwd(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
+    if not torch.compiler.is_compiling():
+        q, k, v, g, g_atk, beta_atk, beta, A_log, dt_bias, cu_seqlens, log_atk_scale = map(
+            make_contiguous,
+            (q, k, v, g, g_atk, beta_atk, beta, A_log, dt_bias, cu_seqlens, log_atk_scale),
+        )
+        B, _, _, K = k.shape
+        HV, V = v.shape[2], v.shape[3]
+        N = B if cu_seqlens is None else len(cu_seqlens) - 1
+        if out is None:
+            out = torch.zeros_like(v)
+        else:
+            assert out.shape == v.shape
+        if inplace_final_state:
+            assert initial_state is not None
+            final_state = initial_state
+            final_A_state = initial_A_state
+        elif output_final_state:
+            if transpose_state_layout:
+                final_state = q.new_empty(N, HV, V, K, dtype=torch.float32)
+            else:
+                final_state = q.new_empty(N, HV, K, V, dtype=torch.float32)
+            final_A_state = q.new_empty(N, HV, K, dtype=torch.float32)
+        else:
+            final_state = None
+            final_A_state = None
+        _launch_fused_recurrent_precond_kda_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            g_atk=g_atk,
+            beta_atk=beta_atk,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            out=out,
+            initial_state=initial_state,
+            final_state=final_state,
+            initial_A_state=initial_A_state,
+            final_A_state=final_A_state,
+            scale=scale,
+            inplace_final_state=inplace_final_state,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=ssm_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=use_gate_in_kernel,
+            lower_bound=lower_bound,
+            transpose_state_layout=transpose_state_layout,
+            x=x,
+            eps=eps,
+            log_atk_scale=log_atk_scale,
+        )
+        return out, final_state, final_A_state
+
     if out is None and not inplace_final_state:
         out, final_state, final_A_state = _fused_recurrent_precond_kda_fwd_op(
             q,

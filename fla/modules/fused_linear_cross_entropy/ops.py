@@ -373,40 +373,6 @@ def _fused_linear_cross_entropy_fwd_fake(
     return loss, dx, dw, db
 
 
-@torch.library.custom_op("fla::fused_linear_cross_entropy_bwd", mutates_args=())
-def _fused_linear_cross_entropy_bwd_op(
-    do: torch.Tensor,
-    dx: torch.Tensor,
-    dw: torch.Tensor,
-    db: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(dx):
-        do, dx, dw, db = make_contiguous(do, dx, dw, db)
-        dx_out = dx.clone()
-        dw_out = dw.clone()
-        db_out = db.clone() if db is not None else None
-        dx_out, dw_out, db_out = fused_linear_cross_entropy_bwd(
-            do=do,
-            dx=dx_out,
-            dw=dw_out,
-            db=db_out,
-        )
-        return (
-            dx_out,
-            dw_out,
-            db_out if db_out is not None else empty_dummy(dx),
-        )
-
-
-@_fused_linear_cross_entropy_bwd_op.register_fake
-def _fused_linear_cross_entropy_bwd_fake(do, dx, dw, db):
-    return (
-        torch.empty_like(dx),
-        torch.empty_like(dw),
-        torch.empty_like(db) if db is not None else empty_dummy(dx),
-    )
-
-
 def _fused_linear_cross_entropy_setup_context(ctx, inputs, output):
     (
         x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
@@ -424,12 +390,14 @@ def _fused_linear_cross_entropy_backward(ctx, do, *_unused):
     dx, dw, db = ctx.saved_tensors
     if do is None:
         do = dx.new_zeros((), dtype=torch.float32)
-    dx_out, dw_out, db_out = _fused_linear_cross_entropy_bwd_op(do, dx, dw, db)
+    dx_out = dx * do.to(dx.dtype)
+    dw_out = dw * do.to(dw.dtype)
+    db_out = db * do.to(db.dtype) if ctx.has_bias else None
     return (
         dx_out,
         None,
         dw_out,
-        db_out if ctx.has_bias else None,
+        db_out,
         None,
         None,
         None,
@@ -512,6 +480,23 @@ def fused_linear_cross_entropy_loss(
         torch.Tensor:
             Scalar loss in fp32.
     """
+    if not torch.compiler.is_compiling():
+        return FusedLinearCrossEntropyFunction.apply(
+            x,
+            target,
+            weight,
+            bias,
+            ignore_index,
+            label_smoothing,
+            logit_scale,
+            logit_softcapping,
+            num_chunks,
+            reduction,
+            use_l2warp,
+            l2_penalty_factor,
+            accumulate_grad_in_fp32,
+            process_group,
+        )
     process_group_name = pack_process_group(process_group)
     save_for_bwd = needs_backward(x, weight, bias)
     loss, _, _, _ = _fused_linear_cross_entropy_fwd_op(
