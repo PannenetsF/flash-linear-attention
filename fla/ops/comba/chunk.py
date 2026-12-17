@@ -15,6 +15,7 @@ from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fw
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, solve_tril
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 def chunk_comba_fwd(
@@ -290,7 +291,358 @@ class ChunkCombaFunction(torch.autograd.Function):
         return dq.to(q), dk.to(k), dv.to(v), dp.to(p), dg.to(g), db.to(beta), None, dh0, None, None, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_comba_fwd", mutates_args=())
+def _chunk_comba_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    p: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        q, k, v, p, g, beta, initial_state, cu_seqlens = map(
+            make_contiguous,
+            (q, k, v, p, g, beta, initial_state, cu_seqlens),
+        )
+        if use_qk_l2norm_in_kernel:
+            q_norm, q_rstd = l2norm_fwd(q)
+            k_norm, k_rstd = l2norm_fwd(k)
+            p_norm, p_rstd = l2norm_fwd(p)
+        else:
+            q_norm, k_norm, p_norm = q, k, p
+            q_rstd, k_rstd, p_rstd = None, None, None
+
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        g0, g_cumsum, o, A, final_state = chunk_comba_fwd(
+            q=q_norm,
+            k=k_norm,
+            v=v,
+            p=p_norm,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        o = o.to(q.dtype)
+        final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
+        if save_for_bwd:
+            g0_out = g0
+            g_out = g_cumsum
+            A_out = A
+            q_norm_out = q_norm if use_qk_l2norm_in_kernel else empty_dummy(q)
+            q_rstd_out = q_rstd if q_rstd is not None else empty_dummy(q, torch.float32)
+            k_norm_out = k_norm if use_qk_l2norm_in_kernel else empty_dummy(k)
+            k_rstd_out = k_rstd if k_rstd is not None else empty_dummy(k, torch.float32)
+            p_norm_out = p_norm if use_qk_l2norm_in_kernel else empty_dummy(p)
+            p_rstd_out = p_rstd if p_rstd is not None else empty_dummy(p, torch.float32)
+        else:
+            g0_out = empty_dummy(g, torch.float32)
+            g_out = empty_dummy(g, torch.float32)
+            A_out = empty_dummy(k)
+            q_norm_out = empty_dummy(q)
+            q_rstd_out = empty_dummy(q, torch.float32)
+            k_norm_out = empty_dummy(k)
+            k_rstd_out = empty_dummy(k, torch.float32)
+            p_norm_out = empty_dummy(p)
+            p_rstd_out = empty_dummy(p, torch.float32)
+        return (
+            o,
+            final_state_out,
+            g0_out,
+            g_out,
+            A_out,
+            q_norm_out,
+            q_rstd_out,
+            k_norm_out,
+            k_rstd_out,
+            p_norm_out,
+            p_rstd_out,
+        )
+
+
+@_chunk_comba_fwd_op.register_fake
+def _chunk_comba_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    p: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, H, K = q.shape
+    HV, V = v.shape[2], v.shape[3]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    o = q.new_empty(B, T, HV, V)
+    final_state = (
+        q.new_empty(N, HV, K, V, dtype=torch.float32)
+        if output_final_state
+        else empty_dummy(q, torch.float32)
+    )
+    if save_for_bwd:
+        g0 = torch.empty_like(g, dtype=torch.float32)
+        g_out = torch.empty_like(g, dtype=torch.float32)
+        A = k.new_empty(B, T, HV, 64)
+        q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
+        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
+        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        p_norm = torch.empty_like(p) if use_qk_l2norm_in_kernel else empty_dummy(p)
+        p_rstd = p.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(p, torch.float32)
+    else:
+        g0 = empty_dummy(g, torch.float32)
+        g_out = empty_dummy(g, torch.float32)
+        A = empty_dummy(k)
+        q_norm = empty_dummy(q)
+        q_rstd = empty_dummy(q, torch.float32)
+        k_norm = empty_dummy(k)
+        k_rstd = empty_dummy(k, torch.float32)
+        p_norm = empty_dummy(p)
+        p_rstd = empty_dummy(p, torch.float32)
+    return o, final_state, g0, g_out, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd
+
+
+@torch.library.custom_op("fla::chunk_comba_bwd", mutates_args=())
+def _chunk_comba_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    p: torch.Tensor,
+    p_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g0: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        q, q_rstd, k, k_rstd, p, p_rstd, v, g0, g, beta, A, initial_state, do, dht, cu_seqlens = map(
+            make_contiguous,
+            (q, q_rstd, k, k_rstd, p, p_rstd, v, g0, g, beta, A, initial_state, do, dht, cu_seqlens),
+        )
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        dq, dk, dv, dp, db, dg, dh0 = chunk_comba_bwd(
+            q=q,
+            k=k,
+            v=v,
+            p=p,
+            g0=g0,
+            g=g,
+            beta=beta,
+            A=A,
+            scale=scale,
+            initial_state=initial_state,
+            do=do,
+            dht=dht,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        if use_qk_l2norm_in_kernel:
+            dq = l2norm_bwd(q, q_rstd, dq)
+            dk = l2norm_bwd(k, k_rstd, dk)
+            dp = l2norm_bwd(p, p_rstd, dp)
+        dh0_out = dh0 if dh0 is not None else empty_dummy(q, torch.float32)
+        return dq.to(q), dk.to(k), dv.to(v), dp.to(p), dg.to(g), db.to(beta), dh0_out
+
+
+@_chunk_comba_bwd_op.register_fake
+def _chunk_comba_bwd_fake(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    p: torch.Tensor,
+    p_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g0: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    dh0 = (
+        torch.empty_like(initial_state, dtype=torch.float32)
+        if initial_state is not None
+        else empty_dummy(q, torch.float32)
+    )
+    return (
+        torch.empty_like(q),
+        torch.empty_like(k),
+        torch.empty_like(v),
+        torch.empty_like(p),
+        torch.empty_like(g),
+        torch.empty_like(beta),
+        dh0,
+    )
+
+
+def _chunk_comba_setup_context(ctx, inputs, output):
+    (
+        q,
+        k,
+        v,
+        p,
+        g_raw,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        use_qk_l2norm_in_kernel,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        save_for_bwd,
+    ) = inputs
+    o, final_state, g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd = output
+    ctx.mark_non_differentiable(g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd)
+    if not output_final_state:
+        ctx.mark_non_differentiable(final_state)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        q_norm if use_qk_l2norm_in_kernel else q,
+        q_rstd if use_qk_l2norm_in_kernel else None,
+        k_norm if use_qk_l2norm_in_kernel else k,
+        k_rstd if use_qk_l2norm_in_kernel else None,
+        p_norm if use_qk_l2norm_in_kernel else p,
+        p_rstd if use_qk_l2norm_in_kernel else None,
+        v,
+        g0,
+        g_cumsum,
+        beta,
+        A,
+        initial_state,
+        cu_seqlens,
+        cu_seqlens_cpu,
+    )
+    ctx.scale = scale
+    ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+    ctx.has_initial_state = initial_state is not None
+    ctx.g_raw_dtype = g_raw.dtype
+
+
+def _chunk_comba_backward(ctx, do, dht, *_unused):
+    q, q_rstd, k, k_rstd, p, p_rstd, v, g0, g, beta, A, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    dq, dk, dv, dp, dg, db, dh0 = _chunk_comba_bwd_op(
+        q,
+        q_rstd,
+        k,
+        k_rstd,
+        p,
+        p_rstd,
+        v,
+        g0,
+        g,
+        beta,
+        A,
+        initial_state,
+        do,
+        dht,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        ctx.scale,
+        ctx.use_qk_l2norm_in_kernel,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        dp,
+        dg.to(ctx.g_raw_dtype),
+        db,
+        None,
+        dh0 if ctx.has_initial_state else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_chunk_comba_fwd_op.register_autograd(
+    _chunk_comba_backward,
+    setup_context=_chunk_comba_setup_context,
+)
+
+
 def chunk_comba(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -398,7 +750,7 @@ def chunk_comba(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
-    o, final_state = ChunkCombaFunction.apply(
+    o, final_state, *_ = _chunk_comba_fwd_op(
         q,
         k,
         v,
@@ -411,5 +763,6 @@ def chunk_comba(
         use_qk_l2norm_in_kernel,
         cu_seqlens,
         cu_seqlens_cpu,
+        needs_backward(q, k, v, p, g, beta, initial_state),
     )
-    return o, final_state
+    return o, (final_state if output_final_state else None)

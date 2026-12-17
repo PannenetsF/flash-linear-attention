@@ -13,6 +13,7 @@ from fla.ops.utils import softmax_bwd, softmax_fwd
 from fla.ops.utils.logcumsumexp import logcumsumexp_fwd_kernel
 from fla.ops.utils.op import exp, unflatten_program_id
 from fla.utils import input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 @triton.jit(do_not_specialize=['T', 'NT'])
@@ -965,118 +966,268 @@ def chunk_abc_bwd_kernel_rcum_intra(
     tl.store(p_doo, b_doo.to(p_doo.dtype.element_ty), mask=m_rs)
 
 
+def _chunk_abc_fwd_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    h0_k: torch.Tensor | None,
+    h0_v: torch.Tensor | None,
+    output_final_state: bool,
+):
+    B, H, T, K, V, M = *q.shape, v.shape[-1], s.shape[-1]
+    BT, BC = 64, 16
+    BK = min(64, triton.next_power_of_2(K))
+    BV = min(64, triton.next_power_of_2(V))
+    BM = min(64, triton.next_power_of_2(M))
+    NT, NC = triton.cdiv(T, BT), triton.cdiv(BT, BC)
+    NV, NM = triton.cdiv(V, BV), triton.cdiv(M, BM)
+    num_warps = 4 if BK == 64 else 2
+    num_stages = 1
+
+    def fwd_pre(s, B, H, T, S):
+        z = torch.empty_like(s, dtype=torch.float)
+        grid = (B * H,)
+        logcumsumexp_fwd_kernel[grid](
+            s, z,
+            T=T, S=S,
+        )
+        return z
+
+    def fwd_inner(q, k, v, z, B, H, T, K, V, BT, BK, BV, NT, normk=False, h0=None, ht=None):
+        NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
+        h = q.new_empty(B, H, NT * K, V)
+        grid = (NV, NK, B * H)
+        chunk_abc_fwd_kernel_h[grid](
+            k, v, z, h, h0, ht,
+            T=T, K=K, V=V, BT=BT, BK=BK, BV=BV, NT=NT,
+            NORMK=normk,
+            USE_INITIAL_STATE=h0 is not None,
+            STORE_FINAL_STATE=ht is not None,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return h
+
+    ht_k = q.new_empty(B, H, K, M, dtype=torch.float) if output_final_state else None
+    ht_v = q.new_empty(B, H, M, V, dtype=torch.float) if output_final_state else None
+
+    z = fwd_pre(s, B, H, T, M)
+    scale = K ** -0.5
+    hk = fwd_inner(
+        q=q, k=k, v=s, z=z,
+        B=B, H=H, T=T, K=K, V=M, BT=BT, BK=BK, BV=BM, NT=NT,
+        normk=False,
+        h0=h0_k,
+        ht=ht_k,
+    )
+    ok1 = torch.empty_like(s)
+    Ak = q.new_empty(B, H, T, BT)
+    grid = (NM * NT, B * H)
+    chunk_abc_fwd_kernel_K[grid](
+        q, k, z, hk, ok1, Ak,
+        scale=scale,
+        T=T, K=K, V=M, BT=BT, BK=BK, BV=BM, NT=NT,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    ok0 = torch.empty_like(s)
+    grid = (NM * NT * NC, B * H)
+    chunk_abc_fwd_kernel_intra_K[grid](
+        s, z, ok0, Ak,
+        T=T, V=M, BT=BT, BC=BC, BV=BM, NC=NC,
+        num_warps=2,
+        num_stages=num_stages,
+    )
+    ok = ok0.add_(ok1)
+
+    scale = 1.
+    p = softmax_fwd(ok, dtype=torch.float)
+    qv = p.to(q.dtype)
+
+    hv = fwd_inner(
+        q=qv, k=s, v=v, z=z,
+        B=B, H=H, T=T, K=M, V=V, BT=BT, BK=BM, BV=BV, NT=NT,
+        normk=True,
+        h0=h0_v,
+        ht=ht_v,
+    )
+    Av = q.new_zeros(NM, B, H, T, BT)
+    grid = (NM * NT * NC * NC, B * H)
+    chunk_abc_fwd_kernel_intra_V[grid](
+        qv, s, z, Av,
+        scale=scale,
+        T=T, K=M, BT=BT, BC=BC, BK=BM, NC=NC,
+        num_warps=2,
+        num_stages=num_stages,
+    )
+    Av = Av.sum(0)
+    ov = torch.empty_like(v)
+    grid = (NV * NT, B * H)
+    chunk_abc_fwd_kernel_V[grid](
+        qv, v, z, hv, ov, Av,
+        scale=scale,
+        T=T,
+        K=M,
+        V=V,
+        BT=BT,
+        BK=BM,
+        BV=BV,
+        NT=NT,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    return ov, ht_k, ht_v, z, ok, p, hk, hv, Av, BT
+
+
+def _chunk_abc_bwd_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    z: torch.Tensor,
+    ok: torch.Tensor,
+    p: torch.Tensor,
+    hk: torch.Tensor,
+    hv: torch.Tensor,
+    Av: torch.Tensor,
+    dov: torch.Tensor,
+    BT: int = 64,
+):
+    B, H, T, K, V, M = *q.shape, v.shape[-1], s.shape[-1]
+    BC = 16
+    BK = min(64, triton.next_power_of_2(K))
+    BV = min(64, triton.next_power_of_2(V))
+    BM = min(64, triton.next_power_of_2(M))
+    NT, NC = triton.cdiv(T, BT), triton.cdiv(BT, BC)
+    NK, NM = triton.cdiv(K, BK), triton.cdiv(M, BM)
+    num_warps = 4 if BK == 64 else 2
+    num_stages = 1
+
+    def bwd_inner(q, z, do, B, H, T, K, V, BT, BK, BV, NT, scale, normk=False):
+        NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
+        dh = q.new_empty(B, H, NT * K, V)
+        grid = (NK, NV, B * H)
+        chunk_abc_bwd_kernel_dh[grid](
+            q, z, do, dh,
+            scale=scale,
+            T=T, K=K, V=V, BT=BT, BK=BK, BV=BV, NT=NT,
+            NORMK=normk,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return dh
+
+    def bwd_post(s, z, ss, B, H, T, S, BT, BC, BS, NT, NC, NS):
+        doo = torch.empty_like(s)
+        grid = (NS, B * H)
+        chunk_abc_bwd_kernel_rcum_inter[grid](
+            s, z, ss, doo,
+            T=T, S=S, BT=BT, BS=BS, NT=NT,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        grid = (NS * NT * NC, B * H)
+        chunk_abc_bwd_kernel_rcum_intra[grid](
+            s, z, ss, doo,
+            T=T, S=S, BT=BT, BC=BC, BS=BS, NC=NC,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return doo
+
+    scale = 1.
+    qv = p.to(q.dtype)
+    dhv = bwd_inner(
+        qv, z, dov,
+        B=B, H=H, T=T, K=M, V=V, BT=BT, BK=BM, BV=BV, NT=NT,
+        scale=scale,
+        normk=True,
+    )
+    dp1 = torch.empty_like(p)
+    dsv1 = torch.empty_like(s, dtype=torch.float)
+    dv = v.new_empty(NM, *v.shape)
+    dAv = q.new_zeros(B, H, T, BT)
+    grid = (NM * NT, B * H)
+    chunk_abc_bwd_kernel_V[grid](
+        s, v, z, hv, Av, dov, dhv, dp1, dsv1, dv, dAv,
+        scale=scale,
+        T=T, K=M, V=V, BT=BT, BK=BM, BV=BV, NT=NT,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    dv = dv.sum(0)
+    dp0 = torch.empty_like(p)
+    dsv0 = s.new_zeros(s.shape, dtype=torch.float)
+    grid = (NM * NT * NC, B * H)
+    chunk_abc_bwd_kernel_intra_V[grid](
+        qv, s, z, dAv, dp0, dsv0,
+        T=T, K=M, BT=BT, BC=BC, BK=BM, NC=NC,
+        num_warps=2,
+        num_stages=num_stages,
+    )
+    dp = dp1.add_(dp0)
+    dsv = dsv1.add_(dsv0)
+
+    dok = softmax_bwd(p, dp, dtype=ok.dtype)
+
+    scale = K ** -0.5
+    dhk = bwd_inner(
+        q, z, dok,
+        B=B, H=H, T=T, K=K, V=M, BT=BT, BK=BK, BV=BM, NT=NT,
+        scale=scale,
+        normk=False,
+    )
+    dAk = q.new_zeros(NM, B, H, T, BT)
+    grid = (NM * NT * NC * NC, B * H)
+    chunk_abc_bwd_kernel_intra_K[grid](
+        s, z, dok, dAk,
+        scale=scale,
+        T=T, V=M, BT=BT, BC=BC, BV=BM, NC=NC,
+        num_warps=2,
+        num_stages=num_stages,
+    )
+    dAk = dAk.sum(0)
+
+    Ak = q.new_zeros(NK, B, H, T, BT)
+    dq = torch.empty_like(q)
+    dk = torch.empty_like(k)
+    dsk1 = s.new_empty(NK, *s.shape, dtype=torch.float)
+    grid = (NK * NT, B * H)
+    chunk_abc_bwd_kernel_K[grid](
+        q, k, s, z, hk, Ak, dok, dhk, dq, dk, dsk1, dAk,
+        scale=scale,
+        T=T, K=K, V=M, BT=BT, BK=BK, BV=BM, NT=NT,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    Ak = Ak.sum(0)
+    dsk1 = dsk1.sum(0)
+    dsk0 = torch.empty_like(s, dtype=torch.float)
+    grid = (NM * NT * NC, B * H)
+    chunk_abc_bwd_kernel_intra_KV[grid](
+        s, z, Ak, dok, dsk0,
+        T=T, V=M, BT=BT, BC=BC, BV=BM, NC=NC,
+        num_warps=2,
+        num_stages=num_stages,
+    )
+    ds = dsv.add_(dsk1.add_(dsk0))
+    ds -= bwd_post(s, z, ok * dok + p * dp, B, H, T, M, BT, BC, BM, NT, NC, NM)
+    ds = ds.to(s.dtype)
+    return dq, dk, dv, ds
+
+
 class ChunkABCFunction(torch.autograd.Function):
 
     @staticmethod
     @input_guard
     def forward(ctx, q, k, v, s, initial_state, output_final_state):
-        B, H, T, K, V, M = *q.shape, v.shape[-1], s.shape[-1]
-        BT, BC = 64, 16
-        BK = min(64, triton.next_power_of_2(K))
-        BV = min(64, triton.next_power_of_2(V))
-        BM = min(64, triton.next_power_of_2(M))
-        NT, NC = triton.cdiv(T, BT), triton.cdiv(BT, BC)
-        NV, NM = triton.cdiv(V, BV), triton.cdiv(M, BM)
-        num_warps = 4 if BK == 64 else 2
-        num_stages = 1
-
-        def fwd_pre(s, B, H, T, S):
-            # keep cumulative normalizer in fp32
-            z = torch.empty_like(s, dtype=torch.float)
-            grid = (B * H,)
-            logcumsumexp_fwd_kernel[grid](
-                s, z,
-                T=T, S=S,
-            )
-            return z
-
-        def fwd_inner(q, k, v, z, B, H, T, K, V, BT, BK, BV, NT, normk=False, h0=None, ht=None):
-            NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
-            h = q.new_empty(B, H, NT * K, V)
-            grid = (NV, NK, B * H)
-            chunk_abc_fwd_kernel_h[grid](
-                k, v, z, h, h0, ht,
-                T=T, K=K, V=V, BT=BT, BK=BK, BV=BV, NT=NT,
-                NORMK=normk,
-                USE_INITIAL_STATE=h0 is not None,
-                STORE_FINAL_STATE=ht is not None,
-                num_warps=num_warps,
-                num_stages=num_stages,
-            )
-            return h
-
-        final_state = None
-        if output_final_state:
-            final_state = (q.new_empty(B, H, K, M, dtype=torch.float),
-                           q.new_empty(B, H, M, V, dtype=torch.float))
-
-        z = fwd_pre(s, B, H, T, M)
-        scale = K ** -0.5
-        hk = fwd_inner(
-            q=q, k=k, v=s, z=z,
-            B=B, H=H, T=T, K=K, V=M, BT=BT, BK=BK, BV=BM, NT=NT,
-            normk=False,
-            h0=initial_state[0] if initial_state is not None else None,
-            ht=final_state[0] if final_state is not None else None,
+        h0_k = initial_state[0] if initial_state is not None else None
+        h0_v = initial_state[1] if initial_state is not None else None
+        ov, ht_k, ht_v, z, ok, p, hk, hv, Av, BT = _chunk_abc_fwd_impl(
+            q, k, v, s, h0_k, h0_v, output_final_state,
         )
-        ok1 = torch.empty_like(s)
-        Ak = q.new_empty(B, H, T, BT)
-        grid = (NM * NT, B * H)
-        chunk_abc_fwd_kernel_K[grid](
-            q, k, z, hk, ok1, Ak,
-            scale=scale,
-            T=T, K=K, V=M, BT=BT, BK=BK, BV=BM, NT=NT,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        ok0 = torch.empty_like(s)
-        grid = (NM * NT * NC, B * H)
-        chunk_abc_fwd_kernel_intra_K[grid](
-            s, z, ok0, Ak,
-            T=T, V=M, BT=BT, BC=BC, BV=BM, NC=NC,
-            num_warps=2,
-            num_stages=num_stages,
-        )
-        ok = ok0.add_(ok1)
-
-        scale = 1.
-        # p is kept in fp32 for safe softmax backward
-        p = softmax_fwd(ok, dtype=torch.float)
-        qv = p.to(q.dtype)
-
-        scale = 1.
-        hv = fwd_inner(
-            q=qv, k=s, v=v, z=z,
-            B=B, H=H, T=T, K=M, V=V, BT=BT, BK=BM, BV=BV, NT=NT,
-            normk=True,
-            h0=initial_state[1] if initial_state is not None else None,
-            ht=final_state[1] if final_state is not None else None,
-        )
-        Av = q.new_zeros(NM, B, H, T, BT)
-        grid = (NM * NT * NC * NC, B * H)
-        chunk_abc_fwd_kernel_intra_V[grid](
-            qv, s, z, Av,
-            scale=scale,
-            T=T, K=M, BT=BT, BC=BC, BK=BM, NC=NC,
-            num_warps=2,
-            num_stages=num_stages,
-        )
-        Av = Av.sum(0)
-        ov = torch.empty_like(v)
-        grid = (NV * NT, B * H)
-        chunk_abc_fwd_kernel_V[grid](
-            qv, v, z, hv, ov, Av,
-            scale=scale,
-            T=T,
-            K=M,
-            V=V,
-            BT=BT,
-            BK=BM,
-            BV=BV,
-            NT=NT,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
+        final_state = (ht_k, ht_v) if output_final_state else None
         ctx.save_for_backward(q, k, v, s, z, ok, p, hk, hv, Av)
         ctx.BT = BT
         return ov, final_state
@@ -1085,132 +1236,158 @@ class ChunkABCFunction(torch.autograd.Function):
     @input_guard
     def backward(ctx, dov, dht=None):
         q, k, v, s, z, ok, p, hk, hv, Av = ctx.saved_tensors
-        B, H, T, K, V, M = *q.shape, v.shape[-1], s.shape[-1]
-        BT, BC = ctx.BT, 16
-        BK = min(64, triton.next_power_of_2(K))
-        BV = min(64, triton.next_power_of_2(V))
-        BM = min(64, triton.next_power_of_2(M))
-        NT, NC = triton.cdiv(T, BT), triton.cdiv(BT, BC)
-        NK, NM = triton.cdiv(K, BK), triton.cdiv(M, BM)
-        num_warps = 4 if BK == 64 else 2
-        num_stages = 1
-
-        def bwd_inner(q, z, do, B, H, T, K, V, BT, BK, BV, NT, scale, normk=False):
-            NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
-            dh = q.new_empty(B, H, NT * K, V)
-            grid = (NK, NV, B * H)
-            chunk_abc_bwd_kernel_dh[grid](
-                q, z, do, dh,
-                scale=scale,
-                T=T, K=K, V=V, BT=BT, BK=BK, BV=BV, NT=NT,
-                NORMK=normk,
-                num_warps=num_warps,
-                num_stages=num_stages,
-            )
-            return dh
-
-        def bwd_post(s, z, ss, B, H, T, S, BT, BC, BS, NT, NC, NS):
-            doo = torch.empty_like(s)
-            grid = (NS, B * H)
-            chunk_abc_bwd_kernel_rcum_inter[grid](
-                s, z, ss, doo,
-                T=T, S=S, BT=BT, BS=BS, NT=NT,
-                num_warps=num_warps,
-                num_stages=num_stages,
-            )
-            grid = (NS * NT * NC, B * H)
-            chunk_abc_bwd_kernel_rcum_intra[grid](
-                s, z, ss, doo,
-                T=T, S=S, BT=BT, BC=BC, BS=BS, NC=NC,
-                num_warps=num_warps,
-                num_stages=num_stages,
-            )
-            return doo
-
-        scale = 1.
-        qv = p.to(q.dtype)
-        dhv = bwd_inner(
-            qv, z, dov,
-            B=B, H=H, T=T, K=M, V=V, BT=BT, BK=BM, BV=BV, NT=NT,
-            scale=scale,
-            normk=True,
-        )
-        dp1 = torch.empty_like(p)
-        dsv1 = torch.empty_like(s, dtype=torch.float)
-        dv = v.new_empty(NM, *v.shape)
-        dAv = q.new_zeros(B, H, T, BT)
-        grid = (NM * NT, B * H)
-        chunk_abc_bwd_kernel_V[grid](
-            s, v, z, hv, Av, dov, dhv, dp1, dsv1, dv, dAv,
-            scale=scale,
-            T=T, K=M, V=V, BT=BT, BK=BM, BV=BV, NT=NT,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        dv = dv.sum(0)
-        dp0 = torch.empty_like(p)
-        dsv0 = s.new_zeros(s.shape, dtype=torch.float)
-        grid = (NM * NT * NC, B * H)
-        chunk_abc_bwd_kernel_intra_V[grid](
-            qv, s, z, dAv, dp0, dsv0,
-            T=T, K=M, BT=BT, BC=BC, BK=BM, NC=NC,
-            num_warps=2,
-            num_stages=num_stages,
-        )
-        dp = dp1.add_(dp0)
-        dsv = dsv1.add_(dsv0)
-
-        # softmax gradient, equivalent to:
-        # dok = p * (dp - (p * dp).sum(-1, True))
-        dok = softmax_bwd(p, dp, dtype=ok.dtype)
-
-        scale = K ** -0.5
-        dhk = bwd_inner(
-            q, z, dok,
-            B=B, H=H, T=T, K=K, V=M, BT=BT, BK=BK, BV=BM, NT=NT,
-            scale=scale,
-            normk=False,
-        )
-        dAk = q.new_zeros(NM, B, H, T, BT)
-        grid = (NM * NT * NC * NC, B * H)
-        chunk_abc_bwd_kernel_intra_K[grid](
-            s, z, dok, dAk,
-            scale=scale,
-            T=T, V=M, BT=BT, BC=BC, BV=BM, NC=NC,
-            num_warps=2,
-            num_stages=num_stages,
-        )
-        dAk = dAk.sum(0)
-
-        Ak = q.new_zeros(NK, B, H, T, BT)
-        dq = torch.empty_like(q)
-        dk = torch.empty_like(k)
-        dsk1 = s.new_empty(NK, *s.shape, dtype=torch.float)
-        grid = (NK * NT, B * H)
-        chunk_abc_bwd_kernel_K[grid](
-            q, k, s, z, hk, Ak, dok, dhk, dq, dk, dsk1, dAk,
-            scale=scale,
-            T=T, K=K, V=M, BT=BT, BK=BK, BV=BM, NT=NT,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        Ak = Ak.sum(0)
-        dsk1 = dsk1.sum(0)
-        dsk0 = torch.empty_like(s, dtype=torch.float)
-        grid = (NM * NT * NC, B * H)
-        chunk_abc_bwd_kernel_intra_KV[grid](
-            s, z, Ak, dok, dsk0,
-            T=T, V=M, BT=BT, BC=BC, BV=BM, NC=NC,
-            num_warps=2,
-            num_stages=num_stages,
-        )
-        ds = dsv.add_(dsk1.add_(dsk0))
-        ds -= bwd_post(s, z, ok * dok + p * dp, B, H, T, M, BT, BC, BM, NT, NC, NM)
-        ds = ds.to(s.dtype)
+        dq, dk, dv, ds = _chunk_abc_bwd_impl(q, k, v, s, z, ok, p, hk, hv, Av, dov, ctx.BT)
         return dq, dk, dv, ds, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_abc_fwd", mutates_args=())
+def _chunk_abc_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    h0_k: torch.Tensor | None,
+    h0_v: torch.Tensor | None,
+    output_final_state: bool,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        q, k, v, s, h0_k, h0_v = map(make_contiguous, (q, k, v, s, h0_k, h0_v))
+        ov, ht_k, ht_v, z, ok, p, hk, hv, Av, _ = _chunk_abc_fwd_impl(
+            q, k, v, s, h0_k, h0_v, output_final_state,
+        )
+        ht_k_out = ht_k if ht_k is not None else empty_dummy(q, torch.float32)
+        ht_v_out = ht_v if ht_v is not None else empty_dummy(q, torch.float32)
+        if not save_for_bwd:
+            z = empty_dummy(s, torch.float32)
+            ok = empty_dummy(s)
+            p = empty_dummy(s, torch.float32)
+            hk = empty_dummy(q)
+            hv = empty_dummy(q)
+            Av = empty_dummy(q)
+        return ov, ht_k_out, ht_v_out, z, ok, p, hk, hv, Av
+
+
+@_chunk_abc_fwd_op.register_fake
+def _chunk_abc_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    h0_k: torch.Tensor | None,
+    h0_v: torch.Tensor | None,
+    output_final_state: bool,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, H, T, K = q.shape
+    V = v.shape[-1]
+    M = s.shape[-1]
+    BT = 64
+    NT = (T + BT - 1) // BT
+    ov = torch.empty_like(v)
+    ht_k = q.new_empty(B, H, K, M, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    ht_v = q.new_empty(B, H, M, V, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    if save_for_bwd:
+        z = torch.empty_like(s, dtype=torch.float32)
+        ok = torch.empty_like(s)
+        p = torch.empty_like(s, dtype=torch.float32)
+        hk = q.new_empty(B, H, NT * K, M)
+        hv = q.new_empty(B, H, NT * M, V)
+        Av = q.new_empty(B, H, T, BT)
+    else:
+        z = empty_dummy(s, torch.float32)
+        ok = empty_dummy(s)
+        p = empty_dummy(s, torch.float32)
+        hk = empty_dummy(q)
+        hv = empty_dummy(q)
+        Av = empty_dummy(q)
+    return ov, ht_k, ht_v, z, ok, p, hk, hv, Av
+
+
+@torch.library.custom_op("fla::chunk_abc_bwd", mutates_args=())
+def _chunk_abc_bwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    z: torch.Tensor,
+    ok: torch.Tensor,
+    p: torch.Tensor,
+    hk: torch.Tensor,
+    hv: torch.Tensor,
+    Av: torch.Tensor,
+    dov: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        q, k, v, s, z, ok, p, hk, hv, Av, dov = map(
+            make_contiguous,
+            (q, k, v, s, z, ok, p, hk, hv, Av, dov),
+        )
+        return _chunk_abc_bwd_impl(q, k, v, s, z, ok, p, hk, hv, Av, dov, BT=64)
+
+
+@_chunk_abc_bwd_op.register_fake
+def _chunk_abc_bwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    z: torch.Tensor,
+    ok: torch.Tensor,
+    p: torch.Tensor,
+    hk: torch.Tensor,
+    hv: torch.Tensor,
+    Av: torch.Tensor,
+    dov: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(q),
+        torch.empty_like(k),
+        torch.empty_like(v),
+        torch.empty_like(s),
+    )
+
+
+def _chunk_abc_setup_context(ctx, inputs, output):
+    q, k, v, s, h0_k, h0_v, output_final_state, save_for_bwd = inputs
+    ov, ht_k, ht_v, z, ok, p, hk, hv, Av = output
+    ctx.mark_non_differentiable(ht_k, ht_v, z, ok, p, hk, hv, Av)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(q, k, v, s, z, ok, p, hk, hv, Av)
+
+
+def _chunk_abc_backward(ctx, dov, _dht_k, _dht_v, _dz, _dok, _dp, _dhk, _dhv, _dAv):
+    q, k, v, s, z, ok, p, hk, hv, Av = ctx.saved_tensors
+    dq, dk, dv, ds = _chunk_abc_bwd_op(q, k, v, s, z, ok, p, hk, hv, Av, dov)
+    return dq, dk, dv, ds, None, None, None, None
+
+
+_chunk_abc_fwd_op.register_autograd(
+    _chunk_abc_backward,
+    setup_context=_chunk_abc_setup_context,
+)
+
+
 def chunk_abc(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1241,6 +1418,18 @@ def chunk_abc(
             Final state of shape `[B, H, K, M]` and `[B, H, M, V]` if `output_final_state=True` else `None`.
     """
     q, k, v, s = map(lambda x: x.transpose(1, 2), (q, k, v, s))
-    o, final_state = ChunkABCFunction.apply(q, k, v, s, initial_state, output_final_state)
+    h0_k = initial_state[0] if initial_state is not None else None
+    h0_v = initial_state[1] if initial_state is not None else None
+    o, ht_k, ht_v, *_ = _chunk_abc_fwd_op(
+        q,
+        k,
+        v,
+        s,
+        h0_k,
+        h0_v,
+        output_final_state,
+        needs_backward(q, k, v, s),
+    )
     o = o.transpose(1, 2)
+    final_state = (ht_k, ht_v) if output_final_state else None
     return o, final_state

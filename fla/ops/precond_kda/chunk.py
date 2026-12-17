@@ -21,7 +21,9 @@ from fla.ops.precond_kda.chunk_bwd import chunk_precond_kda_bwd_dAv, chunk_preco
 from fla.ops.precond_kda.chunk_intra import chunk_precond_kda_bwd_intra, chunk_precond_kda_fwd_intra
 from fla.ops.precond_kda.wy_fast import recompute_w_u_fwd
 from fla.ops.utils.constant import RCP_LN2
+from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 def chunk_precond_kda_fwd(
@@ -559,7 +561,774 @@ class ChunkPrecondKDAFunction(torch.autograd.Function):
         )
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_precond_kda_fwd", mutates_args=())
+def _chunk_precond_kda_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    g_atk: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    safe_gate: bool,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    log_atk_scale: torch.Tensor | None,
+    lower_bound: float | None,
+    solve_tril_precision: str | None,
+    disable_recompute: bool,
+    return_intermediate_states: bool,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        (
+            q,
+            k,
+            v,
+            g,
+            g_atk,
+            beta_atk,
+            beta,
+            initial_state,
+            initial_A_state,
+            A_log,
+            dt_bias,
+            cu_seqlens,
+            chunk_indices,
+            log_atk_scale,
+        ) = map(
+            make_contiguous,
+            (
+                q,
+                k,
+                v,
+                g,
+                g_atk,
+                beta_atk,
+                beta,
+                initial_state,
+                initial_A_state,
+                A_log,
+                dt_bias,
+                cu_seqlens,
+                chunk_indices,
+                log_atk_scale,
+            ),
+        )
+        chunk_size = 64
+        q_rstd, k_rstd = None, None
+        q_norm, k_norm = q, k
+        if use_qk_l2norm_in_kernel:
+            q_norm, q_rstd = l2norm_fwd(q)
+            k_norm, k_rstd = l2norm_fwd(k)
+
+        H = k_norm.shape[2]
+        log_atk_scale_eff = (
+            log_atk_scale
+            if log_atk_scale is not None
+            else torch.full((H,), -0.2, device=k_norm.device, dtype=torch.float32)
+        )
+        ci = chunk_indices
+        if ci is None and cu_seqlens is not None:
+            ci = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+
+        g_cumsum = chunk_gate_cumsum_fwd(
+            g=g,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            chunk_size=chunk_size,
+            scale=RCP_LN2,
+            lower_bound=lower_bound,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=ci,
+            use_gate=use_gate_in_kernel,
+        )
+        o, Aqk, Akk, final_state, at, w, u, kg, v_new, h = chunk_precond_kda_fwd(
+            q=q_norm,
+            k=k_norm,
+            v=v,
+            g=g_cumsum,
+            g_atk=g_atk,
+            beta_atk=beta_atk,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            initial_A_state=initial_A_state,
+            output_final_state=output_final_state,
+            chunk_size=chunk_size,
+            cu_seqlens=cu_seqlens,
+            cp_context=None,
+            chunk_indices=ci,
+            solve_tril_precision=solve_tril_precision,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            x=x,
+            eps=eps,
+            log_atk_scale=log_atk_scale_eff,
+            transpose_state_layout=transpose_state_layout,
+        )
+        o = o.to(q.dtype)
+        final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
+        at_out = at if at is not None else empty_dummy(q, torch.float32)
+        need_h = return_intermediate_states or (save_for_bwd and disable_recompute)
+        h_out = h if need_h else empty_dummy(k)
+        if save_for_bwd:
+            g_out = g_cumsum if not use_gate_in_kernel else empty_dummy(g, torch.float32)
+            Aqk_out = Aqk
+            Akk_out = Akk
+            q_norm_out = q_norm if use_qk_l2norm_in_kernel else empty_dummy(q)
+            q_rstd_out = q_rstd if q_rstd is not None else empty_dummy(q, torch.float32)
+            k_norm_out = k_norm if use_qk_l2norm_in_kernel else empty_dummy(k)
+            k_rstd_out = k_rstd if k_rstd is not None else empty_dummy(k, torch.float32)
+            if disable_recompute:
+                w_out, u_out, kg_out, v_new_out = w, u, kg, v_new
+            else:
+                w_out = empty_dummy(k)
+                u_out = empty_dummy(v)
+                kg_out = empty_dummy(k)
+                v_new_out = empty_dummy(v)
+        else:
+            g_out = empty_dummy(g, torch.float32)
+            Aqk_out = empty_dummy(k)
+            Akk_out = empty_dummy(k)
+            q_norm_out = empty_dummy(q)
+            q_rstd_out = empty_dummy(q, torch.float32)
+            k_norm_out = empty_dummy(k)
+            k_rstd_out = empty_dummy(k, torch.float32)
+            w_out = empty_dummy(k)
+            u_out = empty_dummy(v)
+            kg_out = empty_dummy(k)
+            v_new_out = empty_dummy(v)
+        return (
+            o,
+            final_state_out,
+            at_out,
+            h_out,
+            g_out,
+            Aqk_out,
+            Akk_out,
+            q_norm_out,
+            q_rstd_out,
+            k_norm_out,
+            k_rstd_out,
+            w_out,
+            u_out,
+            kg_out,
+            v_new_out,
+        )
+
+
+@_chunk_precond_kda_fwd_op.register_fake
+def _chunk_precond_kda_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    g_atk: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    safe_gate: bool,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    log_atk_scale: torch.Tensor | None,
+    lower_bound: float | None,
+    solve_tril_precision: str | None,
+    disable_recompute: bool,
+    return_intermediate_states: bool,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, H, K = k.shape
+    V = v.shape[-1]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    chunk_size = 64
+    o = q.new_empty(B, T, H, V)
+    state_dims = (V, K) if transpose_state_layout else (K, V)
+    final_state = q.new_empty(N, H, *state_dims, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    at = q.new_empty(N, H, K, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    need_h = return_intermediate_states or (save_for_bwd and disable_recompute)
+    if need_h:
+        if chunk_indices is not None:
+            NT = chunk_indices.shape[0]
+        elif cu_seqlens is None:
+            NT = (T + chunk_size - 1) // chunk_size
+        else:
+            NT = torch.library.get_ctx().new_dynamic_size()
+        h = k.new_empty(B, NT, H, *state_dims)
+    else:
+        h = empty_dummy(k)
+    if save_for_bwd:
+        g_out = torch.empty_like(g, dtype=torch.float32) if not use_gate_in_kernel else empty_dummy(g, torch.float32)
+        Aqk = k.new_empty(B, T, H, chunk_size)
+        Akk = k.new_empty(B, T, H, chunk_size)
+        q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
+        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
+        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        if disable_recompute:
+            w = torch.empty_like(k)
+            u = torch.empty_like(v)
+            kg = torch.empty_like(k)
+            v_new = torch.empty_like(v)
+        else:
+            w = empty_dummy(k)
+            u = empty_dummy(v)
+            kg = empty_dummy(k)
+            v_new = empty_dummy(v)
+    else:
+        g_out = empty_dummy(g, torch.float32)
+        Aqk = empty_dummy(k)
+        Akk = empty_dummy(k)
+        q_norm = empty_dummy(q)
+        q_rstd = empty_dummy(q, torch.float32)
+        k_norm = empty_dummy(k)
+        k_rstd = empty_dummy(k, torch.float32)
+        w = empty_dummy(k)
+        u = empty_dummy(v)
+        kg = empty_dummy(k)
+        v_new = empty_dummy(v)
+    return o, final_state, at, h, g_out, Aqk, Akk, q_norm, q_rstd, k_norm, k_rstd, w, u, kg, v_new
+
+
+@torch.library.custom_op("fla::chunk_precond_kda_bwd", mutates_args=())
+def _chunk_precond_kda_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    g_org: torch.Tensor,
+    g_atk: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    Aqk: torch.Tensor,
+    Akk: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    log_atk_scale: torch.Tensor | None,
+    w: torch.Tensor | None,
+    u: torch.Tensor | None,
+    kg: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    h: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    dat: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    safe_gate: bool,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    lower_bound: float | None,
+    disable_recompute: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        (
+            q,
+            q_rstd,
+            k,
+            k_rstd,
+            v,
+            g,
+            g_org,
+            g_atk,
+            beta_atk,
+            beta,
+            Aqk,
+            Akk,
+            initial_state,
+            initial_A_state,
+            A_log,
+            dt_bias,
+            log_atk_scale,
+            w,
+            u,
+            kg,
+            v_new,
+            h,
+            do,
+            dht,
+            dat,
+            cu_seqlens,
+            chunk_indices,
+        ) = map(
+            make_contiguous,
+            (
+                q,
+                q_rstd,
+                k,
+                k_rstd,
+                v,
+                g,
+                g_org,
+                g_atk,
+                beta_atk,
+                beta,
+                Aqk,
+                Akk,
+                initial_state,
+                initial_A_state,
+                A_log,
+                dt_bias,
+                log_atk_scale,
+                w,
+                u,
+                kg,
+                v_new,
+                h,
+                do,
+                dht,
+                dat,
+                cu_seqlens,
+                chunk_indices,
+            ),
+        )
+        chunk_size = 64
+        H = k.shape[2]
+        log_atk_scale_eff = (
+            log_atk_scale
+            if log_atk_scale is not None
+            else torch.full((H,), -0.2, device=k.device, dtype=torch.float32)
+        )
+        ci = chunk_indices
+        if ci is None and cu_seqlens is not None:
+            ci = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+
+        if use_gate_in_kernel:
+            g = chunk_gate_cumsum_fwd(
+                g=g_org,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                chunk_size=chunk_size,
+                scale=RCP_LN2,
+                lower_bound=lower_bound,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=ci,
+                use_gate=True,
+            )
+
+        dq, dk, dv, dg, dg_atk, dbeta_atk, dbeta, d_log_atk_scale, dh0, dh0_atk = chunk_precond_kda_bwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            g_atk=g_atk,
+            beta_atk=beta_atk,
+            beta=beta,
+            Aqk=Aqk,
+            Akk=Akk,
+            scale=scale,
+            initial_state=initial_state,
+            initial_A_state=initial_A_state,
+            do=do,
+            dht=dht,
+            cu_seqlens=cu_seqlens,
+            cp_context=None,
+            chunk_indices=ci,
+            chunk_size=chunk_size,
+            x=x,
+            eps=eps,
+            log_atk_scale=log_atk_scale_eff,
+            transpose_state_layout=transpose_state_layout,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            disable_recompute=disable_recompute,
+            w=w,
+            u=u,
+            kg=kg,
+            v_new=v_new,
+            h=h,
+            dat=dat,
+        )
+        if use_qk_l2norm_in_kernel:
+            dq = l2norm_bwd(q, q_rstd, dq)
+            dk = l2norm_bwd(k, k_rstd, dk)
+        dg, dA_log, ddt_bias = chunk_gate_cumsum_bwd(
+            dg=dg,
+            g=g_org,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            chunk_size=chunk_size,
+            lower_bound=lower_bound,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=ci,
+            use_gate=use_gate_in_kernel,
+        )
+        dh0_out = dh0 if dh0 is not None else empty_dummy(q, torch.float32)
+        dh0_atk_out = dh0_atk if dh0_atk is not None else empty_dummy(q, torch.float32)
+        dA_log_out = dA_log if dA_log is not None else empty_dummy(q, torch.float32)
+        ddt_bias_out = ddt_bias if ddt_bias is not None else empty_dummy(q, torch.float32)
+        d_log_atk_scale_out = (
+            d_log_atk_scale.to(log_atk_scale)
+            if (log_atk_scale is not None and d_log_atk_scale is not None)
+            else empty_dummy(k, torch.float32)
+        )
+        return (
+            dq.to(q),
+            dk.to(k),
+            dv.to(v),
+            dg.to(g_org),
+            dg_atk.to(g_atk),
+            dbeta_atk.to(beta_atk),
+            dbeta.to(beta),
+            dh0_out,
+            dh0_atk_out,
+            dA_log_out,
+            ddt_bias_out,
+            d_log_atk_scale_out,
+        )
+
+
+@_chunk_precond_kda_bwd_op.register_fake
+def _chunk_precond_kda_bwd_fake(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    g_org: torch.Tensor,
+    g_atk: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    Aqk: torch.Tensor,
+    Akk: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    log_atk_scale: torch.Tensor | None,
+    w: torch.Tensor | None,
+    u: torch.Tensor | None,
+    kg: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    h: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    dat: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    safe_gate: bool,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    lower_bound: float | None,
+    disable_recompute: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else empty_dummy(q, torch.float32)
+    dh0_atk = torch.empty_like(initial_A_state, dtype=torch.float32) if initial_A_state is not None else empty_dummy(q, torch.float32)
+    dA_log = torch.empty_like(A_log) if (use_gate_in_kernel and A_log is not None) else empty_dummy(q, torch.float32)
+    ddt_bias = torch.empty_like(dt_bias) if (use_gate_in_kernel and dt_bias is not None) else empty_dummy(q, torch.float32)
+    d_log_atk_scale = torch.empty_like(log_atk_scale) if log_atk_scale is not None else empty_dummy(k, torch.float32)
+    return (
+        torch.empty_like(q),
+        torch.empty_like(k),
+        torch.empty_like(v),
+        torch.empty_like(g_org),
+        torch.empty_like(g_atk),
+        torch.empty_like(beta_atk),
+        torch.empty_like(beta),
+        dh0,
+        dh0_atk,
+        dA_log,
+        ddt_bias,
+        d_log_atk_scale,
+    )
+
+
+def _chunk_precond_kda_setup_context(ctx, inputs, output):
+    (
+        q,
+        k,
+        v,
+        g_org,
+        g_atk,
+        beta_atk,
+        beta,
+        scale,
+        initial_state,
+        initial_A_state,
+        output_final_state,
+        use_qk_l2norm_in_kernel,
+        use_gate_in_kernel,
+        A_log,
+        dt_bias,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+        safe_gate,
+        transpose_state_layout,
+        x,
+        eps,
+        log_atk_scale,
+        lower_bound,
+        solve_tril_precision,
+        disable_recompute,
+        return_intermediate_states,
+        save_for_bwd,
+    ) = inputs
+    (
+        o,
+        final_state,
+        at,
+        h,
+        g_cumsum,
+        Aqk,
+        Akk,
+        q_norm,
+        q_rstd,
+        k_norm,
+        k_rstd,
+        w,
+        u,
+        kg,
+        v_new,
+    ) = output
+    ctx.mark_non_differentiable(h, g_cumsum, Aqk, Akk, q_norm, q_rstd, k_norm, k_rstd, w, u, kg, v_new)
+    if not output_final_state:
+        ctx.mark_non_differentiable(final_state, at)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        q_norm if use_qk_l2norm_in_kernel else q,
+        q_rstd if use_qk_l2norm_in_kernel else None,
+        k_norm if use_qk_l2norm_in_kernel else k,
+        k_rstd if use_qk_l2norm_in_kernel else None,
+        v,
+        None if use_gate_in_kernel else g_cumsum,
+        g_org,
+        g_atk,
+        beta_atk,
+        beta,
+        Aqk,
+        Akk,
+        initial_state,
+        initial_A_state,
+        A_log,
+        dt_bias,
+        log_atk_scale,
+        w if disable_recompute else None,
+        u if disable_recompute else None,
+        kg if disable_recompute else None,
+        v_new if disable_recompute else None,
+        h if disable_recompute else None,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+    )
+    ctx.scale = scale
+    ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+    ctx.use_gate_in_kernel = use_gate_in_kernel
+    ctx.safe_gate = safe_gate
+    ctx.transpose_state_layout = transpose_state_layout
+    ctx.x = x
+    ctx.eps = eps
+    ctx.lower_bound = lower_bound
+    ctx.disable_recompute = disable_recompute
+    ctx.has_initial_state = initial_state is not None
+    ctx.has_initial_A_state = initial_A_state is not None
+    ctx.has_A_log = use_gate_in_kernel and A_log is not None
+    ctx.has_dt_bias = use_gate_in_kernel and dt_bias is not None
+    ctx.has_log_atk_scale = log_atk_scale is not None
+
+
+def _chunk_precond_kda_backward(ctx, do, dht, dat, *_unused):
+    (
+        q,
+        q_rstd,
+        k,
+        k_rstd,
+        v,
+        g,
+        g_org,
+        g_atk,
+        beta_atk,
+        beta,
+        Aqk,
+        Akk,
+        initial_state,
+        initial_A_state,
+        A_log,
+        dt_bias,
+        log_atk_scale,
+        w,
+        u,
+        kg,
+        v_new,
+        h,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+    ) = ctx.saved_tensors
+    dq, dk, dv, dg, dg_atk, dbeta_atk, dbeta, dh0, dh0_atk, dA_log, ddt_bias, d_log_atk_scale = _chunk_precond_kda_bwd_op(
+        q,
+        q_rstd,
+        k,
+        k_rstd,
+        v,
+        g,
+        g_org,
+        g_atk,
+        beta_atk,
+        beta,
+        Aqk,
+        Akk,
+        initial_state,
+        initial_A_state,
+        A_log,
+        dt_bias,
+        log_atk_scale,
+        w,
+        u,
+        kg,
+        v_new,
+        h,
+        do,
+        dht,
+        dat,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+        ctx.scale,
+        ctx.use_qk_l2norm_in_kernel,
+        ctx.use_gate_in_kernel,
+        ctx.safe_gate,
+        ctx.transpose_state_layout,
+        ctx.x,
+        ctx.eps,
+        ctx.lower_bound,
+        ctx.disable_recompute,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        dg,
+        dg_atk,
+        dbeta_atk,
+        dbeta,
+        None,
+        dh0 if ctx.has_initial_state else None,
+        dh0_atk if ctx.has_initial_A_state else None,
+        None,
+        None,
+        None,
+        dA_log if ctx.has_A_log else None,
+        ddt_bias if ctx.has_dt_bias else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        d_log_atk_scale if ctx.has_log_atk_scale else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_chunk_precond_kda_fwd_op.register_autograd(
+    _chunk_precond_kda_backward,
+    setup_context=_chunk_precond_kda_setup_context,
+)
+
+
 @dispatch('precond_kda')
 def chunk_precond_kda(
     q: torch.Tensor,
@@ -758,17 +1527,16 @@ def chunk_precond_kda(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    # Prepare log_atk_scale with default if needed
-    H = k.shape[2]
-    if log_atk_scale is None:
-        log_atk_scale = torch.full((H,), -0.2, device=k.device, dtype=torch.float32)
+    if return_intermediate_states:
+        assert torch.is_inference_mode_enabled(), "return_intermediate_states is only allowed in inference mode"
+        assert disable_recompute is False, "return_intermediate_states must be used with disable_recompute=False"
 
     A_log, dt_bias = None, None
     if use_gate_in_kernel:
         assert "A_log" in kwargs, "A_log must be provided when use_gate_in_kernel=True."
         A_log, dt_bias = kwargs["A_log"], kwargs.get("dt_bias")
 
-    results = ChunkPrecondKDAFunction.apply(
+    o, final_state, at, h, *_ = _chunk_precond_kda_fwd_op(
         q,
         k,
         v,
@@ -780,7 +1548,7 @@ def chunk_precond_kda(
         initial_state,
         initial_A_state,
         output_final_state,
-        True,   # use_qk_l2norm_in_kernel (always True)
+        True,
         use_gate_in_kernel,
         A_log,
         dt_bias,
@@ -788,7 +1556,6 @@ def chunk_precond_kda(
         cu_seqlens_cpu,
         chunk_indices,
         safe_gate,
-        cp_context,
         transpose_state_layout,
         x,
         eps,
@@ -797,11 +1564,14 @@ def chunk_precond_kda(
         solve_tril_precision,
         disable_recompute,
         return_intermediate_states,
+        needs_backward(
+            q, k, v, g, g_atk, beta_atk, beta, initial_state, initial_A_state, A_log, dt_bias, log_atk_scale
+        ),
     )
 
+    h_final = final_state if output_final_state else None
+    a_final = at if output_final_state else None
     if return_intermediate_states:
-        # returns (o, final_state, at, h)
-        return results
+        return o, h_final, a_final, h
 
-    o, h_final, a_final = results
     return o, h_final, a_final

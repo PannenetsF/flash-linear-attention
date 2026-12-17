@@ -11,6 +11,7 @@ import triton.language as tl
 
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.utils import IS_NVIDIA_HOPPER, assert_inference_only, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 @triton.heuristics({
@@ -456,7 +457,239 @@ class FusedRecurrentFunction(torch.autograd.Function):
         return dq.to(q), dk.to(k), dv.to(v), db.to(beta), None, dh0, None, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::fused_recurrent_delta_rule_fwd", mutates_args=())
+def _fused_recurrent_delta_rule_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        q, k, v, beta, initial_state, cu_seqlens = map(
+            make_contiguous,
+            (q, k, v, beta, initial_state, cu_seqlens),
+        )
+        if use_qk_l2norm_in_kernel:
+            q_norm, q_rstd = l2norm_fwd(q)
+            k_norm, k_rstd = l2norm_fwd(k)
+        else:
+            q_norm, k_norm = q, k
+            q_rstd, k_rstd = None, None
+        o, u, final_state = fused_recurrent_delta_rule_fwd(
+            q=q_norm,
+            k=k_norm,
+            v=v,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+        )
+        final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
+        if save_for_bwd:
+            u_out = u
+            q_norm_out = q_norm if use_qk_l2norm_in_kernel else empty_dummy(q)
+            q_rstd_out = q_rstd if q_rstd is not None else empty_dummy(q, torch.float32)
+            k_norm_out = k_norm if use_qk_l2norm_in_kernel else empty_dummy(k)
+            k_rstd_out = k_rstd if k_rstd is not None else empty_dummy(k, torch.float32)
+        else:
+            u_out = empty_dummy(v)
+            q_norm_out = empty_dummy(q)
+            q_rstd_out = empty_dummy(q, torch.float32)
+            k_norm_out = empty_dummy(k)
+            k_rstd_out = empty_dummy(k, torch.float32)
+        return o, final_state_out, u_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out
+
+
+@_fused_recurrent_delta_rule_fwd_op.register_fake
+def _fused_recurrent_delta_rule_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, H, K = k.shape
+    V = v.shape[-1]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    o = q.new_empty(B, T, H, V)
+    final_state = (
+        q.new_empty(N, H, K, V, dtype=torch.float32)
+        if output_final_state
+        else empty_dummy(q, torch.float32)
+    )
+    if save_for_bwd:
+        u = torch.empty_like(v)
+        q_norm = torch.empty_like(q) if use_qk_l2norm_in_kernel else empty_dummy(q)
+        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        k_norm = torch.empty_like(k) if use_qk_l2norm_in_kernel else empty_dummy(k)
+        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+    else:
+        u = empty_dummy(v)
+        q_norm = empty_dummy(q)
+        q_rstd = empty_dummy(q, torch.float32)
+        k_norm = empty_dummy(k)
+        k_rstd = empty_dummy(k, torch.float32)
+    return o, final_state, u, q_norm, q_rstd, k_norm, k_rstd
+
+
+@torch.library.custom_op("fla::fused_recurrent_delta_rule_bwd", mutates_args=())
+def _fused_recurrent_delta_rule_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    u: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        q, q_rstd, k, k_rstd, u, beta, initial_state, do, dht, cu_seqlens = map(
+            make_contiguous,
+            (q, q_rstd, k, k_rstd, u, beta, initial_state, do, dht, cu_seqlens),
+        )
+        dq, dk, dv, db, dh0 = fused_recurrent_delta_rule_bwd(
+            q=q,
+            k=k,
+            v=u,
+            beta=beta,
+            dht=dht,
+            do=do,
+            scale=scale,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+        )
+        if use_qk_l2norm_in_kernel:
+            dq = l2norm_bwd(q, q_rstd, dq)
+            dk = l2norm_bwd(k, k_rstd, dk)
+        dh0_out = dh0 if dh0 is not None else empty_dummy(q, torch.float32)
+        return dq.to(q), dk.to(k), dv.to(u), db.to(beta), dh0_out
+
+
+@_fused_recurrent_delta_rule_bwd_op.register_fake
+def _fused_recurrent_delta_rule_bwd_fake(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    u: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dh0 = (
+        torch.empty_like(initial_state, dtype=torch.float32)
+        if initial_state is not None
+        else empty_dummy(q, torch.float32)
+    )
+    return (
+        torch.empty_like(q),
+        torch.empty_like(k),
+        torch.empty_like(u),
+        torch.empty_like(beta),
+        dh0,
+    )
+
+
+def _fused_recurrent_delta_rule_setup_context(ctx, inputs, output):
+    (
+        q,
+        k,
+        v,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        use_qk_l2norm_in_kernel,
+        cu_seqlens,
+        save_for_bwd,
+    ) = inputs
+    o, final_state, u, q_norm, q_rstd, k_norm, k_rstd = output
+    ctx.mark_non_differentiable(u, q_norm, q_rstd, k_norm, k_rstd)
+    if not output_final_state:
+        ctx.mark_non_differentiable(final_state)
+    ctx.set_materialize_grads(False)
+    if use_qk_l2norm_in_kernel:
+        ctx.save_for_backward(q_norm, q_rstd, k_norm, k_rstd, u, beta, initial_state, cu_seqlens)
+    else:
+        ctx.save_for_backward(q, None, k, None, u, beta, initial_state, cu_seqlens)
+    ctx.scale = scale
+    ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+    ctx.has_initial_state = initial_state is not None
+
+
+def _fused_recurrent_delta_rule_backward(ctx, do, dht, _du, _dqn, _dqr, _dkn, _dkr):
+    q, q_rstd, k, k_rstd, u, beta, initial_state, cu_seqlens = ctx.saved_tensors
+    dq, dk, dv, db, dh0 = _fused_recurrent_delta_rule_bwd_op(
+        q,
+        q_rstd,
+        k,
+        k_rstd,
+        u,
+        beta,
+        initial_state,
+        do,
+        dht,
+        ctx.scale,
+        ctx.use_qk_l2norm_in_kernel,
+        cu_seqlens,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        db,
+        None,
+        dh0 if ctx.has_initial_state else None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_fused_recurrent_delta_rule_fwd_op.register_autograd(
+    _fused_recurrent_delta_rule_backward,
+    setup_context=_fused_recurrent_delta_rule_setup_context,
+)
+
+
 def fused_recurrent_delta_rule(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -544,7 +777,7 @@ def fused_recurrent_delta_rule(
         assert scale > 0, "scale must be positive"
     if beta is None:
         beta = torch.ones_like(q[..., 0])
-    o, final_state = FusedRecurrentFunction.apply(
+    o, final_state, *_ = _fused_recurrent_delta_rule_fwd_op(
         q,
         k,
         v,
@@ -554,5 +787,6 @@ def fused_recurrent_delta_rule(
         output_final_state,
         use_qk_l2norm_in_kernel,
         cu_seqlens,
+        needs_backward(q, k, v, beta, initial_state),
     )
-    return o, final_state
+    return o, (final_state if output_final_state else None)

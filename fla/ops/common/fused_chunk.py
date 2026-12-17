@@ -20,6 +20,7 @@ from fla.utils import (
     check_shared_mem,
     input_guard,
 )
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
@@ -609,6 +610,189 @@ class FusedChunkFunction(torch.autograd.Function):
         return dq.to(q), dk.to(k), dv.to(v), dg, None, None, dh0, None, None
 
 
+@torch.library.custom_op("fla::fused_chunk_fwd", mutates_args=())
+def _fused_chunk_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    g_gamma: torch.Tensor | None,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    chunk_size: int,
+    save_for_bwd: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        q, k, v, g, g_gamma, initial_state, cu_seqlens = make_contiguous(
+            q, k, v, g, g_gamma, initial_state, cu_seqlens,
+        )
+        g_cumsum = (
+            chunk_local_cumsum(
+                g,
+                chunk_size=chunk_size,
+                scale=RCP_LN2,
+                cu_seqlens=cu_seqlens,
+            )
+            if g is not None
+            else None
+        )
+        g_gamma_scaled = g_gamma * RCP_LN2 if g_gamma is not None else None
+        o, ht = fused_chunk_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g_cumsum,
+            g_gamma=g_gamma_scaled,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
+        o = o.to(q.dtype)
+        ht_out = ht if ht is not None else empty_dummy(q, torch.float32)
+        g_out = g_cumsum if (save_for_bwd and g_cumsum is not None) else empty_dummy(q, torch.float32)
+        g_gamma_out = g_gamma_scaled if (save_for_bwd and g_gamma_scaled is not None) else empty_dummy(q, torch.float32)
+        return o, ht_out, g_out, g_gamma_out
+
+
+@_fused_chunk_fwd_op.register_fake
+def _fused_chunk_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    g_gamma: torch.Tensor | None,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    chunk_size: int,
+    save_for_bwd: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    o = q.new_empty(B, T, H, V)
+    ht = q.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    g_out = torch.empty_like(g, dtype=torch.float32) if (save_for_bwd and g is not None) else empty_dummy(q, torch.float32)
+    g_gamma_out = torch.empty_like(g_gamma) if (save_for_bwd and g_gamma is not None) else empty_dummy(q, torch.float32)
+    return o, ht, g_out, g_gamma_out
+
+
+@torch.library.custom_op("fla::fused_chunk_bwd", mutates_args=())
+def _fused_chunk_bwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    g_gamma: torch.Tensor | None,
+    do: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        q, k, v, g, g_gamma, do, initial_state, dht, cu_seqlens = make_contiguous(
+            q, k, v, g, g_gamma, do, initial_state, dht, cu_seqlens,
+        )
+        dq, dk, dv, dg, dh0 = fused_chunk_bwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            g_gamma=g_gamma,
+            do=do,
+            scale=scale,
+            initial_state=initial_state,
+            dht=dht,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
+        dg_out = dg.to(g) if (g is not None and dg is not None) else empty_dummy(q, torch.float32)
+        dh0_out = dh0 if dh0 is not None else empty_dummy(q, torch.float32)
+        return dq.to(q), dk.to(k), dv.to(v), dg_out, dh0_out
+
+
+@_fused_chunk_bwd_op.register_fake
+def _fused_chunk_bwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    g_gamma: torch.Tensor | None,
+    do: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dg = torch.empty_like(g) if g is not None else empty_dummy(q, torch.float32)
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else empty_dummy(q, torch.float32)
+    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v), dg, dh0
+
+
+def _fused_chunk_setup_context(ctx, inputs, output):
+    q, k, v, g, g_gamma, scale, initial_state, output_final_state, cu_seqlens, chunk_size, save_for_bwd = inputs
+    o, ht, g_cumsum, g_gamma_scaled = output
+    ctx.mark_non_differentiable(g_cumsum, g_gamma_scaled)
+    if not output_final_state:
+        ctx.mark_non_differentiable(ht)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        q,
+        k,
+        v,
+        g_cumsum if g is not None else None,
+        g_gamma_scaled if g_gamma is not None else None,
+        initial_state,
+        cu_seqlens,
+    )
+    ctx.scale = scale
+    ctx.chunk_size = chunk_size
+    ctx.has_g = g is not None
+    ctx.g_dtype = g.dtype if g is not None else None
+    ctx.has_initial_state = initial_state is not None
+
+
+def _fused_chunk_backward(ctx, do, dht, *_unused):
+    q, k, v, g, g_gamma, initial_state, cu_seqlens = ctx.saved_tensors
+    dq, dk, dv, dg, dh0 = _fused_chunk_bwd_op(
+        q,
+        k,
+        v,
+        g,
+        g_gamma,
+        do,
+        initial_state,
+        dht,
+        cu_seqlens,
+        ctx.scale,
+        ctx.chunk_size,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        dg.to(ctx.g_dtype) if ctx.has_g else None,
+        None,
+        None,
+        dh0 if ctx.has_initial_state else None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_fused_chunk_fwd_op.register_autograd(_fused_chunk_backward, setup_context=_fused_chunk_setup_context)
+
+
 def fused_chunk(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -658,7 +842,8 @@ def fused_chunk(
         raise ValueError("Only one of `g` or `g_gamma` should be provided.")
     if scale is None:
         scale = k.shape[-1] ** -0.5
-    o, final_state = FusedChunkFunction.apply(
+    chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
+    o, final_state, *_ = _fused_chunk_fwd_op(
         q,
         k,
         v,
@@ -668,5 +853,7 @@ def fused_chunk(
         initial_state,
         output_final_state,
         cu_seqlens,
+        chunk_size,
+        needs_backward(q, k, v, g, initial_state),
     )
-    return o, final_state
+    return o, (final_state if output_final_state else None)

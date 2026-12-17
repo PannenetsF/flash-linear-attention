@@ -24,6 +24,7 @@ from fla.utils import (
     check_shared_mem,
     input_guard,
 )
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
@@ -1458,7 +1459,254 @@ class ChunkGLAFunction(torch.autograd.Function):
         return dq.to(q), dk.to(k), dv.to(v), dg, None, dh0, None, None, None, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_gla_fwd", mutates_args=())
+def _chunk_gla_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    state_v_first: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    return_intermediate_states: bool,
+    save_for_bwd: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+        g = g.contiguous()
+        initial_state = make_contiguous(initial_state)
+        cu_seqlens = make_contiguous(cu_seqlens)
+        cu_seqlens_cpu = make_contiguous(cu_seqlens_cpu)
+        chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        g_cumsum, A, h, ht, o = chunk_gla_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            g_cumsum=None,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
+    ht_out = ht if ht is not None else empty_dummy(q, dtype=torch.float32)
+    h_out = h if return_intermediate_states else empty_dummy(k)
+    A_out = A if save_for_bwd else empty_dummy(q, dtype=torch.float32)
+    g_cumsum_out = g_cumsum if (save_for_bwd and g.dtype == torch.float32) else empty_dummy(q, dtype=torch.float32)
+    return o, ht_out, h_out, A_out, g_cumsum_out
+
+
+@_chunk_gla_fwd_op.register_fake
+def _chunk_gla_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    state_v_first: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    return_intermediate_states: bool,
+    save_for_bwd: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    chunk_size = min(64, max(16, triton.next_power_of_2(T)))
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    state_shape = (V, K) if state_v_first else (K, V)
+    o = torch.empty_like(v)
+    ht = q.new_empty(N, H, *state_shape, dtype=torch.float32) if output_final_state else empty_dummy(q, dtype=torch.float32)
+    if return_intermediate_states:
+        NT = triton.cdiv(T, chunk_size) if cu_seqlens is None else torch.library.get_ctx().new_dynamic_size()
+        h = k.new_empty(B, NT, H, *state_shape)
+    else:
+        h = empty_dummy(k)
+    A = q.new_empty(B, T, H, chunk_size, dtype=torch.float32) if save_for_bwd else empty_dummy(q, dtype=torch.float32)
+    g_cumsum = (
+        torch.empty_like(g, dtype=torch.float32)
+        if (save_for_bwd and g.dtype == torch.float32)
+        else empty_dummy(q, dtype=torch.float32)
+    )
+    return o, ht, h, A, g_cumsum
+
+
+@torch.library.custom_op("fla::chunk_gla_bwd", mutates_args=())
+def _chunk_gla_bwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    g_cumsum: torch.Tensor | None,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    A: torch.Tensor,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    state_v_first: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+        g = make_contiguous(g)
+        g_cumsum = make_contiguous(g_cumsum)
+        initial_state = make_contiguous(initial_state)
+        A = A.contiguous()
+        do = do.contiguous()
+        dht = make_contiguous(dht)
+        cu_seqlens = make_contiguous(cu_seqlens)
+        cu_seqlens_cpu = make_contiguous(cu_seqlens_cpu)
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        dq, dk, dv, dg, dh0 = chunk_gla_bwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            g_cumsum=g_cumsum,
+            scale=scale,
+            initial_state=initial_state,
+            h=None,
+            A=A,
+            do=do,
+            dht=dht,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
+    return (
+        dq.to(q),
+        dk.to(k),
+        dv.to(v),
+        dg,
+        dh0 if dh0 is not None else empty_dummy(q, dtype=torch.float32),
+    )
+
+
+@_chunk_gla_bwd_op.register_fake
+def _chunk_gla_bwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    g_cumsum: torch.Tensor | None,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    A: torch.Tensor,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    state_v_first: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dg_ref = g if g is not None else g_cumsum
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32) if initial_state is not None else empty_dummy(
+        q, dtype=torch.float32
+    )
+    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v), torch.empty_like(dg_ref, dtype=torch.float32), dh0
+
+
+def _chunk_gla_setup_context(ctx, inputs, output):
+    (
+        q,
+        k,
+        v,
+        g,
+        scale,
+        initial_state,
+        output_final_state,
+        state_v_first,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        _return_intermediate_states,
+        _save_for_bwd,
+    ) = inputs
+    _, ht, h, A, g_cumsum = output
+    if not output_final_state:
+        ctx.mark_non_differentiable(ht)
+    ctx.mark_non_differentiable(h, A, g_cumsum)
+    ctx.set_materialize_grads(False)
+    save_g_cumsum = g.dtype == torch.float32
+    ctx.save_for_backward(
+        q,
+        k,
+        v,
+        None if save_g_cumsum else g,
+        g_cumsum if save_g_cumsum else None,
+        initial_state,
+        A,
+        cu_seqlens,
+        cu_seqlens_cpu,
+    )
+    ctx.chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
+    ctx.scale = scale
+    ctx.state_v_first = state_v_first
+    ctx.has_initial_state = initial_state is not None
+
+
+def _chunk_gla_backward(ctx, do, dht, _dh, _dA, _dg_cumsum):
+    q, k, v, g, g_cumsum, initial_state, A, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    dq, dk, dv, dg, dh0 = _chunk_gla_bwd_op(
+        q,
+        k,
+        v,
+        g,
+        g_cumsum,
+        ctx.scale,
+        initial_state,
+        A,
+        do if do is not None else torch.zeros_like(v),
+        dht,
+        ctx.state_v_first,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        ctx.chunk_size,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        dg,
+        None,
+        dh0 if ctx.has_initial_state else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_chunk_gla_fwd_op.register_autograd(
+    _chunk_gla_backward,
+    setup_context=_chunk_gla_setup_context,
+)
+
+
 def chunk_gla(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1564,16 +1812,22 @@ def chunk_gla(
         assert initial_state.dtype == torch.float32, "initial_state must be in float32."
     assert q.shape == k.shape == g.shape, "q, k, g must have the same shape."
     assert v.shape == (*q.shape[:3], v.shape[-1]), "v must be of shape (batch size, seq len, num of head, head dim)."
-    return ChunkGLAFunction.apply(
+    save_for_bwd = (not return_intermediate_states) and needs_backward(q, k, v, g, initial_state)
+    o, ht, h, _, _ = _chunk_gla_fwd_op(
         q,
         k,
         v,
         g,
-        scale,
+        float(scale),
         initial_state,
         output_final_state,
         state_v_first,
         cu_seqlens,
         cu_seqlens_cpu,
         return_intermediate_states,
+        save_for_bwd,
     )
+    final_state = ht if output_final_state else None
+    if return_intermediate_states:
+        return o, final_state, h
+    return o, final_state

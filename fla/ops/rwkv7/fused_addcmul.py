@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 
 from fla.utils import IS_AMD, IS_ARM, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
 
 logger = logging.getLogger(__name__)
 
@@ -363,7 +364,177 @@ def naive_addcmul_rwkv7(
     return yr, yw, yk, yv, ya, yg
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::fused_addcmul_rwkv7_fwd", mutates_args=())
+def _fused_addcmul_rwkv7_fwd_op(
+    x: torch.Tensor,
+    delta: torch.Tensor,
+    xr: torch.Tensor,
+    xw: torch.Tensor,
+    xk: torch.Tensor,
+    xv: torch.Tensor,
+    xa: torch.Tensor,
+    xg: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x):
+        yr, yw, yk, yv, ya, yg = fused_addcmul_fwd(
+            x=x.contiguous(),
+            delta=delta.contiguous(),
+            xr=xr.contiguous(),
+            xw=xw.contiguous(),
+            xk=xk.contiguous(),
+            xv=xv.contiguous(),
+            xa=xa.contiguous(),
+            xg=make_contiguous(xg),
+        )
+    return yr, yw, yk, yv, ya, yg if yg is not None else empty_dummy(x)
+
+
+@_fused_addcmul_rwkv7_fwd_op.register_fake
+def _fused_addcmul_rwkv7_fwd_fake(
+    x: torch.Tensor,
+    delta: torch.Tensor,
+    xr: torch.Tensor,
+    xw: torch.Tensor,
+    xk: torch.Tensor,
+    xv: torch.Tensor,
+    xa: torch.Tensor,
+    xg: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(x),
+        torch.empty_like(x),
+        torch.empty_like(x),
+        torch.empty_like(x),
+        torch.empty_like(x),
+        torch.empty_like(x) if xg is not None else empty_dummy(x),
+    )
+
+
+@torch.library.custom_op("fla::fused_addcmul_rwkv7_bwd", mutates_args=())
+def _fused_addcmul_rwkv7_bwd_op(
+    delta: torch.Tensor,
+    xr: torch.Tensor,
+    xw: torch.Tensor,
+    xk: torch.Tensor,
+    xv: torch.Tensor,
+    xa: torch.Tensor,
+    xg: torch.Tensor | None,
+    dyr: torch.Tensor,
+    dyw: torch.Tensor,
+    dyk: torch.Tensor,
+    dyv: torch.Tensor,
+    dya: torch.Tensor,
+    dyg: torch.Tensor | None,
+    x_dtype: torch.dtype,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(delta):
+        dx, ddelta, dxr, dxw, dxk, dxv, dxa, dxg = fused_addcmul_bwd(
+            delta=delta.contiguous(),
+            xr=xr.contiguous(),
+            xw=xw.contiguous(),
+            xk=xk.contiguous(),
+            xv=xv.contiguous(),
+            xa=xa.contiguous(),
+            xg=make_contiguous(xg),
+            dyr=dyr.contiguous(),
+            dyw=dyw.contiguous(),
+            dyk=dyk.contiguous(),
+            dyv=dyv.contiguous(),
+            dya=dya.contiguous(),
+            dyg=make_contiguous(dyg),
+            x_dtype=x_dtype,
+        )
+    return dx, ddelta, dxr, dxw, dxk, dxv, dxa, dxg if dxg is not None else empty_dummy(delta, dtype=torch.float32)
+
+
+@_fused_addcmul_rwkv7_bwd_op.register_fake
+def _fused_addcmul_rwkv7_bwd_fake(
+    delta: torch.Tensor,
+    xr: torch.Tensor,
+    xw: torch.Tensor,
+    xk: torch.Tensor,
+    xv: torch.Tensor,
+    xa: torch.Tensor,
+    xg: torch.Tensor | None,
+    dyr: torch.Tensor,
+    dyw: torch.Tensor,
+    dyk: torch.Tensor,
+    dyv: torch.Tensor,
+    dya: torch.Tensor,
+    dyg: torch.Tensor | None,
+    x_dtype: torch.dtype,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    D = dyr.shape[-1]
+    dxg = delta.new_empty((1, 1, D), dtype=torch.float32) if (xg is not None and dyg is not None) else empty_dummy(
+        delta, dtype=torch.float32
+    )
+    return (
+        torch.empty_like(dyr, dtype=x_dtype),
+        torch.empty_like(delta),
+        delta.new_empty((1, 1, D), dtype=torch.float32),
+        delta.new_empty((1, 1, D), dtype=torch.float32),
+        delta.new_empty((1, 1, D), dtype=torch.float32),
+        delta.new_empty((1, 1, D), dtype=torch.float32),
+        delta.new_empty((1, 1, D), dtype=torch.float32),
+        dxg,
+    )
+
+
+def _fused_addcmul_rwkv7_setup_context(ctx, inputs, output):
+    x, delta, xr, xw, xk, xv, xa, xg = inputs
+    if xg is None:
+        ctx.mark_non_differentiable(output[5])
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(delta, xr, xw, xk, xv, xa, xg)
+    ctx.x_dtype = x.dtype
+    ctx.has_xg = xg is not None
+
+
+def _fused_addcmul_rwkv7_backward(ctx, dyr, dyw, dyk, dyv, dya, dyg):
+    delta, xr, xw, xk, xv, xa, xg = ctx.saved_tensors
+    dx, ddelta, dxr, dxw, dxk, dxv, dxa, dxg = _fused_addcmul_rwkv7_bwd_op(
+        delta,
+        xr,
+        xw,
+        xk,
+        xv,
+        xa,
+        xg,
+        dyr if dyr is not None else torch.zeros_like(delta),
+        dyw if dyw is not None else torch.zeros_like(delta),
+        dyk if dyk is not None else torch.zeros_like(delta),
+        dyv if dyv is not None else torch.zeros_like(delta),
+        dya if dya is not None else torch.zeros_like(delta),
+        dyg if ctx.has_xg else None,
+        ctx.x_dtype,
+    )
+    return dx, ddelta, dxr, dxw, dxk, dxv, dxa, dxg if (ctx.has_xg and dyg is not None) else None
+
+
+_fused_addcmul_rwkv7_fwd_op.register_autograd(
+    _fused_addcmul_rwkv7_backward,
+    setup_context=_fused_addcmul_rwkv7_setup_context,
+)
+
+
 def fused_addcmul_rwkv7(
     hidden_states: torch.Tensor,
     delta: torch.Tensor,
@@ -400,4 +571,5 @@ def fused_addcmul_rwkv7(
     """
     if hidden_states.shape[1] == 1:
         return naive_addcmul_rwkv7(hidden_states=hidden_states, delta=delta, xr=xr, xw=xw, xk=xk, xv=xv, xa=xa, xg=xg)
-    return FusedAddcmulRWKV7Function.apply(hidden_states, delta, xr, xw, xk, xv, xa, xg)
+    yr, yw, yk, yv, ya, yg = _fused_addcmul_rwkv7_fwd_op(hidden_states, delta, xr, xw, xk, xv, xa, xg)
+    return yr, yw, yk, yv, ya, yg if xg is not None else None

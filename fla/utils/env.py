@@ -201,6 +201,8 @@ def serialize_autotune():
 
     @functools.wraps(run)
     def locked(self, *args, **kwargs):
+        if torch.compiler.is_compiling():
+            return run(self, *args, **kwargs)
         with AUTOTUNE_LOCK:
             return run(self, *args, **kwargs)
 
@@ -211,26 +213,30 @@ def serialize_autotune():
 serialize_autotune()
 
 
-@functools.cache
+_FIND_SPEC_CACHE: dict[str, object] = {}
+
+
 def find_spec_cached(name):
+    if name in _FIND_SPEC_CACHE:
+        return _FIND_SPEC_CACHE[name]
     try:
-        return find_spec(name)
+        spec = find_spec(name)
     except ModuleNotFoundError as error:
         if error.name is not None and (name == error.name or name.startswith(f'{error.name}.')):
-            return None
-        raise
+            spec = None
+        else:
+            raise
+    _FIND_SPEC_CACHE[name] = spec
+    return spec
 
 
-@functools.cache
-def has_usable_nvcc() -> bool:
-    """Whether a usable nvcc compiler is available for TileLang's JIT.
+find_spec_cached.cache_clear = _FIND_SPEC_CACHE.clear
 
-    Mirrors the guesses in ``tilelang.env._find_cuda_home`` (env
-    CUDA_HOME/CUDA_PATH, nvcc on PATH, the ``nvidia-cuda-nvcc`` wheel,
-    /usr/local/cuda), but verifies the nvcc binary actually exists —
-    only ``nvidia-cuda-nvcc`` >= 13.0 ships it, the ``-cu12`` variant
-    installs just ptxas.
-    """
+
+_HAS_USABLE_NVCC_CACHE: list[bool] = []
+
+
+def _probe_usable_nvcc() -> bool:
     cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
     if cuda_home is not None and (Path(cuda_home) / "bin" / "nvcc").exists():
         return True
@@ -250,3 +256,22 @@ def has_usable_nvcc() -> bool:
         "Install a CUDA toolkit or nvidia-cuda-nvcc, or set FLA_TILELANG=0 to disable TileLang explicitly."
     )
     return False
+
+
+def has_usable_nvcc() -> bool:
+    """Whether a usable nvcc compiler is available for TileLang's JIT.
+
+    Mirrors the guesses in ``tilelang.env._find_cuda_home`` (env
+    CUDA_HOME/CUDA_PATH, nvcc on PATH, the ``nvidia-cuda-nvcc`` wheel,
+    /usr/local/cuda), but verifies the nvcc binary actually exists —
+    only ``nvidia-cuda-nvcc`` >= 13.0 ships it, the ``-cu12`` variant
+    installs just ptxas.
+    """
+    if _HAS_USABLE_NVCC_CACHE:
+        return _HAS_USABLE_NVCC_CACHE[0]
+    res = _probe_usable_nvcc()
+    _HAS_USABLE_NVCC_CACHE.append(res)
+    return res
+
+
+has_usable_nvcc.cache_clear = _HAS_USABLE_NVCC_CACHE.clear

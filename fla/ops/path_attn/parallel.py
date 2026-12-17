@@ -24,6 +24,7 @@ from fla.ops.path_attn.transform_q import transform_q_fwd_fn
 from fla.ops.utils.cumsum import chunk_global_cumsum
 from fla.ops.utils.solve_tril import solve_tril
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, check_shared_mem, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 class ParallelPATHAttentionFunction(torch.autograd.Function):
@@ -221,7 +222,334 @@ class ParallelPATHAttentionFunction(torch.autograd.Function):
                 None, None, None, None)
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::parallel_path_attn_fwd", mutates_args=())
+def _parallel_path_attn_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    w: torch.Tensor,
+    beta: torch.Tensor,
+    g: torch.Tensor | None,
+    scale: float,
+    cu_seqlens: torch.Tensor | None,
+    use_cache: bool,
+    save_for_bwd: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        q, k, v, w, beta, g, cu_seqlens = map(
+            make_contiguous,
+            (q, k, v, w, beta, g, cu_seqlens),
+        )
+        g_cumsum = chunk_global_cumsum(g, cu_seqlens=cu_seqlens, output_dtype=torch.float32) if g is not None else None
+        BS = 64 if check_shared_mem('hopper') else 32
+        BT = 128 if check_shared_mem('ampere') else 64
+
+        A = chunk_scaled_dot_kkt_fwd(
+            k=w,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            chunk_size=BS,
+            output_dtype=torch.float32,
+        )
+        A = solve_tril(
+            A=A,
+            cu_seqlens=cu_seqlens,
+            output_dtype=w.dtype,
+        )
+        q_new, k_new, w2, o, L, M = intra_chunk_preprocess_fwd_fn(
+            q=q,
+            k=k,
+            v=v,
+            w=w,
+            beta=beta,
+            g_cumsum=g_cumsum,
+            A=A,
+            scale=scale,
+            BT=BS,
+            cu_seqlens=cu_seqlens,
+        )
+        w_fp16 = w.to(torch.float16)
+        w2_fp16 = w2.to(torch.float16)
+        o, L = parallel_path_fwd_fn(
+            q=q_new,
+            k=k_new,
+            v=v,
+            L=L,
+            w1=w_fp16,
+            w2=w2_fp16,
+            M=M,
+            o=o,
+            g_cumsum=g_cumsum,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            BT=BT,
+            BS=BS,
+        )
+        k_cache = prepare_k_cache_fn(k=k_new, w1=w, w2=w2, cu_seqlens=cu_seqlens, BS=BS, use_cache=use_cache)
+        k_cache_out = k_cache if k_cache is not None else empty_dummy(k)
+        if save_for_bwd:
+            g_out = g_cumsum if g_cumsum is not None else empty_dummy(q, torch.float32)
+            L_out = L
+            A_out = A
+        else:
+            g_out = empty_dummy(q, torch.float32)
+            L_out = empty_dummy(q, torch.float32)
+            A_out = empty_dummy(w)
+        return o, k_cache_out, g_out, L_out, A_out
+
+
+@_parallel_path_attn_fwd_op.register_fake
+def _parallel_path_attn_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    w: torch.Tensor,
+    beta: torch.Tensor,
+    g: torch.Tensor | None,
+    scale: float,
+    cu_seqlens: torch.Tensor | None,
+    use_cache: bool,
+    save_for_bwd: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, HQ, _ = q.shape
+    H = k.shape[-2]
+    V = v.shape[-1]
+    BS = 64 if check_shared_mem('hopper') else 32
+    o = v.new_empty(B, T, HQ, V)
+    k_cache = torch.empty_like(k) if use_cache else empty_dummy(k)
+    if save_for_bwd:
+        g_out = torch.empty_like(g, dtype=torch.float32) if g is not None else empty_dummy(q, torch.float32)
+        L = q.new_empty(B, T, HQ, dtype=torch.float32)
+        A = w.new_empty(B, T, H, BS)
+    else:
+        g_out = empty_dummy(q, torch.float32)
+        L = empty_dummy(q, torch.float32)
+        A = empty_dummy(w)
+    return o, k_cache, g_out, L, A
+
+
+@torch.library.custom_op("fla::parallel_path_attn_bwd", mutates_args=())
+def _parallel_path_attn_bwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    w: torch.Tensor,
+    g_cumsum: torch.Tensor | None,
+    o: torch.Tensor,
+    beta: torch.Tensor,
+    L: torch.Tensor,
+    A: torch.Tensor,
+    do: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        q, k, v, w, g_cumsum, o, beta, L, A, do, cu_seqlens = map(
+            make_contiguous,
+            (q, k, v, w, g_cumsum, o, beta, L, A, do, cu_seqlens),
+        )
+        BT = 128 if check_shared_mem('ampere') else 64
+        BS = 64 if check_shared_mem('hopper') else 32
+        S = 512
+        delta = parallel_attn_bwd_preprocess(o, do)
+
+        q_new, k_new, h, dA_local, dv, dg_cumsum = intra_chunk_preprocess_bwd_prepare_fn(
+            q=q,
+            k=k,
+            v=v,
+            w=w,
+            beta=beta,
+            g_cumsum=g_cumsum,
+            A=A,
+            L=L,
+            D=delta,
+            do=do,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            return_h=False,
+        )
+        w_fp16 = w.to(torch.float16)
+        h_fp16 = h.to(torch.float16)
+        k_new_large, hc_suffix, hc_whole = chunk_cumprod_householder_fwd_fn(
+            k=k_new,
+            w1=w_fp16,
+            w2=h_fp16,
+            S=S,
+            BT=BS,
+            cu_seqlens=cu_seqlens,
+        )
+        q_new_large = transform_q_fwd_fn(q=q_new, w1=w_fp16, w2=h_fp16, cu_seqlens=cu_seqlens, BT=BT, BS=BS, S=S)
+        w_q = w.to(q.dtype)
+        h_q = h.to(q.dtype)
+        A_q = A.to(q.dtype)
+        dk, dv, _ = parallel_path_bwd_dkv_fn(
+            q=q_new_large,
+            k=k_new_large,
+            v=v,
+            g_cumsum=g_cumsum,
+            do=do,
+            dv=dv,
+            dg_cumsum=dg_cumsum,
+            hc_whole=hc_whole,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            L=L,
+            D=delta,
+            S=S,
+            BT=BT,
+            BS=BS,
+        )
+        dq, dhc_whole, dg_cumsum = parallel_path_bwd_dq_fn(
+            q=q_new_large,
+            k=k_new_large,
+            v=v,
+            g_cumsum=g_cumsum,
+            do=do,
+            dg_cumsum=dg_cumsum,
+            hc_whole=hc_whole,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            L=L,
+            D=delta,
+            S=S,
+            BT=BT,
+            BS=BS,
+        )
+        dw1, dw2, dk = chunk_cumprod_householder_bwd_fn(
+            w1=w_q,
+            w2=h_q,
+            k=k_new,
+            dk=dk,
+            hc_suffix=hc_suffix,
+            dhc_whole=dhc_whole,
+            cu_seqlens=cu_seqlens,
+            S=S,
+            BT=BS,
+        )
+        dq, dk, dv, dw1, dw2, dg_cumsum = parallel_path_bwd_intra_chunk_fn(
+            q=q_new,
+            k=k_new,
+            v=v,
+            g_cumsum=g_cumsum,
+            w1=w_q,
+            w2=h_q,
+            L=L,
+            D=delta,
+            scale=scale,
+            dw1=dw1,
+            dw2=dw2,
+            dq=dq,
+            dk=dk,
+            dv=dv,
+            do=do,
+            dg_cumsum=dg_cumsum,
+            cu_seqlens=cu_seqlens,
+            S=S,
+            BT=BS,
+        )
+        dq, dk, dbeta, dw = intra_chunk_preprocess_bwd_fn(
+            q=q,
+            k=k,
+            w=w_q,
+            w2=h_q,
+            beta=beta,
+            dq=dq,
+            dk=dk,
+            dw1=dw1,
+            dw2=dw2,
+            dA_local=dA_local,
+            A=A_q,
+            L=L,
+            D=delta,
+            do=do,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+        )
+        G = q.shape[-2] // k.shape[-2]
+        if G > 1:
+            assert dk.dtype == dv.dtype == dw.dtype == dbeta.dtype == torch.float32, 'reduction requires float32'
+            dk = reduce(dk, 'b t (h g) k -> b t h k', g=G, reduction='sum')
+            dv = reduce(dv, 'b t (h g) k -> b t h k', g=G, reduction='sum')
+            dw = reduce(dw, 'b t (h g) k -> b t h k', g=G, reduction='sum')
+            dbeta = reduce(dbeta, 'b t (h g) -> b t h', g=G, reduction='sum')
+        if dg_cumsum is not None:
+            dg_cumsum = chunk_global_cumsum(dg_cumsum, cu_seqlens=cu_seqlens, reverse=True)
+        dg_out = dg_cumsum.to(g_cumsum.dtype) if g_cumsum is not None else empty_dummy(q, torch.float32)
+        return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), dw.to(w.dtype), dbeta.to(beta.dtype), dg_out
+
+
+@_parallel_path_attn_bwd_op.register_fake
+def _parallel_path_attn_bwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    w: torch.Tensor,
+    g_cumsum: torch.Tensor | None,
+    o: torch.Tensor,
+    beta: torch.Tensor,
+    L: torch.Tensor,
+    A: torch.Tensor,
+    do: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dg = torch.empty_like(g_cumsum) if g_cumsum is not None else empty_dummy(q, torch.float32)
+    return (
+        torch.empty_like(q),
+        torch.empty_like(k),
+        torch.empty_like(v),
+        torch.empty_like(w),
+        torch.empty_like(beta),
+        dg,
+    )
+
+
+def _parallel_path_attn_setup_context(ctx, inputs, output):
+    q, k, v, w, beta, g, scale, cu_seqlens, use_cache, save_for_bwd = inputs
+    o, k_cache, g_cumsum, L, A = output
+    ctx.mark_non_differentiable(k_cache, g_cumsum, L, A)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        q,
+        k,
+        v,
+        w,
+        g_cumsum if g is not None else None,
+        o,
+        beta,
+        L,
+        A,
+        cu_seqlens,
+    )
+    ctx.scale = scale
+    ctx.has_g = g is not None
+
+
+def _parallel_path_attn_backward(ctx, do, *_unused):
+    q, k, v, w, g_cumsum, o, beta, L, A, cu_seqlens = ctx.saved_tensors
+    dq, dk, dv, dw, dbeta, dg = _parallel_path_attn_bwd_op(
+        q,
+        k,
+        v,
+        w,
+        g_cumsum,
+        o,
+        beta,
+        L,
+        A,
+        do,
+        cu_seqlens,
+        ctx.scale,
+    )
+    return dq, dk, dv, dw, dbeta, (dg if ctx.has_g else None), None, None, None, None
+
+
+_parallel_path_attn_fwd_op.register_autograd(
+    _parallel_path_attn_backward,
+    setup_context=_parallel_path_attn_setup_context,
+)
+
+
 def parallel_path_attn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -280,8 +608,19 @@ def parallel_path_attn(
     if g is not None:
         assert g.shape[:3] == q.shape[:3], 'g should have the same number of heads as q'
     assert q.shape[-2] % k.shape[-2] == 0, 'the number of query heads should be divisible by the number of key heads'
-    o, k_cache = ParallelPATHAttentionFunction.apply(q, k, v, w, beta, g, scale, cu_seqlens, use_cache)
-    return o, k_cache
+    o, k_cache, *_ = _parallel_path_attn_fwd_op(
+        q,
+        k,
+        v,
+        w,
+        beta,
+        g,
+        scale,
+        cu_seqlens,
+        use_cache,
+        needs_backward(q, k, v, w, beta, g),
+    )
+    return o, (k_cache if use_cache else None)
 
 
 parallel_path_attention = parallel_path_attn

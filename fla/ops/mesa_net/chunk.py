@@ -17,6 +17,7 @@ from fla.ops.mesa_net.chunk_h_kv_intra_bwd import chunk_mesa_net_h_kv_bwd_intra_
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 def chunk_fwd_mesa_net_fwd(
@@ -340,7 +341,352 @@ class ChunkMesaNetFunction(torch.autograd.Function):
         return dq, dk, dv.to(v), dg.to(g), dbeta.to(beta), dlamb.to(lamb), None, None, None, dh0_kk, dh0_kv, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_mesa_net_fwd", mutates_args=())
+def _chunk_mesa_net_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    lamb: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    max_CG_iteration: int,
+    h_kk_init: torch.Tensor | None,
+    h_kv_init: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        q, k, v, g, beta, lamb, cu_seqlens, h_kk_init, h_kv_init = map(
+            make_contiguous,
+            (q, k, v, g, beta, lamb, cu_seqlens, h_kk_init, h_kv_init),
+        )
+        chunk_size = 64
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        if use_qk_l2norm_in_kernel:
+            q_fp16, q_rstd = l2norm_fwd(q, output_dtype=torch.float16)
+            k_fp16, k_rstd = l2norm_fwd(k, output_dtype=torch.float16)
+        else:
+            q_rstd, k_rstd = None, None
+            q_fp16 = q.to(torch.float16)
+            k_fp16 = k.to(torch.float16)
+
+        g_cumsum, q_star, o, (h_kk_final, h_kv_final) = chunk_fwd_mesa_net_fwd(
+            q=q_fp16,
+            k=k_fp16,
+            v=v,
+            g=g,
+            beta=beta,
+            lamb=lamb,
+            cu_seqlens=cu_seqlens,
+            max_CG_iteration=max_CG_iteration,
+            chunk_size=chunk_size,
+            h_kk_init=h_kk_init,
+            h_kv_init=h_kv_init,
+            output_final_state=output_final_state,
+            chunk_indices=chunk_indices,
+        )
+        h_kk_out = h_kk_final if h_kk_final is not None else empty_dummy(q, torch.float32)
+        h_kv_out = h_kv_final if h_kv_final is not None else empty_dummy(q, torch.float32)
+        if save_for_bwd:
+            g_out = g_cumsum
+            q_star_out = q_star
+            q_norm_out = q_fp16 if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float16)
+            q_rstd_out = q_rstd if q_rstd is not None else empty_dummy(q, torch.float32)
+            k_norm_out = k_fp16 if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float16)
+            k_rstd_out = k_rstd if k_rstd is not None else empty_dummy(k, torch.float32)
+        else:
+            g_out = empty_dummy(g, torch.float32)
+            q_star_out = empty_dummy(q, torch.float16)
+            q_norm_out = empty_dummy(q, torch.float16)
+            q_rstd_out = empty_dummy(q, torch.float32)
+            k_norm_out = empty_dummy(k, torch.float16)
+            k_rstd_out = empty_dummy(k, torch.float32)
+        return o, h_kk_out, h_kv_out, g_out, q_star_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out
+
+
+@_chunk_mesa_net_fwd_op.register_fake
+def _chunk_mesa_net_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    lamb: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    max_CG_iteration: int,
+    h_kk_init: torch.Tensor | None,
+    h_kv_init: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    o = torch.empty_like(v)
+    h_kk_final = q.new_empty(N, H, K, K, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    h_kv_final = q.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    if save_for_bwd:
+        g_out = torch.empty_like(g, dtype=torch.float32)
+        q_star = torch.empty_like(q, dtype=torch.float16)
+        q_norm = torch.empty_like(q, dtype=torch.float16) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float16)
+        q_rstd = q.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        k_norm = torch.empty_like(k, dtype=torch.float16) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float16)
+        k_rstd = k.new_empty(B * T * H, dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+    else:
+        g_out = empty_dummy(g, torch.float32)
+        q_star = empty_dummy(q, torch.float16)
+        q_norm = empty_dummy(q, torch.float16)
+        q_rstd = empty_dummy(q, torch.float32)
+        k_norm = empty_dummy(k, torch.float16)
+        k_rstd = empty_dummy(k, torch.float32)
+    return o, h_kk_final, h_kv_final, g_out, q_star, q_norm, q_rstd, k_norm, k_rstd
+
+
+@torch.library.custom_op("fla::chunk_mesa_net_bwd", mutates_args=())
+def _chunk_mesa_net_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    lamb: torch.Tensor,
+    h_kk_init: torch.Tensor | None,
+    h_kv_init: torch.Tensor | None,
+    q_star: torch.Tensor,
+    do: torch.Tensor,
+    dh_kk_final: torch.Tensor | None,
+    dh_kv_final: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    max_CG_iteration: int,
+    use_qk_l2norm_in_kernel: bool,
+    q_dtype: torch.dtype,
+    k_dtype: torch.dtype,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, do, dh_kk_final, dh_kv_final, cu_seqlens = map(
+            make_contiguous,
+            (q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, do, dh_kk_final, dh_kv_final, cu_seqlens),
+        )
+        chunk_size = 64
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        q_fp16 = q if use_qk_l2norm_in_kernel else q.to(torch.float16)
+        k_fp16 = k if use_qk_l2norm_in_kernel else k.to(torch.float16)
+        scale = _upstream_grad_scale(do, dh_kk_final, dh_kv_final)
+        do_s, dh_kk_s, dh_kv_s = (_rescale(x, scale) for x in (do, dh_kk_final, dh_kv_final))
+        dq, dk, dv, dg, dbeta, dlamb, dh0_kk, dh0_kv = chunk_fwd_mesa_net_bwd(
+            q=q_fp16,
+            k=k_fp16,
+            v=v,
+            g=g,
+            beta=beta,
+            lamb=lamb,
+            q_star=q_star,
+            do=do_s,
+            cu_seqlens=cu_seqlens,
+            max_CG_iteration=max_CG_iteration,
+            chunk_size=chunk_size,
+            h_kk_init=h_kk_init,
+            h_kv_init=h_kv_init,
+            dh_kv_final=dh_kv_s,
+            dh_kk_final=dh_kk_s,
+            chunk_indices=chunk_indices,
+        )
+        if use_qk_l2norm_in_kernel:
+            dq = l2norm_bwd(q_fp16, q_rstd, dq)
+            dk = l2norm_bwd(k_fp16, k_rstd, dk)
+        inv_scale = scale.reciprocal()
+        dq, dk = _rescale(dq, inv_scale, q_dtype), _rescale(dk, inv_scale, k_dtype)
+        dv, dg, dbeta, dlamb, dh0_kk, dh0_kv = (_rescale(x, inv_scale) for x in (dv, dg, dbeta, dlamb, dh0_kk, dh0_kv))
+        dh0_kk_out = dh0_kk if dh0_kk is not None else empty_dummy(q, torch.float32)
+        dh0_kv_out = dh0_kv if dh0_kv is not None else empty_dummy(q, torch.float32)
+        return dq, dk, dv.to(v), dg.to(g), dbeta.to(beta), dlamb.to(lamb), dh0_kk_out, dh0_kv_out
+
+
+@_chunk_mesa_net_bwd_op.register_fake
+def _chunk_mesa_net_bwd_fake(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    lamb: torch.Tensor,
+    h_kk_init: torch.Tensor | None,
+    h_kv_init: torch.Tensor | None,
+    q_star: torch.Tensor,
+    do: torch.Tensor,
+    dh_kk_final: torch.Tensor | None,
+    dh_kv_final: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    max_CG_iteration: int,
+    use_qk_l2norm_in_kernel: bool,
+    q_dtype: torch.dtype,
+    k_dtype: torch.dtype,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    dh0_kk = torch.empty_like(h_kk_init, dtype=torch.float32) if h_kk_init is not None else empty_dummy(q, torch.float32)
+    dh0_kv = torch.empty_like(h_kv_init, dtype=torch.float32) if h_kv_init is not None else empty_dummy(q, torch.float32)
+    return (
+        torch.empty_like(q, dtype=q_dtype),
+        torch.empty_like(k, dtype=k_dtype),
+        torch.empty_like(v),
+        torch.empty_like(g),
+        torch.empty_like(beta),
+        torch.empty_like(lamb),
+        dh0_kk,
+        dh0_kv,
+    )
+
+
+def _chunk_mesa_net_setup_context(ctx, inputs, output):
+    (
+        q,
+        k,
+        v,
+        g_raw,
+        beta,
+        lamb,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        max_CG_iteration,
+        h_kk_init,
+        h_kv_init,
+        output_final_state,
+        use_qk_l2norm_in_kernel,
+        save_for_bwd,
+    ) = inputs
+    o, h_kk_final, h_kv_final, g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd = output
+    ctx.mark_non_differentiable(g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd)
+    if not output_final_state:
+        ctx.mark_non_differentiable(h_kk_final, h_kv_final)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        q_norm if use_qk_l2norm_in_kernel else q,
+        q_rstd if use_qk_l2norm_in_kernel else None,
+        k_norm if use_qk_l2norm_in_kernel else k,
+        k_rstd if use_qk_l2norm_in_kernel else None,
+        v,
+        g_cumsum,
+        beta,
+        lamb,
+        h_kk_init,
+        h_kv_init,
+        q_star,
+        cu_seqlens,
+        cu_seqlens_cpu,
+    )
+    ctx.max_CG_iteration = max_CG_iteration
+    ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+    ctx.q_dtype = q.dtype
+    ctx.k_dtype = k.dtype
+    ctx.g_raw_dtype = g_raw.dtype
+    ctx.has_h_kk_init = h_kk_init is not None
+    ctx.has_h_kv_init = h_kv_init is not None
+
+
+def _chunk_mesa_net_backward(ctx, do, dh_kk_final, dh_kv_final, *_unused):
+    q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    dq, dk, dv, dg, dbeta, dlamb, dh0_kk, dh0_kv = _chunk_mesa_net_bwd_op(
+        q,
+        q_rstd,
+        k,
+        k_rstd,
+        v,
+        g,
+        beta,
+        lamb,
+        h_kk_init,
+        h_kv_init,
+        q_star,
+        do,
+        dh_kk_final,
+        dh_kv_final,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        ctx.max_CG_iteration,
+        ctx.use_qk_l2norm_in_kernel,
+        ctx.q_dtype,
+        ctx.k_dtype,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        dg.to(ctx.g_raw_dtype),
+        dbeta,
+        dlamb,
+        None,
+        None,
+        None,
+        dh0_kk if ctx.has_h_kk_init else None,
+        dh0_kv if ctx.has_h_kv_init else None,
+        None,
+        None,
+        None,
+    )
+
+
+_chunk_mesa_net_fwd_op.register_autograd(
+    _chunk_mesa_net_backward,
+    setup_context=_chunk_mesa_net_setup_context,
+)
+
+
 def chunk_mesa_net(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -469,7 +815,7 @@ def chunk_mesa_net(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {h_kv_init.shape[0]}.",
             )
-    o, final_state_kk, final_state_kv = ChunkMesaNetFunction.apply(
+    o, final_state_kk, final_state_kv, *_ = _chunk_mesa_net_fwd_op(
         q,
         k,
         v,
@@ -483,5 +829,8 @@ def chunk_mesa_net(
         h_kv_init,
         output_final_state,
         use_qk_l2norm_in_kernel,
+        needs_backward(q, k, v, g, beta, lamb, h_kk_init, h_kv_init),
     )
+    if not output_final_state:
+        return o, None, None
     return o, final_state_kk, final_state_kv

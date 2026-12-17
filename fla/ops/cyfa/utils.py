@@ -146,14 +146,12 @@ def prepare_cu_seqlens(
     if batch_size != 1:
         raise ValueError("Packed variable-length inputs must have batch size 1.")
     cu_seqlens = cu_seqlens.to(device=device, dtype=torch.long).contiguous()
-    if int(cu_seqlens[-1].item()) != seq_len:
+    if not torch.compiler.is_compiling() and int(cu_seqlens[-1].item()) != seq_len:
         raise ValueError("Packed sequence length does not match `cu_seqlens`.")
     return cu_seqlens
 
 
-@lru_cache(maxsize=16)
-@torch.inference_mode(False)
-def _readout_basis(num_slots: int, device: torch.device) -> torch.Tensor:
+def _compute_readout_basis(num_slots: int, device: torch.device) -> torch.Tensor:
     period = num_slots - 1
     idx = torch.arange(num_slots, device=device)
     rows = torch.arange(period, device=device, dtype=torch.float32)[:, None]
@@ -169,10 +167,19 @@ def _readout_basis(num_slots: int, device: torch.device) -> torch.Tensor:
     return basis
 
 
+@lru_cache(maxsize=16)
+@torch.inference_mode(False)
+def _readout_basis(num_slots: int, device: torch.device) -> torch.Tensor:
+    return _compute_readout_basis(num_slots, device)
+
+
 def build_readout_table(readout: torch.Tensor) -> torch.Tensor:
     num_slots = validate_num_slots(readout.shape[-1] + 1)
     # only the fixed Fourier basis is cached, never the learned readout table.
-    basis = _readout_basis(num_slots, readout.device)
+    if torch.compiler.is_compiling():
+        basis = _compute_readout_basis(num_slots, readout.device)
+    else:
+        basis = _readout_basis(num_slots, readout.device)
     return torch.matmul(readout.float(), basis).contiguous()
 
 

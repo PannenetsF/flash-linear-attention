@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils.custom_op import custom_op_ctx, make_contiguous, pack_process_group, unpack_process_group
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -170,7 +171,65 @@ class SendRecvSliceFunction(torch.autograd.Function):
         return dx, None, None, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::send_recv_fwd", mutates_args=())
+def _send_recv_fwd_op(
+    x: torch.Tensor,
+    reverse: bool,
+    group_name: str | None,
+) -> torch.Tensor:
+    with custom_op_ctx(x):
+        x = make_contiguous(x)
+        group = unpack_process_group(group_name)
+        recv = send_recv_fwd(x=x, group=group, reverse=reverse)
+        return torch.zeros_like(x) if recv is None else recv
+
+
+@_send_recv_fwd_op.register_fake
+def _send_recv_fwd_fake(x, reverse, group_name):
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("fla::send_recv_bwd", mutates_args=())
+def _send_recv_bwd_op(
+    drecv: torch.Tensor,
+    reverse: bool,
+    group_name: str | None,
+) -> torch.Tensor:
+    with custom_op_ctx(drecv):
+        drecv = make_contiguous(drecv)
+        group = unpack_process_group(group_name)
+        dx = send_recv_fwd(x=drecv, group=group, reverse=not reverse)
+        return torch.zeros_like(drecv) if dx is None else dx
+
+
+@_send_recv_bwd_op.register_fake
+def _send_recv_bwd_fake(drecv, reverse, group_name):
+    return torch.empty_like(drecv)
+
+
+def _send_recv_setup_context(ctx, inputs, output):
+    x, reverse, group_name = inputs
+    ctx.set_materialize_grads(False)
+    ctx.group_name = group_name
+    ctx.reverse = reverse
+    ctx.x_shape = x.shape
+    ctx.dtype = x.dtype
+    ctx.device = x.device
+
+
+def _send_recv_backward(ctx, drecv):
+    if drecv is None:
+        drecv = torch.zeros(ctx.x_shape, dtype=ctx.dtype, device=ctx.device)
+    dx = _send_recv_bwd_op(drecv, ctx.reverse, ctx.group_name)
+    return dx, None, None
+
+
+_send_recv_fwd_op.register_autograd(
+    _send_recv_backward,
+    setup_context=_send_recv_setup_context,
+)
+
+
 def send_recv(
     x: torch.Tensor,
     group: ProcessGroup | None = None,
@@ -208,9 +267,20 @@ def send_recv(
         torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
             Received tensor `recv` when `length` is `None`, or `(x_view, recv)` when `length` is provided.
     """
+    group_name = pack_process_group(group)
     if length is None:
-        return SendRecvFunction.apply(x, group, reverse)
-    return SendRecvSliceFunction.apply(x, group, length, dim, reverse)
+        return _send_recv_fwd_op(x, bool(reverse), group_name)
+
+    dim = dim % x.ndim
+    T = x.shape[dim]
+    if length <= 0:
+        raise ValueError(f"`length` must be positive, got {length}.")
+    if length > T:
+        raise ValueError(f"Dimension {dim} size ({T}) must be at least `length` ({length}).")
+    start = 0 if reverse else T - length
+    send = x.narrow(dim=dim, start=start, length=length)
+    recv = _send_recv_fwd_op(send, bool(reverse), group_name)
+    return x.view_as(x), recv
 
 
 def send_recv_zigzag_fwd(
@@ -336,7 +406,80 @@ class SendRecvZigzagFunction(torch.autograd.Function):
         return dx, None, None, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::send_recv_zigzag_fwd", mutates_args=())
+def _send_recv_zigzag_fwd_op(
+    front: torch.Tensor,
+    back: torch.Tensor,
+    reverse: bool,
+    group_name: str | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(front):
+        front, back = make_contiguous(front, back)
+        group = unpack_process_group(group_name)
+        front_recv, back_recv = send_recv_zigzag_fwd(front=front, back=back, group=group, reverse=reverse)
+        if front_recv is None:
+            front_recv = torch.zeros_like(front)
+        if back_recv is None:
+            back_recv = torch.zeros_like(back)
+        return front_recv, back_recv
+
+
+@_send_recv_zigzag_fwd_op.register_fake
+def _send_recv_zigzag_fwd_fake(front, back, reverse, group_name):
+    return torch.empty_like(front), torch.empty_like(back)
+
+
+@torch.library.custom_op("fla::send_recv_zigzag_bwd", mutates_args=())
+def _send_recv_zigzag_bwd_op(
+    dfront: torch.Tensor,
+    dback: torch.Tensor,
+    reverse: bool,
+    group_name: str | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(dfront):
+        dfront, dback = make_contiguous(dfront, dback)
+        group = unpack_process_group(group_name)
+        dfront_recv, dback_recv = send_recv_zigzag_fwd(front=dfront, back=dback, group=group, reverse=not reverse)
+        if dfront_recv is None:
+            dfront_recv = torch.zeros_like(dfront)
+        if dback_recv is None:
+            dback_recv = torch.zeros_like(dback)
+        return dfront_recv, dback_recv
+
+
+@_send_recv_zigzag_bwd_op.register_fake
+def _send_recv_zigzag_bwd_fake(dfront, dback, reverse, group_name):
+    return torch.empty_like(dfront), torch.empty_like(dback)
+
+
+def _send_recv_zigzag_setup_context(ctx, inputs, output):
+    front, back, reverse, group_name = inputs
+    ctx.set_materialize_grads(False)
+    ctx.group_name = group_name
+    ctx.reverse = reverse
+    ctx.slice_shape = front.shape
+    ctx.dtype = front.dtype
+    ctx.device = front.device
+
+
+def _send_recv_zigzag_backward(ctx, dfront, dback):
+    ref = dfront if dfront is not None else dback
+    dtype = ref.dtype if ref is not None else ctx.dtype
+    device = ref.device if ref is not None else ctx.device
+    if dfront is None:
+        dfront = torch.zeros(ctx.slice_shape, dtype=dtype, device=device)
+    if dback is None:
+        dback = torch.zeros(ctx.slice_shape, dtype=dtype, device=device)
+    dfront_recv, dback_recv = _send_recv_zigzag_bwd_op(dfront, dback, ctx.reverse, ctx.group_name)
+    return dfront_recv, dback_recv, None, None
+
+
+_send_recv_zigzag_fwd_op.register_autograd(
+    _send_recv_zigzag_backward,
+    setup_context=_send_recv_zigzag_setup_context,
+)
+
+
 def send_recv_zigzag(
     x: torch.Tensor,
     group: ProcessGroup | None = None,
@@ -378,4 +521,19 @@ def send_recv_zigzag(
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             `(x_view, front_recv, back_recv)` corresponding to `x` and the received front and back boundary slices.
     """
-    return SendRecvZigzagFunction.apply(x, group, length, dim, reverse)
+    dim = dim % x.ndim
+    T = x.shape[dim]
+    if length <= 0:
+        raise ValueError(f"`length` must be positive, got {length}.")
+    if T % 2 != 0:
+        raise ValueError(f"Dimension {dim} size ({T}) must be even for zigzag exchange.")
+    part_len = T // 2
+    if length > part_len:
+        raise ValueError(f"Zigzag half-length ({part_len}) must be at least `length` ({length}).")
+    front_start = 0 if reverse else part_len - length
+    back_start = part_len if reverse else T - length
+    front = x.narrow(dim=dim, start=front_start, length=length)
+    back = x.narrow(dim=dim, start=back_start, length=length)
+    group_name = pack_process_group(group)
+    front_recv, back_recv = _send_recv_zigzag_fwd_op(front, back, bool(reverse), group_name)
+    return x.view_as(x), front_recv, back_recv

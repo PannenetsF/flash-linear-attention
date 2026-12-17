@@ -15,12 +15,160 @@ import torch.nn.functional as F
 from fla.ops.cp.comm import send_recv, send_recv_zigzag
 from fla.ops.utils import prepare_chunk_indices
 from fla.utils import input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::causal_conv1d_cp_fwd", mutates_args=())
+def _causal_conv1d_cp_fwd_op(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    residual: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    activation: str | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    chunk_size: int,
+) -> torch.Tensor:
+    from fla.modules.causal_conv1d.ops import _has_non_standard_layout, causal_conv1d_fwd
+
+    with custom_op_ctx(x):
+        weight, bias, residual, initial_state, cu_seqlens, chunk_indices = make_contiguous(
+            weight, bias, residual, initial_state, cu_seqlens, chunk_indices,
+        )
+        if cu_seqlens is not None and chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        layout_fallback = _has_non_standard_layout(x=x)
+        y, _ = causal_conv1d_fwd(
+            x=x,
+            weight=weight,
+            bias=bias,
+            residual=residual,
+            initial_state=initial_state,
+            output_final_state=False,
+            activation=activation,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            layout_fallback=layout_fallback,
+        )
+        return y
+
+
+@_causal_conv1d_cp_fwd_op.register_fake
+def _causal_conv1d_cp_fwd_fake(
+    x, weight, bias, residual, initial_state, activation,
+    cu_seqlens, cu_seqlens_cpu, chunk_indices, chunk_size,
+):
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
+
+
+@torch.library.custom_op("fla::causal_conv1d_cp_bwd", mutates_args=())
+def _causal_conv1d_cp_bwd_op(
+    x: torch.Tensor,
+    dy: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    residual: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    activation: str | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    from fla.modules.causal_conv1d.ops import _has_non_standard_layout, causal_conv1d_bwd
+
+    with custom_op_ctx(x):
+        weight, bias, residual, initial_state, cu_seqlens, chunk_indices = make_contiguous(
+            weight, bias, residual, initial_state, cu_seqlens, chunk_indices,
+        )
+        if cu_seqlens is not None and chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        layout_fallback = _has_non_standard_layout(x=x)
+        dx, dw, db, _dr, dh0 = causal_conv1d_bwd(
+            x=x,
+            dy=dy,
+            dht=None,
+            weight=weight,
+            bias=bias,
+            residual=residual,
+            initial_state=initial_state,
+            activation=activation,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            chunk_indices=chunk_indices,
+            layout_fallback=layout_fallback,
+        )
+        return (
+            dx,
+            dw if dw is not None else empty_dummy(x),
+            db if db is not None else empty_dummy(x),
+            dh0 if dh0 is not None else empty_dummy(x),
+        )
+
+
+@_causal_conv1d_cp_bwd_op.register_fake
+def _causal_conv1d_cp_bwd_fake(
+    x, dy, weight, bias, residual, initial_state, activation,
+    cu_seqlens, cu_seqlens_cpu, chunk_indices, chunk_size,
+):
+    return (
+        torch.empty_like(x),
+        torch.empty_like(weight) if weight is not None else empty_dummy(x),
+        torch.empty_like(bias) if bias is not None else empty_dummy(x),
+        torch.empty_like(initial_state) if initial_state is not None else empty_dummy(x),
+    )
+
+
+def _causal_conv1d_cp_setup_context(ctx, inputs, output):
+    (
+        x, weight, bias, residual, initial_state, activation,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, chunk_size,
+    ) = inputs
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(x, weight, bias, residual, initial_state, cu_seqlens, cu_seqlens_cpu, chunk_indices)
+    ctx.activation = activation
+    ctx.chunk_size = chunk_size
+    ctx.has_weight = weight is not None
+    ctx.has_bias = bias is not None
+    ctx.has_residual = residual is not None
+    ctx.has_initial_state = initial_state is not None
+
+
+def _causal_conv1d_cp_backward(ctx, dy):
+    x, weight, bias, residual, initial_state, cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
+    if dy is None:
+        dy = torch.zeros_like(x)
+    dx, dw, db, dh0 = _causal_conv1d_cp_bwd_op(
+        x, dy, weight, bias, residual, initial_state, ctx.activation,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, ctx.chunk_size,
+    )
+    return (
+        dx,
+        dw if ctx.has_weight else None,
+        db if ctx.has_bias else None,
+        dy if ctx.has_residual else None,
+        dh0 if ctx.has_initial_state else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_causal_conv1d_cp_fwd_op.register_autograd(
+    _causal_conv1d_cp_backward,
+    setup_context=_causal_conv1d_cp_setup_context,
+)
+
+
 @input_guard(no_guard_contiguous=['x'])
 def causal_conv1d_cp(
     x: torch.Tensor,
@@ -82,14 +230,9 @@ def causal_conv1d_cp(
             cp_context=cp_context,
         )
 
-    # import here to avoid circular dependency
-    from fla.modules.causal_conv1d.ops import CausalConv1dFunction
-
     chunk_size = chunk_size or 64
     cu_seqlens = cp_context.cu_seqlens
     cu_seqlens_cpu = cp_context.cu_seqlens_cpu
-    if chunk_indices is None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
 
     D, W = weight.shape
     group = cp_context.group
@@ -123,17 +266,15 @@ def causal_conv1d_cp(
             )
             initial_state = torch.cat((front_state, back_state), dim=0)
 
-    y, _ = CausalConv1dFunction.apply(
+    return _causal_conv1d_cp_fwd_op(
         x,
         weight,
         bias,
         residual,
         initial_state,
-        False,
         activation,
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_indices,
-        chunk_size,
+        int(chunk_size),
     )
-    return y

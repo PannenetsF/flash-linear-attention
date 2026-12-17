@@ -27,7 +27,6 @@ from fla.ops.kda import (
     naive_recurrent_kda,
 )
 from fla.ops.kda.backends.flash_kda import FlashKDABackend
-from fla.ops.kda.chunk import ChunkKDAFunction
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
 from fla.ops.utils.cache import FLA_CACHE_MODE
 from fla.utils import IS_AMD, IS_INTEL_ALCHEMIST, IS_NPU, IS_NVIDIA, assert_close, device
@@ -1650,10 +1649,11 @@ def test_flash_kda_dispatch(monkeypatch, route: str):
 
     def triton_forward(*args):
         calls.append('triton')
-        return args[2], None
+        return (args[2], None, None)
 
     monkeypatch.setattr(FlashKDABackend, 'chunk_kda', flash_forward)
-    monkeypatch.setattr(ChunkKDAFunction, 'apply', triton_forward)
+    import fla.ops.kda.chunk as kda_chunk_mod
+    monkeypatch.setattr(kda_chunk_mod, '_chunk_kda_fwd_op', triton_forward)
     q = torch.ones(1, 2, 1, 128, dtype=torch.bfloat16)
     beta = torch.ones(1, 2, 1, dtype=torch.bfloat16)
     with torch.set_grad_enabled(route == 'training'):

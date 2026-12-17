@@ -16,6 +16,7 @@ import triton.language as tl
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.utils import IS_AMD, IS_NPU, autotune_cache_kwargs, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -300,7 +301,109 @@ class TokenShift(torch.autograd.Function):
         return dx, None, dcache, None, None, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::token_shift_fwd", mutates_args=())
+def _token_shift_fwd_op(
+    x: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    cache: torch.Tensor | None,
+    output_cache: bool,
+    chunk_indices: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x):
+        x, cu_seqlens, cache, chunk_indices = make_contiguous(x, cu_seqlens, cache, chunk_indices)
+        y, cache_out = token_shift_fwd(
+            x=x,
+            cu_seqlens=cu_seqlens,
+            cache=cache,
+            output_cache=output_cache,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+        )
+        return y, cache_out if cache_out is not None else empty_dummy(x)
+
+
+@_token_shift_fwd_op.register_fake
+def _token_shift_fwd_fake(
+    x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu, chunk_size,
+):
+    B, _T, D = x.shape
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    y = torch.empty_like(x)
+    cache_out = x.new_empty(N, D) if output_cache else empty_dummy(x)
+    return y, cache_out
+
+
+@torch.library.custom_op("fla::token_shift_bwd", mutates_args=())
+def _token_shift_bwd_op(
+    dy: torch.Tensor,
+    dcache_out: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    output_dcache: bool,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(dy):
+        dy, dcache_out, cu_seqlens, chunk_indices = make_contiguous(dy, dcache_out, cu_seqlens, chunk_indices)
+        dx, dcache = token_shift_bwd(
+            dy=dy,
+            dcache_out=dcache_out,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            chunk_indices=chunk_indices,
+            output_dcache=output_dcache,
+            chunk_size=chunk_size,
+        )
+        return dx, dcache if dcache is not None else empty_dummy(dy)
+
+
+@_token_shift_bwd_op.register_fake
+def _token_shift_bwd_fake(
+    dy, dcache_out, cu_seqlens, cu_seqlens_cpu, chunk_indices, output_dcache, chunk_size,
+):
+    B, _T, D = dy.shape
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    dx = torch.empty_like(dy)
+    dcache = dy.new_empty(N, D) if output_dcache else empty_dummy(dy)
+    return dx, dcache
+
+
+def _token_shift_setup_context(ctx, inputs, output):
+    x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu, chunk_size = inputs
+    _y, cache_out = output
+    ctx.set_materialize_grads(False)
+    if not output_cache:
+        ctx.mark_non_differentiable(cache_out)
+    ctx.save_for_backward(cu_seqlens, cu_seqlens_cpu, chunk_indices)
+    ctx.x_shape = x.shape
+    ctx.x_dtype = x.dtype
+    ctx.x_device = x.device
+    ctx.output_cache = output_cache
+    ctx.output_dcache = cache is not None
+    ctx.chunk_size = chunk_size
+
+
+def _token_shift_backward(ctx, dy, dcache_out):
+    cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
+    if dy is None:
+        dy = torch.zeros(ctx.x_shape, dtype=ctx.x_dtype, device=ctx.x_device)
+    if not ctx.output_cache:
+        dcache_out = None
+    dx, dcache = _token_shift_bwd_op(
+        dy, dcache_out, cu_seqlens, cu_seqlens_cpu, chunk_indices, ctx.output_dcache, ctx.chunk_size,
+    )
+    return dx, None, dcache if ctx.output_dcache else None, None, None, None, None
+
+
+_token_shift_fwd_op.register_autograd(
+    _token_shift_backward,
+    setup_context=_token_shift_setup_context,
+)
+
+
 def token_shift(
     x: torch.Tensor,
     cu_seqlens: torch.LongTensor | None = None,
@@ -350,7 +453,7 @@ def token_shift(
         if x.ndim != 3 or x.shape[0] != 1:
             raise ValueError(f"Expected input shape [1, T, D] when `cu_seqlens` is provided, got {tuple(x.shape)}.")
 
-    y, cache_out = TokenShift.apply(x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu)
+    y, cache_out = _token_shift_fwd_op(x, cu_seqlens, cache, bool(output_cache), chunk_indices, cu_seqlens_cpu, 64)
     if output_cache:
         return y, cache_out
     return y

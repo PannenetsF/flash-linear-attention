@@ -11,6 +11,7 @@ from fla.ops.triadic_gdn.chunk_bwd import chunk_triadic_gdn_bwd
 from fla.ops.triadic_gdn.chunk_fwd import chunk_triadic_gdn_fwd
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 class ChunkTriadicGDNFunction(torch.autograd.Function):
@@ -89,7 +90,336 @@ class ChunkTriadicGDNFunction(torch.autograd.Function):
         )
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_triadic_gdn_fwd", mutates_args=())
+def _chunk_triadic_gdn_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k2: torch.Tensor,
+    q2: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    disable_recompute: bool,
+    chunk_size: int,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        q, k, v, k2, q2, g, beta, initial_state, cu_seqlens, chunk_indices = map(
+            make_contiguous,
+            (q, k, v, k2, q2, g, beta, initial_state, cu_seqlens, chunk_indices),
+        )
+        chunk_indices_eff = (
+            prepare_chunk_indices(cu_seqlens, chunk_size)
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
+        )
+        save_states = disable_recompute and save_for_bwd
+        g_cumsum, Ai, Aqk, h, v_new, o, final_state = chunk_triadic_gdn_fwd(
+            q=q,
+            k=k,
+            v=v,
+            k2=k2,
+            q2=q2,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices_eff,
+            chunk_size=chunk_size,
+            save_states=save_states,
+        )
+        final_state_out = final_state if final_state is not None else empty_dummy(k, torch.float32)
+        if save_for_bwd:
+            g_out = g_cumsum
+            Ai_out = Ai
+            Aqk_out = Aqk
+            h_out = h if (save_states and h is not None) else empty_dummy(k)
+            v_new_out = v_new if (save_states and v_new is not None) else empty_dummy(v)
+        else:
+            g_out = empty_dummy(g, torch.float32)
+            Ai_out = empty_dummy(k)
+            Aqk_out = empty_dummy(k)
+            h_out = empty_dummy(k)
+            v_new_out = empty_dummy(v)
+        return o, final_state_out, g_out, Ai_out, Aqk_out, h_out, v_new_out
+
+
+@_chunk_triadic_gdn_fwd_op.register_fake
+def _chunk_triadic_gdn_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k2: torch.Tensor,
+    q2: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    disable_recompute: bool,
+    chunk_size: int,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, H, K = k.shape
+    V = v.shape[-1]
+    E = k2.shape[-1]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    o = torch.empty_like(v)
+    final_state = (
+        k.new_empty(N, H, E, K, V, dtype=torch.float32)
+        if output_final_state
+        else empty_dummy(k, torch.float32)
+    )
+    if save_for_bwd:
+        g_out = torch.empty_like(g, dtype=torch.float32)
+        Ai = k.new_empty(B, T, H, chunk_size)
+        Aqk = k.new_empty(B, T, H, chunk_size)
+        if disable_recompute:
+            if cu_seqlens is None:
+                NT = (T + chunk_size - 1) // chunk_size
+            elif chunk_indices is not None:
+                NT = chunk_indices.shape[0]
+            else:
+                NT = torch.library.get_ctx().new_dynamic_size()
+            h = k.new_empty(B, NT, H, E, K, V)
+            v_new = torch.empty_like(v)
+        else:
+            h = empty_dummy(k)
+            v_new = empty_dummy(v)
+    else:
+        g_out = empty_dummy(g, torch.float32)
+        Ai = empty_dummy(k)
+        Aqk = empty_dummy(k)
+        h = empty_dummy(k)
+        v_new = empty_dummy(v)
+    return o, final_state, g_out, Ai, Aqk, h, v_new
+
+
+@torch.library.custom_op("fla::chunk_triadic_gdn_bwd", mutates_args=())
+def _chunk_triadic_gdn_bwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k2: torch.Tensor,
+    q2: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    Ai: torch.Tensor,
+    Aqk: torch.Tensor,
+    h: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    chunk_size: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, do, dht, cu_seqlens, chunk_indices = map(
+            make_contiguous,
+            (q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, do, dht, cu_seqlens, chunk_indices),
+        )
+        if cu_seqlens is not None and chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        dq, dk, dv, dk2, dq2, dg, dbeta, dh0 = chunk_triadic_gdn_bwd(
+            q=q,
+            k=k,
+            v=v,
+            k2=k2,
+            q2=q2,
+            g=g,
+            beta=beta,
+            Ai=Ai,
+            Aqk=Aqk,
+            scale=scale,
+            initial_state=initial_state,
+            do=do,
+            dht=dht,
+            h=h,
+            u=v_new,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+        )
+        dh0_out = dh0 if dh0 is not None else empty_dummy(k, torch.float32)
+        return dq.to(q), dk.to(k), dv.to(v), dk2.to(k2), dq2.to(q2), dg.to(g), dbeta.to(beta), dh0_out
+
+
+@_chunk_triadic_gdn_bwd_op.register_fake
+def _chunk_triadic_gdn_bwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k2: torch.Tensor,
+    q2: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    Ai: torch.Tensor,
+    Aqk: torch.Tensor,
+    h: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    chunk_size: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    dh0 = (
+        torch.empty_like(initial_state, dtype=torch.float32)
+        if initial_state is not None
+        else empty_dummy(k, torch.float32)
+    )
+    return (
+        torch.empty_like(q),
+        torch.empty_like(k),
+        torch.empty_like(v),
+        torch.empty_like(k2),
+        torch.empty_like(q2),
+        torch.empty_like(g),
+        torch.empty_like(beta),
+        dh0,
+    )
+
+
+def _chunk_triadic_gdn_setup_context(ctx, inputs, output):
+    (
+        q,
+        k,
+        v,
+        k2,
+        q2,
+        g_raw,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens,
+        chunk_indices,
+        disable_recompute,
+        chunk_size,
+        save_for_bwd,
+    ) = inputs
+    o, final_state, g_cumsum, Ai, Aqk, h, v_new = output
+    ctx.mark_non_differentiable(g_cumsum, Ai, Aqk, h, v_new)
+    if not output_final_state:
+        ctx.mark_non_differentiable(final_state)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        q,
+        k,
+        v,
+        k2,
+        q2,
+        g_cumsum,
+        beta,
+        Ai,
+        Aqk,
+        h if disable_recompute else None,
+        v_new if disable_recompute else None,
+        initial_state,
+        cu_seqlens,
+        chunk_indices,
+    )
+    ctx.scale = scale
+    ctx.chunk_size = chunk_size
+    ctx.has_initial_state = initial_state is not None
+    ctx.g_raw_dtype = g_raw.dtype
+
+
+def _chunk_triadic_gdn_backward(ctx, do, dht, *_unused):
+    q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, cu_seqlens, chunk_indices = ctx.saved_tensors
+    dq, dk, dv, dk2, dq2, dg, dbeta, dh0 = _chunk_triadic_gdn_bwd_op(
+        q,
+        k,
+        v,
+        k2,
+        q2,
+        g,
+        beta,
+        Ai,
+        Aqk,
+        h,
+        v_new,
+        initial_state,
+        do,
+        dht,
+        cu_seqlens,
+        chunk_indices,
+        ctx.scale,
+        ctx.chunk_size,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        dk2,
+        dq2,
+        dg.to(ctx.g_raw_dtype),
+        dbeta,
+        None,
+        dh0 if ctx.has_initial_state else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_chunk_triadic_gdn_fwd_op.register_autograd(
+    _chunk_triadic_gdn_backward,
+    setup_context=_chunk_triadic_gdn_setup_context,
+)
+
+
 def chunk_triadic_gdn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -180,6 +510,21 @@ def chunk_triadic_gdn(
             )
     if scale is None:
         scale = K ** -0.5
-    return ChunkTriadicGDNFunction.apply(
-        q, k, v, k2, q2, g, beta, scale, initial_state, output_final_state, cu_seqlens, chunk_indices, disable_recompute,
+    o, final_state, *_ = _chunk_triadic_gdn_fwd_op(
+        q,
+        k,
+        v,
+        k2,
+        q2,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens,
+        chunk_indices,
+        disable_recompute,
+        64,
+        needs_backward(q, k, v, k2, q2, g, beta, initial_state),
     )
+    return o, (final_state if output_final_state else None)

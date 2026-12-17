@@ -10,7 +10,6 @@ import torch
 from fla.ops.simple_gla import fused_chunk_simple_gla
 
 
-@torch.compiler.disable
 def fused_chunk_retention(
     q: torch.Tensor,
     k: torch.Tensor,

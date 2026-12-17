@@ -11,6 +11,7 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp, logaddexp, tanh
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 StateTuple = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
@@ -379,7 +380,219 @@ class FusedRecurrentSLSTMFunction(torch.autograd.Function):
         return dgs.to(dy.dtype), d_recurrent_weight.to(recurrent_weight), dh0, dc0, dn0, None, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::fused_recurrent_slstm_fwd", mutates_args=())
+def _fused_recurrent_slstm_fwd_op(
+    x: torch.Tensor,
+    recurrent_weight: torch.Tensor,
+    h0: torch.Tensor | None,
+    c0: torch.Tensor | None,
+    n0: torch.Tensor | None,
+    m0: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(x):
+        x, recurrent_weight, h0, c0, n0, m0, cu_seqlens = map(
+            make_contiguous,
+            (x, recurrent_weight, h0, c0, n0, m0, cu_seqlens),
+        )
+        initial_state = (h0, c0, n0, m0) if h0 is not None else None
+        y, gs, cs, ns, ms, final_state = fused_recurrent_slstm_fwd(
+            x=x,
+            recurrent_weight=recurrent_weight,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+        )
+        if final_state is not None:
+            ht, ct, nt, mt = final_state
+        else:
+            ht = empty_dummy(x, torch.float32)
+            ct = empty_dummy(x, torch.float32)
+            nt = empty_dummy(x, torch.float32)
+            mt = empty_dummy(x, torch.float32)
+        if not save_for_bwd:
+            gs = empty_dummy(x, torch.float32)
+            cs = empty_dummy(x, torch.float32)
+            ns = empty_dummy(x, torch.float32)
+            ms = empty_dummy(x, torch.float32)
+        return y, ht, ct, nt, mt, gs, cs, ns, ms
+
+
+@_fused_recurrent_slstm_fwd_op.register_fake
+def _fused_recurrent_slstm_fwd_fake(
+    x: torch.Tensor,
+    recurrent_weight: torch.Tensor,
+    h0: torch.Tensor | None,
+    c0: torch.Tensor | None,
+    n0: torch.Tensor | None,
+    m0: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, _, H, D = x.shape
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    y = x.new_empty(B, T, H, D)
+    if output_final_state:
+        ht = x.new_empty(N, H, D, dtype=torch.float32)
+        ct = x.new_empty(N, H, D, dtype=torch.float32)
+        nt = x.new_empty(N, H, D, dtype=torch.float32)
+        mt = x.new_empty(N, H, D, dtype=torch.float32)
+    else:
+        ht = empty_dummy(x, torch.float32)
+        ct = empty_dummy(x, torch.float32)
+        nt = empty_dummy(x, torch.float32)
+        mt = empty_dummy(x, torch.float32)
+    if save_for_bwd:
+        gs = x.new_empty(B, T, 4, H, D, dtype=torch.float32)
+        cs = x.new_empty(B, T, H, D, dtype=torch.float32)
+        ns = x.new_empty(B, T, H, D, dtype=torch.float32)
+        ms = x.new_empty(B, T, H, D, dtype=torch.float32)
+    else:
+        gs = empty_dummy(x, torch.float32)
+        cs = empty_dummy(x, torch.float32)
+        ns = empty_dummy(x, torch.float32)
+        ms = empty_dummy(x, torch.float32)
+    return y, ht, ct, nt, mt, gs, cs, ns, ms
+
+
+@torch.library.custom_op("fla::fused_recurrent_slstm_bwd", mutates_args=())
+def _fused_recurrent_slstm_bwd_op(
+    recurrent_weight: torch.Tensor,
+    h0: torch.Tensor | None,
+    c0: torch.Tensor | None,
+    n0: torch.Tensor | None,
+    m0: torch.Tensor | None,
+    gs: torch.Tensor,
+    cs: torch.Tensor,
+    ns: torch.Tensor,
+    ms: torch.Tensor,
+    dy: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(dy):
+        recurrent_weight, h0, c0, n0, m0, gs, cs, ns, ms, dy, cu_seqlens = map(
+            make_contiguous,
+            (recurrent_weight, h0, c0, n0, m0, gs, cs, ns, ms, dy, cu_seqlens),
+        )
+        initial_state = (h0, c0, n0, m0) if h0 is not None else None
+        dgs, d_recurrent_weight, dh0, dc0, dn0 = fused_recurrent_slstm_bwd(
+            recurrent_weight=recurrent_weight,
+            initial_state=initial_state,
+            gs=gs,
+            cs=cs,
+            ns=ns,
+            ms=ms,
+            dy=dy,
+            cu_seqlens=cu_seqlens,
+        )
+        if initial_state is not None:
+            dh0_out = dh0.to(h0)
+            dc0_out = dc0.to(c0)
+            dn0_out = dn0.to(n0)
+        else:
+            dh0_out = empty_dummy(dy, torch.float32)
+            dc0_out = empty_dummy(dy, torch.float32)
+            dn0_out = empty_dummy(dy, torch.float32)
+        return dgs.to(dy.dtype), d_recurrent_weight.to(recurrent_weight), dh0_out, dc0_out, dn0_out
+
+
+@_fused_recurrent_slstm_bwd_op.register_fake
+def _fused_recurrent_slstm_bwd_fake(
+    recurrent_weight: torch.Tensor,
+    h0: torch.Tensor | None,
+    c0: torch.Tensor | None,
+    n0: torch.Tensor | None,
+    m0: torch.Tensor | None,
+    gs: torch.Tensor,
+    cs: torch.Tensor,
+    ns: torch.Tensor,
+    ms: torch.Tensor,
+    dy: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if h0 is not None:
+        dh0 = torch.empty_like(h0)
+        dc0 = torch.empty_like(c0)
+        dn0 = torch.empty_like(n0)
+    else:
+        dh0 = empty_dummy(dy, torch.float32)
+        dc0 = empty_dummy(dy, torch.float32)
+        dn0 = empty_dummy(dy, torch.float32)
+    return (
+        torch.empty_like(gs, dtype=dy.dtype),
+        torch.empty_like(recurrent_weight),
+        dh0,
+        dc0,
+        dn0,
+    )
+
+
+def _fused_recurrent_slstm_setup_context(ctx, inputs, output):
+    x, recurrent_weight, h0, c0, n0, m0, output_final_state, cu_seqlens, save_for_bwd = inputs
+    y, ht, ct, nt, mt, gs, cs, ns, ms = output
+    ctx.mark_non_differentiable(ht, ct, nt, mt, gs, cs, ns, ms)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(recurrent_weight, h0, c0, n0, m0, gs, cs, ns, ms, cu_seqlens)
+    ctx.has_initial_state = h0 is not None
+
+
+def _fused_recurrent_slstm_backward(ctx, dy, *_unused):
+    recurrent_weight, h0, c0, n0, m0, gs, cs, ns, ms, cu_seqlens = ctx.saved_tensors
+    dx, d_recurrent_weight, dh0, dc0, dn0 = _fused_recurrent_slstm_bwd_op(
+        recurrent_weight,
+        h0,
+        c0,
+        n0,
+        m0,
+        gs,
+        cs,
+        ns,
+        ms,
+        dy,
+        cu_seqlens,
+    )
+    return (
+        dx,
+        d_recurrent_weight,
+        dh0 if ctx.has_initial_state else None,
+        dc0 if ctx.has_initial_state else None,
+        dn0 if ctx.has_initial_state else None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_fused_recurrent_slstm_fwd_op.register_autograd(
+    _fused_recurrent_slstm_backward,
+    setup_context=_fused_recurrent_slstm_setup_context,
+)
+
+
 def fused_recurrent_slstm(
     x: torch.Tensor,
     recurrent_weight: torch.Tensor,
@@ -479,7 +692,7 @@ def fused_recurrent_slstm(
     else:
         h0 = c0 = n0 = m0 = None
 
-    return FusedRecurrentSLSTMFunction.apply(
+    y, ht, ct, nt, mt, *_ = _fused_recurrent_slstm_fwd_op(
         x,
         recurrent_weight,
         h0,
@@ -488,4 +701,7 @@ def fused_recurrent_slstm(
         m0,
         output_final_state,
         cu_seqlens,
+        needs_backward(x, recurrent_weight, h0, c0, n0),
     )
+    final_state = (ht, ct, nt, mt) if output_final_state else None
+    return y, final_state

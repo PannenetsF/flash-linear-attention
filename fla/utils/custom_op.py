@@ -1,0 +1,194 @@
+# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+# For a list of all contributors, visit:
+#   https://github.com/fla-org/flash-linear-attention/graphs/contributors
+
+"""Helpers for registering `torch.library.custom_op` wrappers under the `fla` namespace."""
+
+from __future__ import annotations
+
+import contextlib
+import weakref
+from collections.abc import Sequence
+from typing import Any
+
+import torch
+
+from fla.utils.hardware import custom_device_ctx
+
+# Fallback registry for non-c10d mock ProcessGroup objects used in unit tests.
+_MOCK_PG_REGISTRY: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
+
+
+def pack_process_group(group: Any) -> str | None:
+    """Serialize a `torch.distributed.ProcessGroup` into a schema-legal `str | None`."""
+    if group is None:
+        return None
+    name = getattr(group, 'group_name', None)
+    if name is not None:
+        return name
+    key = f"__fla_mock_pg_{id(group)}"
+    _MOCK_PG_REGISTRY[key] = group
+    return key
+
+
+def unpack_process_group(group_name: str | None) -> Any:
+    """Resolve a serialized process group name back into a `ProcessGroup`."""
+    if group_name is None:
+        return None
+    mock = _MOCK_PG_REGISTRY.get(group_name)
+    if mock is not None:
+        return mock
+    import torch.distributed.distributed_c10d as c10d
+
+    return c10d._resolve_process_group(group_name)
+
+
+def _opt_int(val: int | bool | None) -> int:
+    return -1 if val is None else int(val)
+
+
+def _unopt_int(val: int) -> int | None:
+    return None if val == -1 else val
+
+
+def _unopt_bool(val: int) -> bool | None:
+    return None if val == -1 else bool(val)
+
+
+def pack_cp_context(
+    cp_context: Any,
+) -> tuple[str | None, list[int] | None, torch.Tensor | None, torch.Tensor | None]:
+    """Serialize a `FLACPContext` into schema-legal custom_op arguments.
+
+    `cu_seqlens` and `cu_seqlens_cpu` are already passed as explicit tensor arguments
+    to each op, so only the process group name, scalar metadata, and optional CUDA-graph
+    device rank counters need to be carried here.
+    """
+    if cp_context is None:
+        return None, None, None, None
+    group_name = pack_process_group(cp_context.group)
+    pre_part = cp_context.pre_num_ranks_by_part
+    post_part = cp_context.post_num_ranks_by_part
+    first_part = cp_context.is_first_by_part
+    last_part = cp_context.is_last_by_part
+    conv_part = cp_context.pre_num_conv_tokens_by_part
+    meta = [
+        1 if cp_context.layout == 'zigzag' else 0,
+        _opt_int(cp_context.is_first_rank),
+        _opt_int(cp_context.is_last_rank),
+        _opt_int(cp_context.pre_num_ranks),
+        _opt_int(cp_context.post_num_ranks),
+        _opt_int(cp_context.conv1d_kernel_size),
+        _opt_int(cp_context.pre_num_conv_tokens),
+        _opt_int(cp_context.part_len),
+        _opt_int(cp_context.front_num_seqs),
+        _opt_int(pre_part[0]) if pre_part is not None else -1,
+        _opt_int(pre_part[1]) if pre_part is not None else -1,
+        _opt_int(post_part[0]) if post_part is not None else -1,
+        _opt_int(post_part[1]) if post_part is not None else -1,
+        _opt_int(first_part[0]) if first_part is not None else -1,
+        _opt_int(first_part[1]) if first_part is not None else -1,
+        _opt_int(last_part[0]) if last_part is not None else -1,
+        _opt_int(last_part[1]) if last_part is not None else -1,
+        _opt_int(conv_part[0]) if conv_part is not None else -1,
+        _opt_int(conv_part[1]) if conv_part is not None else -1,
+    ]
+    return group_name, meta, cp_context.pre_num_ranks_dev, cp_context.post_num_ranks_dev
+
+
+def unpack_cp_context(
+    group_name: str | None,
+    meta: Sequence[int] | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    pre_num_ranks_dev: torch.Tensor | None,
+    post_num_ranks_dev: torch.Tensor | None,
+) -> Any:
+    """Reconstruct a `FLACPContext` inside a custom_op from packed arguments."""
+    if meta is None:
+        return None
+    from fla.ops.cp.context import FLACPContext
+
+    return FLACPContext(
+        group=unpack_process_group(group_name),
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        layout='zigzag' if meta[0] == 1 else 'contiguous',
+        is_first_rank=_unopt_bool(meta[1]),
+        is_last_rank=_unopt_bool(meta[2]),
+        pre_num_ranks=_unopt_int(meta[3]),
+        post_num_ranks=_unopt_int(meta[4]),
+        conv1d_kernel_size=_unopt_int(meta[5]),
+        pre_num_conv_tokens=_unopt_int(meta[6]),
+        part_len=_unopt_int(meta[7]),
+        front_num_seqs=_unopt_int(meta[8]),
+        pre_num_ranks_by_part=(meta[9], meta[10]) if meta[9] != -1 else None,
+        post_num_ranks_by_part=(meta[11], meta[12]) if meta[11] != -1 else None,
+        is_first_by_part=(bool(meta[13]), bool(meta[14])) if meta[13] != -1 else None,
+        is_last_by_part=(bool(meta[15]), bool(meta[16])) if meta[15] != -1 else None,
+        pre_num_conv_tokens_by_part=(meta[17], meta[18]) if meta[17] != -1 else None,
+        pre_num_ranks_dev=pre_num_ranks_dev,
+        post_num_ranks_dev=post_num_ranks_dev,
+    )
+
+
+def cp_h0_batch_size(group_name: str | None, meta: Sequence[int] | None) -> int:
+    """Return the static batch dimension of compressed CP boundary states (`compress_h0`).
+
+    When CP communication is active (`group_name` and `meta` are non-None), `compress_h0`
+    keeps 2 states for zigzag layout (one per part) and 1 state for contiguous layout.
+    Returns 0 when CP communication is inactive (no `cp_h0` tensor produced).
+    """
+    if group_name is None or meta is None:
+        return 0
+    return 2 if meta[0] == 1 else 1
+
+
+def custom_op_ctx(ref: torch.Tensor) -> contextlib.AbstractContextManager:
+    """Enter the input tensor's device context with autocast disabled.
+
+    Mirrors the runtime behavior of `@input_guard` + `@autocast_custom_fwd` /
+    `@autocast_custom_bwd` inside `torch.library.custom_op` implementations.
+    """
+    stack = contextlib.ExitStack()
+    stack.enter_context(custom_device_ctx(ref.device.index))
+    device_type = ref.device.type
+    if device_type != 'meta':
+        stack.enter_context(torch.amp.autocast(device_type=device_type, enabled=False))
+    return stack
+
+
+def make_contiguous(*xs: torch.Tensor | None) -> Any:
+    """Return contiguous tensor(s) when non-None, else `None`."""
+    if len(xs) == 1:
+        x = xs[0]
+        return x.contiguous() if x is not None else None
+    return tuple(x.contiguous() if x is not None else None for x in xs)
+
+
+def empty_dummy(ref: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+    """Return a freshly allocated 0-element non-aliasing placeholder tensor."""
+    return ref.new_empty((0,), dtype=dtype if dtype is not None else ref.dtype)
+
+
+def needs_backward(*tensors: torch.Tensor | None) -> bool:
+    """Whether autograd may later run a backward pass for any of the given tensors."""
+    if not torch.is_grad_enabled():
+        return False
+    return any(isinstance(t, torch.Tensor) and t.requires_grad for t in tensors)
+
+
+__all__ = [
+    'cp_h0_batch_size',
+    'custom_op_ctx',
+    'empty_dummy',
+    'make_contiguous',
+    'needs_backward',
+    'pack_cp_context',
+    'pack_process_group',
+    'unpack_cp_context',
+    'unpack_process_group',
+]

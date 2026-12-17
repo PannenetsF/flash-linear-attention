@@ -12,6 +12,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.utils.op import exp, logaddexp, unflatten_program_id
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 
 @triton.heuristics({
@@ -278,6 +279,110 @@ class FusedAdditiveGateFunction(torch.autograd.Function):
         return dx, dinitial_state, None, None, None
 
 
+@torch.library.custom_op("fla::fused_additive_gate_fwd", mutates_args=())
+def _fused_additive_gate_fwd_op(
+    x: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    output_dtype: torch.dtype | None,
+    gate_dtype: torch.dtype | None,
+    save_z: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x):
+        x, initial_state, cu_seqlens = make_contiguous(x, initial_state, cu_seqlens)
+        k, g, final_state, z = fused_additive_gate_fwd(
+            x=x,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            save_z=save_z,
+            output_dtype=output_dtype,
+            gate_dtype=gate_dtype,
+        )
+        z_out = z if z is not None else empty_dummy(x, torch.float32)
+        return k, g, final_state, z_out
+
+
+@_fused_additive_gate_fwd_op.register_fake
+def _fused_additive_gate_fwd_fake(
+    x: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    output_dtype: torch.dtype | None,
+    gate_dtype: torch.dtype | None,
+    save_z: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    N = x.shape[0] if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    k = torch.empty_like(x, dtype=output_dtype or x.dtype)
+    g = torch.empty_like(x, dtype=gate_dtype or x.dtype)
+    final_state = x.new_empty((N, 1, *x.shape[2:]), dtype=torch.float32)
+    z = torch.empty_like(x, dtype=torch.float32) if save_z else empty_dummy(x, torch.float32)
+    return k, g, final_state, z
+
+
+@torch.library.custom_op("fla::fused_additive_gate_bwd", mutates_args=())
+def _fused_additive_gate_bwd_op(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    dk: torch.Tensor | None,
+    dg: torch.Tensor | None,
+    dfinal_state: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x):
+        x, z, initial_state, cu_seqlens, dk, dg, dfinal_state = make_contiguous(
+            x, z, initial_state, cu_seqlens, dk, dg, dfinal_state,
+        )
+        dx, dinitial_state = fused_additive_gate_bwd(
+            x=x,
+            z=z,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            dk=dk,
+            dg=dg,
+            dfinal_state=dfinal_state,
+        )
+        dinit_out = dinitial_state if dinitial_state is not None else empty_dummy(x, torch.float32)
+        return dx, dinit_out
+
+
+@_fused_additive_gate_bwd_op.register_fake
+def _fused_additive_gate_bwd_fake(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    dk: torch.Tensor | None,
+    dg: torch.Tensor | None,
+    dfinal_state: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dinit = torch.empty_like(initial_state) if initial_state is not None else empty_dummy(x, torch.float32)
+    return torch.empty_like(x), dinit
+
+
+def _fused_additive_gate_setup_context(ctx, inputs, output):
+    x, initial_state, cu_seqlens, output_dtype, gate_dtype, save_z = inputs
+    k, g, final_state, z = output
+    ctx.mark_non_differentiable(z)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(x, z, initial_state, cu_seqlens)
+    ctx.has_initial_state = initial_state is not None
+
+
+def _fused_additive_gate_backward(ctx, dk, dg, dfinal_state, _dz):
+    x, z, initial_state, cu_seqlens = ctx.saved_tensors
+    dx, dinitial_state = _fused_additive_gate_bwd_op(
+        x, z, initial_state, cu_seqlens, dk, dg, dfinal_state,
+    )
+    return dx, (dinitial_state if ctx.has_initial_state else None), None, None, None, None
+
+
+_fused_additive_gate_fwd_op.register_autograd(
+    _fused_additive_gate_backward,
+    setup_context=_fused_additive_gate_setup_context,
+)
+
+
 @dispatch
 def fused_additive_gate(
     x: torch.Tensor,
@@ -316,4 +421,12 @@ def fused_additive_gate(
         expected_shape = (N, 1, *x.shape[2:])
         if initial_state.shape != expected_shape:
             raise ValueError(f"initial_state must have shape {expected_shape}, got {tuple(initial_state.shape)}.")
-    return FusedAdditiveGateFunction.apply(x, initial_state, cu_seqlens, output_dtype, gate_dtype)
+    k, g, final_state, _ = _fused_additive_gate_fwd_op(
+        x,
+        initial_state,
+        cu_seqlens,
+        output_dtype,
+        gate_dtype,
+        needs_backward(x, initial_state),
+    )
+    return k, g, final_state

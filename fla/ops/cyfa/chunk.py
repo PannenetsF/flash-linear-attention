@@ -34,6 +34,7 @@ from fla.utils import (
     get_multiprocessor_count,
     input_guard,
 )
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 from .qk_norm import qk_rmsnorm_fwd
 from .utils import (
@@ -1695,7 +1696,502 @@ class ChunkCyFAFunction(torch.autograd.Function):
         )
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_cyfa_fwd", mutates_args=())
+def _chunk_cyfa_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    delta: torch.Tensor,
+    beta: torch.Tensor,
+    readout_table: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    q_norm_eps: float,
+    k_norm_eps: float,
+    scale: float,
+    initial_k: torch.Tensor | None,
+    initial_v: torch.Tensor | None,
+    initial_lambda: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    checkpoint_level: int,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        (
+            q_input, k_input, v, g, delta, beta, readout_table,
+            q_norm_weight, k_norm_weight, initial_k, initial_v, initial_lambda, cu_seqlens,
+        ) = make_contiguous(
+            q, k, v, g, delta, beta, readout_table,
+            q_norm_weight, k_norm_weight, initial_k, initial_v, initial_lambda, cu_seqlens,
+        )
+        if cu_seqlens is not None and int(cu_seqlens[-1].item()) != q_input.shape[1]:
+            raise ValueError("Packed sequence length does not match `cu_seqlens`.")
+        chunk_size = _CHUNK_SIZE
+        q_norm, k_norm, q_rstd, k_rstd = qk_rmsnorm_fwd(
+            q_input,
+            k_input,
+            q_norm_weight,
+            k_norm_weight,
+            q_norm_eps,
+            k_norm_eps,
+            store_q=False,
+            store_rstd=True,
+        )
+
+        if cu_seqlens is not None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        else:
+            chunk_indices = None
+
+        g_cs = chunk_local_cumsum(
+            g.float(),
+            chunk_size=chunk_size,
+            scale=RCP_LN2,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=torch.float32,
+        )
+        n_seqs = q_norm.shape[0] if cu_seqlens is None else int(cu_seqlens.numel() - 1)
+        lambda_total = (
+            torch.empty(n_seqs, q_norm.shape[2], device=q_norm.device, dtype=torch.float32)
+            if output_final_state else None
+        )
+        lambdas = cyfa_clock_cumsum(delta, cu_seqlens=cu_seqlens, clock_total=lambda_total)
+        if initial_lambda is not None:
+            lambdas = add_segment_initial(lambdas, initial_lambda, cu_seqlens=cu_seqlens)
+        write = _point_write(
+            lambdas,
+            beta.float(),
+            readout_table.shape[-1],
+            dtype=q_norm.dtype,
+        )
+        save_raw = bool(save_for_bwd and checkpoint_level == 0)
+        weights, raw_logits, hkt = _scalar_decay_fused_readout_fwd(
+            q=q_norm,
+            q_norm_weight=q_norm_weight,
+            q_rstd=q_rstd,
+            k=k_norm,
+            write=write,
+            g_cumsum=g_cs,
+            lambdas=lambdas,
+            readout_table=readout_table,
+            initial_state=initial_k,
+            output_final_state=output_final_state,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            save_o_prime=save_raw,
+        )
+        out, hvt = _scalar_decay_fwd(
+            q=weights.contiguous(),
+            k=write,
+            v=v,
+            g_cumsum=g_cs,
+            initial_state=initial_v,
+            output_final_state=output_final_state,
+            scale=1.0,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
+        if output_final_state:
+            flt = lambda_total if initial_lambda is None else lambda_total + initial_lambda
+        else:
+            flt = None
+        return (
+            out.to(dtype=q_input.dtype),
+            hkt if hkt is not None else empty_dummy(q_input, dtype=torch.float32),
+            hvt if hvt is not None else empty_dummy(q_input, dtype=torch.float32),
+            flt if flt is not None else empty_dummy(q_input, dtype=torch.float32),
+            g_cs if save_for_bwd else empty_dummy(q_input, dtype=torch.float32),
+            lambdas if save_for_bwd else empty_dummy(q_input, dtype=torch.float32),
+            raw_logits if (raw_logits is not None and save_raw) else empty_dummy(q_input),
+            weights if save_for_bwd else empty_dummy(q_input),
+            q_rstd if save_for_bwd else empty_dummy(q_input, dtype=torch.float32),
+            k_rstd if save_for_bwd else empty_dummy(q_input, dtype=torch.float32),
+        )
+
+
+@_chunk_cyfa_fwd_op.register_fake
+def _chunk_cyfa_fwd_fake(
+    q, k, v, g, delta, beta, readout_table,
+    q_norm_weight, k_norm_weight, q_norm_eps, k_norm_eps, scale,
+    initial_k, initial_v, initial_lambda, output_final_state,
+    cu_seqlens, cu_seqlens_cpu, checkpoint_level, save_for_bwd,
+):
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    M = readout_table.shape[-1]
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    out = v.new_empty(v.shape, dtype=q.dtype)
+    if output_final_state:
+        hkt = q.new_empty(N, H, K, M, dtype=torch.float32)
+        hvt = q.new_empty(N, H, M, V, dtype=torch.float32)
+        flt = q.new_empty(N, H, dtype=torch.float32)
+    else:
+        hkt = empty_dummy(q, dtype=torch.float32)
+        hvt = empty_dummy(q, dtype=torch.float32)
+        flt = empty_dummy(q, dtype=torch.float32)
+    if save_for_bwd:
+        g_cs = g.new_empty(g.shape, dtype=torch.float32)
+        lambdas = delta.new_empty(delta.shape, dtype=torch.float32)
+        raw_logits = q.new_empty(B, T, H, M, dtype=q.dtype) if checkpoint_level == 0 else empty_dummy(q)
+        weights = q.new_empty(B, T, H, M, dtype=q.dtype)
+        n_rows = q.numel() // K
+        q_rstd = q.new_empty(n_rows, dtype=torch.float32)
+        k_rstd = k.new_empty(n_rows, dtype=torch.float32)
+    else:
+        g_cs = empty_dummy(q, dtype=torch.float32)
+        lambdas = empty_dummy(q, dtype=torch.float32)
+        raw_logits = empty_dummy(q)
+        weights = empty_dummy(q)
+        q_rstd = empty_dummy(q, dtype=torch.float32)
+        k_rstd = empty_dummy(q, dtype=torch.float32)
+    return out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd
+
+
+@torch.library.custom_op("fla::chunk_cyfa_bwd", mutates_args=())
+def _chunk_cyfa_bwd_op(
+    q_saved: torch.Tensor,
+    k_saved: torch.Tensor,
+    v: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    delta: torch.Tensor,
+    beta: torch.Tensor,
+    g: torch.Tensor,
+    lambdas: torch.Tensor,
+    readout_table: torch.Tensor,
+    raw_logits: torch.Tensor | None,
+    weights: torch.Tensor,
+    initial_k: torch.Tensor | None,
+    initial_v: torch.Tensor | None,
+    initial_lambda: torch.Tensor | None,
+    q_rstd: torch.Tensor,
+    k_rstd: torch.Tensor,
+    do: torch.Tensor,
+    dhkt: torch.Tensor | None,
+    dhvt: torch.Tensor | None,
+    dlt: torch.Tensor | None,
+    q_norm_eps: float,
+    k_norm_eps: float,
+    scale: float,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    needs_readout_grad: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q_saved):
+        (
+            q_saved, k_saved, v, q_norm_weight, k_norm_weight, delta, beta, g,
+            lambdas, readout_table, raw_logits, weights,
+            initial_k, initial_v, initial_lambda, q_rstd, k_rstd,
+            do, dhkt, dhvt, dlt, cu_seqlens,
+        ) = make_contiguous(
+            q_saved, k_saved, v, q_norm_weight, k_norm_weight, delta, beta, g,
+            lambdas, readout_table, raw_logits, weights,
+            initial_k, initial_v, initial_lambda, q_rstd, k_rstd,
+            do, dhkt, dhvt, dlt, cu_seqlens,
+        )
+        chunk_size = _CHUNK_SIZE
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None else None
+        )
+        q, k, _, _ = qk_rmsnorm_fwd(
+            q_saved,
+            k_saved,
+            q_norm_weight,
+            k_norm_weight,
+            q_norm_eps,
+            k_norm_eps,
+            store_rstd=False,
+        )
+
+        write = _point_write(
+            lambdas,
+            beta.float(),
+            readout_table.shape[-1],
+            dtype=q.dtype,
+        )
+        weights_q = weights.contiguous()
+        dweights, dwrite_v, dv, dg_force_v, dhv0 = _scalar_decay_bwd(
+            q=weights_q,
+            k=write,
+            v=v,
+            g_cumsum=g,
+            initial_state=initial_v,
+            do=do,
+            dht=dhvt,
+            scale=1.0,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            fuse_dv_single_k=USE_FUSED_DQK_DV,
+        )
+
+        if raw_logits is None:
+            _, raw_logits, _ = _scalar_decay_fused_readout_fwd(
+                q=q_saved,
+                q_norm_weight=q_norm_weight,
+                q_rstd=q_rstd,
+                k=k,
+                write=write,
+                g_cumsum=g,
+                lambdas=lambdas,
+                readout_table=readout_table,
+                initial_state=initial_k,
+                output_final_state=False,
+                scale=scale,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                chunk_indices=chunk_indices,
+                save_o_prime=True,
+            )
+
+        probs, dlogits, draw_logits, dlambda_readout = _readout_backward(
+            lambdas,
+            dweights,
+            raw_logits,
+            readout_table,
+        )
+        if needs_readout_grad:
+            dreadout_table = _readout_table_grad_dual(
+                lambdas,
+                probs,
+                dweights,
+                dlogits,
+                raw_logits,
+                readout_table,
+            ).to(readout_table)
+        else:
+            dreadout_table = empty_dummy(readout_table)
+
+        draw_q = draw_logits.contiguous()
+        dq, dk, dwrite_k, dg_force_k, dhk0 = _scalar_decay_bwd(
+            q=q,
+            k=k,
+            v=write,
+            g_cumsum=g,
+            initial_state=initial_k,
+            do=draw_q,
+            dht=dhkt,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            fuse_dv_single_k=False,
+        )
+
+        dlambda_write, dbeta = _point_write_backward(
+            dwrite_k,
+            dwrite_v,
+            lambdas,
+            beta.float(),
+        )
+        phase_force = dlambda_write.add_(dlambda_readout)
+        if dlt is not None:
+            dlt = dlt.float()
+            if cu_seqlens is None:
+                phase_force[:, -1, :].add_(dlt)
+            else:
+                end_indices = cu_seqlens[1:].to(device=phase_force.device, dtype=torch.long) - 1
+                nonempty = (cu_seqlens[1:] > cu_seqlens[:-1])[:, None]
+                if phase_force.shape[1] > 0:
+                    phase_force[0].index_add_(
+                        0,
+                        end_indices.clamp(0, phase_force.shape[1] - 1),
+                        dlt.masked_fill(~nonempty, 0),
+                    )
+        ddelta = chunk_global_cumsum(
+            phase_force,
+            reverse=True,
+            cu_seqlens=cu_seqlens,
+            output_dtype=torch.float32,
+        )
+        if initial_lambda is None:
+            dlambda0 = None
+        elif cu_seqlens is None:
+            dlambda0 = ddelta[:, 0].contiguous()
+        else:
+            starts = cu_seqlens[:-1].to(dtype=torch.long).clamp(max=phase_force.shape[1] - 1)
+            nonempty = cu_seqlens[1:] > cu_seqlens[:-1]
+            dlambda0 = ddelta[0].index_select(0, starts).masked_fill(~nonempty[:, None], 0)
+        if dlt is not None and cu_seqlens is not None and initial_lambda is not None:
+            empty = (cu_seqlens[1:] == cu_seqlens[:-1])[:, None]
+            dlambda0 += dlt.masked_fill(~empty, 0)
+        dg_force = dg_force_v.add_(dg_force_k)
+        dg = chunk_local_cumsum(
+            dg_force,
+            chunk_size=chunk_size,
+            reverse=True,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=torch.float32,
+        )
+        dq, dk, dq_norm_weight, dk_norm_weight = _qk_rmsnorm_bwd(
+            dq,
+            dk,
+            q_saved,
+            k_saved,
+            q_norm_weight,
+            k_norm_weight,
+            q_rstd,
+            k_rstd,
+        )
+        return (
+            dq.to(q_saved),
+            dk.to(k_saved),
+            dv.to(v),
+            dg,
+            ddelta.to(delta),
+            dbeta.to(beta),
+            dreadout_table,
+            dq_norm_weight,
+            dk_norm_weight,
+            dhk0 if dhk0 is not None else empty_dummy(q_saved, dtype=torch.float32),
+            dhv0 if dhv0 is not None else empty_dummy(q_saved, dtype=torch.float32),
+            dlambda0 if dlambda0 is not None else empty_dummy(q_saved, dtype=torch.float32),
+        )
+
+
+@_chunk_cyfa_bwd_op.register_fake
+def _chunk_cyfa_bwd_fake(
+    q_saved, k_saved, v, q_norm_weight, k_norm_weight, delta, beta, g,
+    lambdas, readout_table, raw_logits, weights,
+    initial_k, initial_v, initial_lambda, q_rstd, k_rstd,
+    do, dhkt, dhvt, dlt, q_norm_eps, k_norm_eps, scale,
+    cu_seqlens, cu_seqlens_cpu, needs_readout_grad,
+):
+    return (
+        torch.empty_like(q_saved),
+        torch.empty_like(k_saved),
+        torch.empty_like(v),
+        torch.empty_like(g, dtype=torch.float32),
+        torch.empty_like(delta),
+        torch.empty_like(beta),
+        torch.empty_like(readout_table) if needs_readout_grad else empty_dummy(readout_table),
+        torch.empty_like(q_norm_weight),
+        torch.empty_like(k_norm_weight),
+        torch.empty_like(initial_k, dtype=torch.float32) if initial_k is not None else empty_dummy(q_saved, dtype=torch.float32),
+        torch.empty_like(initial_v, dtype=torch.float32) if initial_v is not None else empty_dummy(q_saved, dtype=torch.float32),
+        torch.empty_like(initial_lambda, dtype=torch.float32) if initial_lambda is not None else empty_dummy(q_saved, dtype=torch.float32),
+    )
+
+
+def _chunk_cyfa_setup_context(ctx, inputs, output):
+    (
+        q, k, v, g, delta, beta, readout_table,
+        q_norm_weight, k_norm_weight, q_norm_eps, k_norm_eps, scale,
+        initial_k, initial_v, initial_lambda, output_final_state,
+        cu_seqlens, cu_seqlens_cpu, checkpoint_level, save_for_bwd,
+    ) = inputs
+    out, hkt, hvt, flt, g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd = output
+    ctx.set_materialize_grads(False)
+    non_diff = [g_cs, lambdas, raw_logits, weights, q_rstd, k_rstd]
+    if not output_final_state:
+        non_diff.extend([hkt, hvt, flt])
+    ctx.mark_non_differentiable(*non_diff)
+    has_raw_logits = bool(save_for_bwd and checkpoint_level == 0)
+    ctx.save_for_backward(
+        q, k, v, q_norm_weight, k_norm_weight, delta, beta,
+        g_cs, lambdas, readout_table,
+        raw_logits if has_raw_logits else None,
+        weights, initial_k, initial_v, initial_lambda,
+        q_rstd, k_rstd, cu_seqlens, cu_seqlens_cpu,
+    )
+    ctx.g_dtype = g.dtype
+    ctx.q_norm_eps = float(q_norm_eps)
+    ctx.k_norm_eps = float(k_norm_eps)
+    ctx.scale = float(scale)
+    ctx.output_final_state = output_final_state
+    ctx.has_initial_k = initial_k is not None
+    ctx.has_initial_v = initial_v is not None
+    ctx.has_initial_lambda = initial_lambda is not None
+
+
+def _chunk_cyfa_backward(ctx, do, dhkt, dhvt, dlt, *_unused):
+    (
+        q_saved, k_saved, v, q_norm_weight, k_norm_weight, delta, beta,
+        g_cs, lambdas, readout_table, raw_logits, weights,
+        initial_k, initial_v, initial_lambda,
+        q_rstd, k_rstd, cu_seqlens, cu_seqlens_cpu,
+    ) = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v, dtype=q_saved.dtype)
+    if not ctx.output_final_state:
+        dhkt = None
+        dhvt = None
+        dlt = None
+    needs_readout_grad = bool(ctx.needs_input_grad[6])
+    (
+        dq, dk, dv, dg, ddelta, dbeta, dreadout_table,
+        dq_norm_weight, dk_norm_weight, dhk0, dhv0, dlambda0,
+    ) = _chunk_cyfa_bwd_op(
+        q_saved, k_saved, v, q_norm_weight, k_norm_weight, delta, beta,
+        g_cs, lambdas, readout_table, raw_logits, weights,
+        initial_k, initial_v, initial_lambda, q_rstd, k_rstd,
+        do, dhkt, dhvt, dlt,
+        ctx.q_norm_eps, ctx.k_norm_eps, ctx.scale,
+        cu_seqlens, cu_seqlens_cpu, needs_readout_grad,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        dg.to(dtype=ctx.g_dtype),
+        ddelta,
+        dbeta,
+        dreadout_table if needs_readout_grad else None,
+        dq_norm_weight,
+        dk_norm_weight,
+        None,
+        None,
+        None,
+        dhk0 if ctx.has_initial_k else None,
+        dhv0 if ctx.has_initial_v else None,
+        dlambda0 if ctx.has_initial_lambda else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_chunk_cyfa_fwd_op.register_autograd(
+    _chunk_cyfa_backward,
+    setup_context=_chunk_cyfa_setup_context,
+)
+
+
 def chunk_cyfa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1754,12 +2250,16 @@ def chunk_cyfa(
     readout_table = build_readout_table(readout)
     if checkpoint_level not in (0, 1):
         raise ValueError("`checkpoint_level` must be either 0 or 1.")
+    save_for_bwd = needs_backward(
+        q, k, v, g, delta, beta, readout_table,
+        q_norm_weight, k_norm_weight, initial_k, initial_v, initial_lambda,
+    )
     effective_checkpoint_level = 0 if (
         checkpoint_level == 0
         and torch.is_grad_enabled()
         and any(tensor.requires_grad for tensor in (q, k, v, g, delta, beta, readout_table))
     ) else 1
-    out, fk, fv, fl = ChunkCyFAFunction.apply(
+    out, fk, fv, fl, *_ = _chunk_cyfa_fwd_op(
         q,
         k,
         v,
@@ -1778,7 +2278,8 @@ def chunk_cyfa(
         bool(output_final_state),
         cu_seqlens,
         cu_seqlens_cpu,
-        effective_checkpoint_level,
+        int(effective_checkpoint_level),
+        save_for_bwd,
     )
     final_state = (fk, fv, fl) if output_final_state else None
     return out, final_state

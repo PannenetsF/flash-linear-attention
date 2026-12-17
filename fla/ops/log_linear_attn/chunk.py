@@ -18,6 +18,7 @@ from einops import reduce
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.op import exp, unflatten_program_id
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard, maxnreg_kwargs
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
 
 BLOCK_K = 64
 
@@ -1501,7 +1502,580 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         return dq, dk, dv, dg, dl, None, None, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_log_linear_attn_fwd", mutates_args=())
+def _chunk_log_linear_attn_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    level_scales: torch.Tensor,
+    h0: torch.Tensor | None,
+    offsets: torch.Tensor | None,
+    q_prev_in: torch.Tensor | None,
+    k_prev_in: torch.Tensor | None,
+    v_prev_in: torch.Tensor | None,
+    g_prev_in: torch.Tensor | None,
+    level_scales_prev_in: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q):
+        (
+            q,
+            k,
+            v,
+            g,
+            level_scales,
+            h0,
+            offsets,
+            q_prev_in,
+            k_prev_in,
+            v_prev_in,
+            g_prev_in,
+            level_scales_prev_in,
+            cu_seqlens,
+        ) = map(
+            make_contiguous,
+            (
+                q,
+                k,
+                v,
+                g,
+                level_scales,
+                h0,
+                offsets,
+                q_prev_in,
+                k_prev_in,
+                v_prev_in,
+                g_prev_in,
+                level_scales_prev_in,
+                cu_seqlens,
+            ),
+        )
+        B, T, G, K = k.shape
+        _, _, H, V = v.shape
+        _, _, _, L = level_scales.shape
+
+        if H % G != 0:
+            raise ValueError("The number of value heads must be divisible by the number of query/key heads.")
+
+        if not math.log2(V).is_integer():
+            raise ValueError(
+                "Head dimension must be a power of two. Please pad the head dimension to the next power of two.",
+            )
+
+        if K % BLOCK_K != 0:
+            raise ValueError(f"State dimension must be divisible by {BLOCK_K}.")
+
+        if triton.__version__ > "3.2.0":
+            warnings.warn("Triton>3.2.0 detected, which is known to have worse performance. "
+                          "For optimal performance, it is recommended to install Triton==3.2.0 (if possible).")
+
+        BT = 64
+        has_initial_state = h0 is not None
+        original_cu_seqlens = cu_seqlens
+        original_T = T
+
+        if cu_seqlens is None:
+            max_sequence_length = T + (offsets.max().item() if offsets is not None else 0)
+        else:
+            if len(cu_seqlens) <= 1:
+                raise ValueError("cu_seqlens must contain at least two entries")
+            sequence_lengths = torch.diff(cu_seqlens)
+            if offsets is not None:
+                sequence_lengths = sequence_lengths + offsets
+            max_sequence_length = sequence_lengths.max().item()
+            B = len(cu_seqlens) - 1
+        NT = ceil_div(max_sequence_length, BT)
+        MAX_LEVEL = ceil_log(NT, 2) - 1
+
+        if output_final_state:
+            completed_chunks = max_sequence_length // BT
+            if completed_chunks > 0:
+                MAX_LEVEL = max(MAX_LEVEL, math.floor(math.log2(completed_chunks)))
+
+        if MAX_LEVEL > 10:
+            raise ValueError("Sequence length must be less than 2**17")
+
+        S0 = B if cu_seqlens is None else 1
+        o = torch.zeros(
+            (S0, T, H, (K // BLOCK_K), V),
+            dtype=v.dtype,
+            device=v.device,
+        )
+
+        if has_initial_state:
+            if cu_seqlens is not None:
+                cu_seqlens = cu_seqlens + F.pad(torch.cumsum(offsets % BT, dim=0), (1, 0))
+            else:
+                assert (offsets == offsets[0]).all()
+                T += offsets[0].item() % BT
+            S1 = cu_seqlens[-1] if cu_seqlens is not None else T
+            q_new = torch.zeros((S0, S1, G, K), dtype=q.dtype, device=q.device)
+            k_new = torch.zeros((S0, S1, G, K), dtype=k.dtype, device=k.device)
+            v_new = torch.zeros((S0, S1, H, V), dtype=v.dtype, device=v.device)
+            g_new = torch.zeros((S0, S1, H), dtype=g.dtype, device=g.device)
+            level_scales_new = torch.zeros((S0, S1, H, L), dtype=level_scales.dtype, device=level_scales.device)
+
+            copy_input_kernel[(B * H,)](
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                level_scales=level_scales,
+                cu_seqlens=cu_seqlens,
+                input_cu_seqlens=original_cu_seqlens,
+                q_prev=q_prev_in,
+                k_prev=k_prev_in,
+                v_prev=v_prev_in,
+                g_prev=g_prev_in,
+                level_scales_prev=level_scales_prev_in,
+                q_new=q_new,
+                k_new=k_new,
+                v_new=v_new,
+                g_new=g_new,
+                level_scales_new=level_scales_new,
+                offsets=offsets,
+                T=T,
+                input_T=original_T,
+                G=G,
+                H=H,
+                K=K,
+                V=V,
+                L=L,
+                BT=BT,
+            )
+            q = q_new
+            k = k_new
+            v = v_new
+            g = g_new
+            level_scales = level_scales_new
+
+        ht = (
+            torch.zeros((B, MAX_LEVEL + 2, H, K, V), dtype=torch.float, device=v.device)
+            if output_final_state
+            else None
+        )
+
+        new_offsets = torch.zeros((B,), dtype=torch.int32, device=v.device)
+        g_for_state = g
+        g_cumsum = chunk_local_cumsum(g, chunk_size=BT, cu_seqlens=cu_seqlens)
+
+        def grid(meta):
+            return (triton.cdiv(K, meta["BK"]) * triton.cdiv(V, meta["BV"]) * B * H,)
+
+        l_in = h0.shape[1] if has_initial_state else None
+        l_out = ht.shape[1] if output_final_state else None
+
+        chunkwise_fwd_kernel[grid](
+            q=q,
+            k=k,
+            v=v,
+            g=g_cumsum,
+            level_scales=level_scales,
+            o=o,
+            h0=h0,
+            ht=ht,
+            offsets=offsets,
+            new_offsets=new_offsets,
+            cu_seqlens=cu_seqlens,
+            output_cu_seqlens=original_cu_seqlens,
+            stride_o_n=o.stride(0),
+            T=T,
+            output_T=original_T,
+            G=G,
+            H=H,
+            K=K,
+            V=V,
+            L=L,
+            BT=BT,
+            BV=V if MAX_LEVEL < 0 else min(V, 32),
+            L_IN=l_in,
+            L_OUT=l_out,
+            MIN_LEVEL=0,
+            MAX_LEVEL=MAX_LEVEL,
+            SCALE=scale,
+        )
+
+        o_out = o.sum(dim=-2)
+        g_out = g_cumsum if (save_for_bwd and not has_initial_state) else empty_dummy(g, torch.float32)
+
+        if output_final_state:
+            q_prev = torch.zeros((B, BT, G, K), dtype=q.dtype, device=q.device)
+            k_prev = torch.zeros((B, BT, G, K), dtype=k.dtype, device=k.device)
+            v_prev = torch.zeros((B, BT, H, V), dtype=v.dtype, device=v.device)
+            g_prev = torch.zeros((B, BT, H), dtype=g_cumsum.dtype, device=g_cumsum.device)
+            level_scales_prev = torch.zeros((B, BT, H, L), dtype=level_scales.dtype, device=level_scales.device)
+
+            copy_last_chunk_kernel[(B * H,)](
+                q=q,
+                k=k,
+                v=v,
+                g=g_for_state,
+                level_scales=level_scales,
+                cu_seqlens=cu_seqlens,
+                q_prev=q_prev,
+                k_prev=k_prev,
+                v_prev=v_prev,
+                g_prev=g_prev,
+                level_scales_prev=level_scales_prev,
+                offsets=new_offsets,
+                T=T,
+                G=G,
+                H=H,
+                K=K,
+                V=V,
+                L=L,
+                BT=BT,
+            )
+            return o_out, g_out, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev
+
+        return (
+            o_out,
+            g_out,
+            empty_dummy(v, torch.float32),
+            empty_dummy(v, torch.int32),
+            empty_dummy(q),
+            empty_dummy(k),
+            empty_dummy(v),
+            empty_dummy(g, torch.float32),
+            empty_dummy(level_scales),
+        )
+
+
+@_chunk_log_linear_attn_fwd_op.register_fake
+def _chunk_log_linear_attn_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    level_scales: torch.Tensor,
+    h0: torch.Tensor | None,
+    offsets: torch.Tensor | None,
+    q_prev_in: torch.Tensor | None,
+    k_prev_in: torch.Tensor | None,
+    v_prev_in: torch.Tensor | None,
+    g_prev_in: torch.Tensor | None,
+    level_scales_prev_in: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+    save_for_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B_in, T, G, K = k.shape
+    _, _, H, V = v.shape
+    _, _, _, L = level_scales.shape
+    BT = 64
+    B = B_in if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    S0 = B if cu_seqlens is None else 1
+    o = v.new_empty(S0, T, H, V)
+    has_initial_state = h0 is not None
+    g_out = torch.empty_like(g, dtype=torch.float32) if (save_for_bwd and not has_initial_state) else empty_dummy(g, torch.float32)
+    if output_final_state:
+        if cu_seqlens is None and offsets is None:
+            NT = ceil_div(T, BT)
+            max_level = ceil_log(NT, 2) - 1
+            completed_chunks = T // BT
+            if completed_chunks > 0:
+                max_level = max(max_level, math.floor(math.log2(completed_chunks)))
+            num_levels = max_level + 2
+        else:
+            num_levels = torch.library.get_ctx().new_dynamic_size()
+        ht = v.new_empty(B, num_levels, H, K, V, dtype=torch.float32)
+        new_offsets = v.new_empty(B, dtype=torch.int32)
+        q_prev = q.new_empty(B, BT, G, K)
+        k_prev = k.new_empty(B, BT, G, K)
+        v_prev = v.new_empty(B, BT, H, V)
+        g_prev = g.new_empty(B, BT, H, dtype=torch.float32)
+        level_scales_prev = level_scales.new_empty(B, BT, H, L)
+        return o, g_out, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev
+    return (
+        o,
+        g_out,
+        empty_dummy(v, torch.float32),
+        empty_dummy(v, torch.int32),
+        empty_dummy(q),
+        empty_dummy(k),
+        empty_dummy(v),
+        empty_dummy(g, torch.float32),
+        empty_dummy(level_scales),
+    )
+
+
+@torch.library.custom_op("fla::chunk_log_linear_attn_bwd", mutates_args=())
+def _chunk_log_linear_attn_bwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    level_scales: torch.Tensor,
+    do: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        q, k, v, g, level_scales, do, cu_seqlens = map(
+            make_contiguous,
+            (q, k, v, g, level_scales, do, cu_seqlens),
+        )
+        if triton.__version__ < "3.1.0":
+            raise ValueError("Triton>=3.1.0 is required")
+
+        B, T, G, K = k.shape
+        _, _, H, V = v.shape
+        _, _, _, L = level_scales.shape
+        BT = 64
+
+        if cu_seqlens is None:
+            max_sequence_length = T
+        else:
+            max_sequence_length = torch.diff(cu_seqlens).max().item()
+            B = len(cu_seqlens) - 1
+        NT = ceil_div(max_sequence_length, BT)
+
+        dh = torch.zeros((B, NT, H, K, V), dtype=v.dtype, device=v.device)
+        dq = torch.zeros((B if cu_seqlens is None else 1, T, H, K), dtype=v.dtype, device=v.device)
+        dk = torch.zeros((B if cu_seqlens is None else 1, T, H, K), dtype=v.dtype, device=v.device)
+        dv = torch.zeros_like(v)
+        dg = torch.zeros(g.shape, dtype=torch.float, device=v.device)
+        dl = torch.zeros(level_scales.shape, dtype=torch.float, device=v.device)
+        h_l = torch.zeros((B, NT, H, K, V), dtype=torch.float, device=v.device)
+        dg_last = torch.zeros((B, NT, H), dtype=torch.float, device=v.device)
+        do = do.to(v.dtype)
+
+        def grid_f(meta):
+            return (triton.cdiv(K, meta["BK"]) * B * H,)
+
+        grid_t = (NT * B * H,)
+
+        num_inter_chunk_levels = ceil_log(NT, 2)
+        for ell in range(num_inter_chunk_levels - 1, -1, -1):
+            num_intervals = triton.cdiv(NT, 2 << ell)
+            chunkwise_bwd_kernel_hdqgl[(num_intervals * B * H,)](
+                do=do,
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                l=level_scales,
+                h_l=h_l,
+                dq=dq,
+                dg=dg,
+                dl=dl,
+                cu_seqlens=cu_seqlens,
+                ell=ell,
+                T=T,
+                G=G,
+                H=H,
+                K=K,
+                V=V,
+                L=L,
+                BT=BT,
+                NT=NT,
+                NUM_INTERVALS=num_intervals,
+                SCALE=scale,
+            )
+            chunkwise_bwd_kernel_dhg[grid_f](
+                do=do,
+                q=q,
+                g=g,
+                l=level_scales,
+                h_l=h_l,
+                dh=dh,
+                dg_last=dg_last,
+                cu_seqlens=cu_seqlens,
+                ell=ell,
+                T=T,
+                G=G,
+                H=H,
+                K=K,
+                V=V,
+                L=L,
+                BT=BT,
+                NT=NT,
+                SCALE=scale,
+            )
+
+        chunkwise_bwd_kernel_dkg[grid_t](
+            dh=dh,
+            k=k,
+            v=v,
+            g=g,
+            dg_last=dg_last,
+            dk=dk,
+            dg=dg,
+            cu_seqlens=cu_seqlens,
+            T=T,
+            G=G,
+            H=H,
+            K=K,
+            V=V,
+            L=L,
+            BT=BT,
+            NT=NT,
+        )
+
+        chunkwise_bwd_kernel_dv[grid_t](
+            dh=dh,
+            k=k,
+            g=g,
+            dv=dv,
+            cu_seqlens=cu_seqlens,
+            T=T,
+            G=G,
+            H=H,
+            K=K,
+            V=V,
+            L=L,
+            BT=BT,
+            NT=NT,
+        )
+
+        chunkwise_bwd_kernel_diag[grid_t](
+            do=do,
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            l=level_scales,
+            dq=dq,
+            dk=dk,
+            dv=dv,
+            dg=dg,
+            dl=dl,
+            cu_seqlens=cu_seqlens,
+            T=T,
+            G=G,
+            H=H,
+            K=K,
+            V=V,
+            L=L,
+            BT=BT,
+            NT=NT,
+            SCALE=scale,
+        )
+
+        dg = chunk_local_cumsum(dg, chunk_size=BT, reverse=True, cu_seqlens=cu_seqlens).to(g.dtype)
+        dq = reduce(dq, "b t (g h) k -> b t g k", "sum", g=G, h=H // G)
+        dk = reduce(dk, "b t (g h) k -> b t g k", "sum", g=G, h=H // G)
+        return dq, dk, dv, dg, dl
+
+
+@_chunk_log_linear_attn_bwd_op.register_fake
+def _chunk_log_linear_attn_bwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    level_scales: torch.Tensor,
+    do: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(q, dtype=v.dtype),
+        torch.empty_like(k, dtype=v.dtype),
+        torch.empty_like(v),
+        torch.empty_like(g),
+        torch.empty_like(level_scales, dtype=torch.float32),
+    )
+
+
+def _chunk_log_linear_attn_setup_context(ctx, inputs, output):
+    (
+        q,
+        k,
+        v,
+        g_raw,
+        level_scales,
+        h0,
+        offsets,
+        q_prev_in,
+        k_prev_in,
+        v_prev_in,
+        g_prev_in,
+        level_scales_prev_in,
+        output_final_state,
+        cu_seqlens,
+        scale,
+        save_for_bwd,
+    ) = inputs
+    o, g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev = output
+    ctx.mark_non_differentiable(g_cumsum, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(q, k, v, g_cumsum, level_scales, cu_seqlens)
+    ctx.has_initial_state = h0 is not None
+    ctx.scale = scale
+    ctx.q_dtype = q.dtype
+    ctx.k_dtype = k.dtype
+    ctx.g_dtype = g_raw.dtype
+    ctx.level_scales_dtype = level_scales.dtype
+
+
+def _chunk_log_linear_attn_backward(ctx, do, *_unused):
+    if ctx.has_initial_state:
+        raise NotImplementedError(
+            "Backward pass is not implemented for log-linear attention with a prefilled kernel.",
+        )
+    q, k, v, g, level_scales, cu_seqlens = ctx.saved_tensors
+    dq, dk, dv, dg, dl = _chunk_log_linear_attn_bwd_op(
+        q,
+        k,
+        v,
+        g,
+        level_scales,
+        do,
+        cu_seqlens,
+        ctx.scale,
+    )
+    return (
+        dq.to(ctx.q_dtype),
+        dk.to(ctx.k_dtype),
+        dv,
+        dg.to(ctx.g_dtype),
+        dl.to(ctx.level_scales_dtype),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_chunk_log_linear_attn_fwd_op.register_autograd(
+    _chunk_log_linear_attn_backward,
+    setup_context=_chunk_log_linear_attn_setup_context,
+)
+
+
 def chunk_log_linear_attn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1554,15 +2128,44 @@ def chunk_log_linear_attn(
     if scale is None:
         scale = q.shape[-1] ** -0.5
 
-    o, final_state = ChunkLogLinearAttentionFunction.apply(
+    if initial_state is not None:
+        h0 = initial_state.ht
+        offsets = initial_state.offsets
+        q_prev_in = initial_state.q_prev
+        k_prev_in = initial_state.k_prev
+        v_prev_in = initial_state.v_prev
+        g_prev_in = initial_state.g_prev
+        level_scales_prev_in = initial_state.level_scales_prev
+    else:
+        h0 = offsets = q_prev_in = k_prev_in = v_prev_in = g_prev_in = level_scales_prev_in = None
+
+    o, _, ht, new_offsets, q_prev, k_prev, v_prev, g_prev, level_scales_prev = _chunk_log_linear_attn_fwd_op(
         q,
         k,
         v,
         g,
         level_scales,
-        initial_state,
+        h0,
+        offsets,
+        q_prev_in,
+        k_prev_in,
+        v_prev_in,
+        g_prev_in,
+        level_scales_prev_in,
         output_final_state,
         cu_seqlens,
         scale,
+        needs_backward(q, k, v, g, level_scales),
     )
-    return o, final_state
+    if output_final_state:
+        final_state = LogLinearAttentionState(
+            ht=ht,
+            offsets=new_offsets,
+            q_prev=q_prev,
+            k_prev=k_prev,
+            v_prev=v_prev,
+            g_prev=g_prev,
+            level_scales_prev=level_scales_prev,
+        )
+        return o, final_state
+    return o, None
