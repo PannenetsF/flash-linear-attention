@@ -740,9 +740,10 @@ def _fused_chunk_bwd_fake(
 def _fused_chunk_setup_context(ctx, inputs, output):
     q, k, v, g, g_gamma, scale, initial_state, output_final_state, cu_seqlens, chunk_size, save_for_bwd = inputs
     o, ht, g_cumsum, g_gamma_scaled = output
-    ctx.mark_non_differentiable(g_cumsum, g_gamma_scaled)
+    non_diff = [g_cumsum, g_gamma_scaled]
     if not output_final_state:
-        ctx.mark_non_differentiable(ht)
+        non_diff.append(ht)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q,
@@ -762,6 +763,8 @@ def _fused_chunk_setup_context(ctx, inputs, output):
 
 def _fused_chunk_backward(ctx, do, dht, *_unused):
     q, k, v, g, g_gamma, initial_state, cu_seqlens = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v, dtype=q.dtype)
     dq, dk, dv, dg, dh0 = _fused_chunk_bwd_op(
         q,
         k,

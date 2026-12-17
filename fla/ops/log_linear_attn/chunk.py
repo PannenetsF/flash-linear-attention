@@ -2040,6 +2040,8 @@ def _chunk_log_linear_attn_backward(ctx, do, *_unused):
             "Backward pass is not implemented for log-linear attention with a prefilled kernel.",
         )
     q, k, v, g, level_scales, cu_seqlens = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v)
     dq, dk, dv, dg, dl = _chunk_log_linear_attn_bwd_op(
         q,
         k,

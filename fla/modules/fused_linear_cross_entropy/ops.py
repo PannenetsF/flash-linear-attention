@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -332,39 +333,46 @@ def _fused_linear_cross_entropy_fwd_op(
     accumulate_grad_in_fp32: bool,
     process_group_name: str | None,
     save_for_bwd: bool,
+    amp_dtype: torch.dtype | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(x):
-        x, target, weight, bias = make_contiguous(x, target, weight, bias)
-        process_group = unpack_process_group(process_group_name)
-        loss, dx, dw, db = fused_linear_cross_entropy_fwd(
-            x=x,
-            target=target,
-            weight=weight,
-            bias=bias,
-            ignore_index=ignore_index,
-            label_smoothing=label_smoothing,
-            logit_scale=logit_scale,
-            logit_softcapping=logit_softcapping,
-            num_chunks=num_chunks,
-            reduction=reduction,
-            use_l2warp=use_l2warp,
-            l2_penalty_factor=l2_penalty_factor,
-            accumulate_grad_in_fp32=accumulate_grad_in_fp32,
-            process_group=process_group,
+    with custom_op_ctx(x, disable_autocast=(amp_dtype is None)):
+        amp_ctx = (
+            torch.amp.autocast(device_type=x.device.type, dtype=amp_dtype, enabled=True)
+            if amp_dtype is not None and x.device.type != "meta"
+            else contextlib.nullcontext()
         )
-        return (
-            loss,
-            dx if save_for_bwd else empty_dummy(x),
-            dw if (dw is not None and save_for_bwd) else empty_dummy(weight),
-            db if (db is not None and save_for_bwd) else empty_dummy(x),
-        )
+        with amp_ctx:
+            x, target, weight, bias = make_contiguous(x, target, weight, bias)
+            process_group = unpack_process_group(process_group_name)
+            loss, dx, dw, db = fused_linear_cross_entropy_fwd(
+                x=x,
+                target=target,
+                weight=weight,
+                bias=bias,
+                ignore_index=ignore_index,
+                label_smoothing=label_smoothing,
+                logit_scale=logit_scale,
+                logit_softcapping=logit_softcapping,
+                num_chunks=num_chunks,
+                reduction=reduction,
+                use_l2warp=use_l2warp,
+                l2_penalty_factor=l2_penalty_factor,
+                accumulate_grad_in_fp32=accumulate_grad_in_fp32,
+                process_group=process_group,
+            )
+            return (
+                loss,
+                dx if save_for_bwd else empty_dummy(x),
+                dw if (dw is not None and save_for_bwd) else empty_dummy(weight),
+                db if (db is not None and save_for_bwd) else empty_dummy(x),
+            )
 
 
 @_fused_linear_cross_entropy_fwd_op.register_fake
 def _fused_linear_cross_entropy_fwd_fake(
     x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
     logit_softcapping, num_chunks, reduction, use_l2warp, l2_penalty_factor,
-    accumulate_grad_in_fp32, process_group_name, save_for_bwd,
+    accumulate_grad_in_fp32, process_group_name, save_for_bwd, amp_dtype,
 ):
     loss = x.new_empty((), dtype=torch.float32)
     dx = torch.empty_like(x) if save_for_bwd else empty_dummy(x)
@@ -377,7 +385,7 @@ def _fused_linear_cross_entropy_setup_context(ctx, inputs, output):
     (
         x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
         logit_softcapping, num_chunks, reduction, use_l2warp, l2_penalty_factor,
-        accumulate_grad_in_fp32, has_process_group, save_for_bwd,
+        accumulate_grad_in_fp32, has_process_group, save_for_bwd, amp_dtype,
     ) = inputs
     _loss, dx, dw, db = output
     ctx.set_materialize_grads(False)
@@ -386,18 +394,26 @@ def _fused_linear_cross_entropy_setup_context(ctx, inputs, output):
     ctx.has_bias = bias is not None
 
 
+def _scale_ce_grad(grad: torch.Tensor, do_fp32: torch.Tensor) -> torch.Tensor:
+    # Multiply in FP32 before casting back so FP16 GradScaler scales (e.g. 65536.0)
+    # cannot overflow to inf before multiplying small precomputed gradients.
+    if grad.dtype == torch.float32:
+        return grad * do_fp32
+    return (grad.float() * do_fp32).to(grad.dtype)
+
+
 def _fused_linear_cross_entropy_backward(ctx, do, *_unused):
     dx, dw, db = ctx.saved_tensors
-    if do is None:
-        do = dx.new_zeros((), dtype=torch.float32)
-    dx_out = dx * do.to(dx.dtype)
-    dw_out = dw * do.to(dw.dtype)
-    db_out = db * do.to(db.dtype) if ctx.has_bias else None
+    do_fp32 = dx.new_zeros((), dtype=torch.float32) if do is None else do.float()
+    dx_out = _scale_ce_grad(dx, do_fp32)
+    dw_out = _scale_ce_grad(dw, do_fp32)
+    db_out = _scale_ce_grad(db, do_fp32) if ctx.has_bias else None
     return (
         dx_out,
         None,
         dw_out,
         db_out,
+        None,
         None,
         None,
         None,
@@ -499,6 +515,12 @@ def fused_linear_cross_entropy_loss(
         )
     process_group_name = pack_process_group(process_group)
     save_for_bwd = needs_backward(x, weight, bias)
+    dev_type = x.device.type
+    amp_dtype = (
+        torch.get_autocast_dtype(dev_type)
+        if dev_type != "meta" and torch.is_autocast_enabled(dev_type)
+        else None
+    )
     loss, _, _, _ = _fused_linear_cross_entropy_fwd_op(
         x,
         target,
@@ -515,6 +537,7 @@ def fused_linear_cross_entropy_loss(
         bool(accumulate_grad_in_fp32),
         process_group_name,
         save_for_bwd,
+        amp_dtype,
     )
     return loss
 

@@ -611,9 +611,10 @@ def _chunk_mesa_net_setup_context(ctx, inputs, output):
         save_for_bwd,
     ) = inputs
     o, h_kk_final, h_kv_final, g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd = output
-    ctx.mark_non_differentiable(g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd)
+    non_diff = [g_cumsum, q_star, q_norm, q_rstd, k_norm, k_rstd]
     if not output_final_state:
-        ctx.mark_non_differentiable(h_kk_final, h_kv_final)
+        non_diff.extend([h_kk_final, h_kv_final])
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q_norm if use_qk_l2norm_in_kernel else q,
@@ -641,6 +642,8 @@ def _chunk_mesa_net_setup_context(ctx, inputs, output):
 
 def _chunk_mesa_net_backward(ctx, do, dh_kk_final, dh_kv_final, *_unused):
     q, q_rstd, k, k_rstd, v, g, beta, lamb, h_kk_init, h_kv_init, q_star, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v)
     dq, dk, dv, dg, dbeta, dlamb, dh0_kk, dh0_kv = _chunk_mesa_net_bwd_op(
         q,
         q_rstd,

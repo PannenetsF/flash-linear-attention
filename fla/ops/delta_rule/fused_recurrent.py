@@ -641,9 +641,10 @@ def _fused_recurrent_delta_rule_setup_context(ctx, inputs, output):
         save_for_bwd,
     ) = inputs
     o, final_state, u, q_norm, q_rstd, k_norm, k_rstd = output
-    ctx.mark_non_differentiable(u, q_norm, q_rstd, k_norm, k_rstd)
+    non_diff = [u, q_norm, q_rstd, k_norm, k_rstd]
     if not output_final_state:
-        ctx.mark_non_differentiable(final_state)
+        non_diff.append(final_state)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     if use_qk_l2norm_in_kernel:
         ctx.save_for_backward(q_norm, q_rstd, k_norm, k_rstd, u, beta, initial_state, cu_seqlens)
@@ -656,6 +657,8 @@ def _fused_recurrent_delta_rule_setup_context(ctx, inputs, output):
 
 def _fused_recurrent_delta_rule_backward(ctx, do, dht, _du, _dqn, _dqr, _dkn, _dkr):
     q, q_rstd, k, k_rstd, u, beta, initial_state, cu_seqlens = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(u, dtype=q.dtype)
     dq, dk, dv, db, dh0 = _fused_recurrent_delta_rule_bwd_op(
         q,
         q_rstd,

@@ -264,6 +264,8 @@ def _stateful_normalize_setup_context(ctx, inputs, output):
 
 def _stateful_normalize_backward(ctx, do, dz_state, *_unused):
     o, q, k_cum, denom, cu_seqlens = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(o)
     d_o_in, dq, dk, dz_init = _stateful_normalize_bwd_op(
         o,
         q,

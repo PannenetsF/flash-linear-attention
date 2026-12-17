@@ -539,9 +539,10 @@ def _chunk_gated_oja_rule_setup_context(ctx, inputs, output):
         save_for_bwd,
     ) = inputs
     o, final_state, gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd = output
-    ctx.mark_non_differentiable(gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd)
+    non_diff = [gv_cumsum, A, q_norm, q_rstd, k_norm, k_rstd]
     if not output_final_state:
-        ctx.mark_non_differentiable(final_state)
+        non_diff.append(final_state)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q_norm if use_q_l2norm else q,
@@ -567,6 +568,8 @@ def _chunk_gated_oja_rule_setup_context(ctx, inputs, output):
 
 def _chunk_gated_oja_rule_backward(ctx, do, dht, *_unused):
     q, q_rstd, k, k_rstd, v, gv, beta, A, o, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(o)
     dq, dk, dv, dg, db, dh0 = _chunk_gated_oja_rule_bwd_op(
         q,
         q_rstd,

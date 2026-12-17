@@ -1199,9 +1199,10 @@ def _chunk_precond_kda_setup_context(ctx, inputs, output):
         kg,
         v_new,
     ) = output
-    ctx.mark_non_differentiable(h, g_cumsum, Aqk, Akk, q_norm, q_rstd, k_norm, k_rstd, w, u, kg, v_new)
+    non_diff = [h, g_cumsum, Aqk, Akk, q_norm, q_rstd, k_norm, k_rstd, w, u, kg, v_new]
     if not output_final_state:
-        ctx.mark_non_differentiable(final_state, at)
+        non_diff.extend([final_state, at])
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q_norm if use_qk_l2norm_in_kernel else q,
@@ -1274,6 +1275,8 @@ def _chunk_precond_kda_backward(ctx, do, dht, dat, *_unused):
         cu_seqlens_cpu,
         chunk_indices,
     ) = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v, dtype=q.dtype)
     dq, dk, dv, dg, dg_atk, dbeta_atk, dbeta, dh0, dh0_atk, dA_log, ddt_bias, d_log_atk_scale = _chunk_precond_kda_bwd_op(
         q,
         q_rstd,

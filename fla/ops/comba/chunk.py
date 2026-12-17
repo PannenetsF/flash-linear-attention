@@ -572,9 +572,10 @@ def _chunk_comba_setup_context(ctx, inputs, output):
         save_for_bwd,
     ) = inputs
     o, final_state, g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd = output
-    ctx.mark_non_differentiable(g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd)
+    non_diff = [g0, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd, p_norm, p_rstd]
     if not output_final_state:
-        ctx.mark_non_differentiable(final_state)
+        non_diff.append(final_state)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q_norm if use_qk_l2norm_in_kernel else q,
@@ -600,6 +601,8 @@ def _chunk_comba_setup_context(ctx, inputs, output):
 
 def _chunk_comba_backward(ctx, do, dht, *_unused):
     q, q_rstd, k, k_rstd, p, p_rstd, v, g0, g, beta, A, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v, dtype=q.dtype)
     dq, dk, dv, dp, dg, db, dh0 = _chunk_comba_bwd_op(
         q,
         q_rstd,

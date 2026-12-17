@@ -788,9 +788,10 @@ def _chunk_precond_gated_delta_rule_setup_context(ctx, inputs, output):
         save_for_bwd,
     ) = inputs
     o, h_final, at, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd = output
-    ctx.mark_non_differentiable(g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd)
+    non_diff = [g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd]
     if not output_final_state:
-        ctx.mark_non_differentiable(h_final, at)
+        non_diff.extend([h_final, at])
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q_norm if use_qk_l2norm_in_kernel else q,
@@ -838,6 +839,8 @@ def _chunk_precond_gated_delta_rule_backward(ctx, do, dht, dat, *_unused):
         cu_seqlens,
         cu_seqlens_cpu,
     ) = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v, dtype=q.dtype)
     dq, dk, dv, dg_atk, dg, dbeta_atk, dbeta, dh0, dh0_atk, d_log_atk_scale = _chunk_precond_gated_delta_rule_bwd_op(
         q,
         q_rstd,

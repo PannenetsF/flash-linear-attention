@@ -852,7 +852,7 @@ def _chunk_kda_setup_context(ctx, inputs, output):
         kg,
         v_new,
     ) = output
-    ctx.mark_non_differentiable(
+    non_diff = [
         h,
         g_cumsum,
         Aqk,
@@ -868,9 +868,10 @@ def _chunk_kda_setup_context(ctx, inputs, output):
         qg,
         kg,
         v_new,
-    )
+    ]
     if not output_final_state:
-        ctx.mark_non_differentiable(final_state)
+        non_diff.append(final_state)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     has_g_cumsum = disable_recompute or not use_gate_in_kernel
     ctx.save_for_backward(
@@ -947,6 +948,8 @@ def _chunk_kda_backward(ctx, do, dht, *_unused):
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
     ) = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v, dtype=q.dtype)
     dq, dk, dv, dg, db, dh0, dA, dbias = _chunk_kda_bwd_op(
         q,
         q_rstd,

@@ -527,6 +527,8 @@ def _parallel_path_attn_setup_context(ctx, inputs, output):
 
 def _parallel_path_attn_backward(ctx, do, *_unused):
     q, k, v, w, g_cumsum, o, beta, L, A, cu_seqlens = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(o)
     dq, dk, dv, dw, dbeta, dg = _parallel_path_attn_bwd_op(
         q,
         k,

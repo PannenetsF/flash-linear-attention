@@ -718,9 +718,10 @@ def _iso_kdn_gain_bwd_fake(
 def _iso_kdn_gain_setup_context(ctx, inputs, output):
     g, omega, r, s, initial_state, output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd = inputs
     beta, final_state, a, p = output
-    ctx.mark_non_differentiable(a, p)
+    non_diff = [a, p]
     if not output_final_state:
-        ctx.mark_non_differentiable(final_state)
+        non_diff.append(final_state)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         g,
@@ -739,6 +740,8 @@ def _iso_kdn_gain_setup_context(ctx, inputs, output):
 
 def _iso_kdn_gain_backward(ctx, dbeta, dht, *_unused):
     g, a, omega, r, p, initial_state, final_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    if dbeta is None:
+        dbeta = torch.zeros_like(a)
     dg, domega, dr, dh0 = _iso_kdn_gain_bwd_op(
         g,
         a,

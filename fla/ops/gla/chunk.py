@@ -1658,9 +1658,10 @@ def _chunk_gla_setup_context(ctx, inputs, output):
         _save_for_bwd,
     ) = inputs
     _, ht, h, A, g_cumsum = output
+    non_diff = [h, A, g_cumsum]
     if not output_final_state:
-        ctx.mark_non_differentiable(ht)
-    ctx.mark_non_differentiable(h, A, g_cumsum)
+        non_diff.append(ht)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     save_g_cumsum = g.dtype == torch.float32
     ctx.save_for_backward(

@@ -436,9 +436,10 @@ def _chunk_gated_delta_product_setup_context(ctx, inputs, output):
         save_for_bwd,
     ) = inputs
     o, final_state, g_interleaved, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0 = output
-    ctx.mark_non_differentiable(g_interleaved, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0)
+    non_diff = [g_interleaved, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0]
     if not output_final_state:
-        ctx.mark_non_differentiable(final_state)
+        non_diff.append(final_state)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q_norm if use_qk_l2norm_in_kernel else q,
@@ -480,6 +481,8 @@ def _chunk_gated_delta_product_backward(ctx, do, dht, *_unused):
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
     ) = ctx.saved_tensors
+    if do is None:
+        do = q.new_zeros(*q.shape[:-1], v.shape[-1])
     dq, dk, dv, dg, db, dh0 = _chunk_gated_delta_product_bwd_op(
         q,
         q_rstd,

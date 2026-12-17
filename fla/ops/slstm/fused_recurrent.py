@@ -557,10 +557,13 @@ def _fused_recurrent_slstm_setup_context(ctx, inputs, output):
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(recurrent_weight, h0, c0, n0, m0, gs, cs, ns, ms, cu_seqlens)
     ctx.has_initial_state = h0 is not None
+    ctx.x_dtype = x.dtype
 
 
 def _fused_recurrent_slstm_backward(ctx, dy, *_unused):
     recurrent_weight, h0, c0, n0, m0, gs, cs, ns, ms, cu_seqlens = ctx.saved_tensors
+    if dy is None:
+        dy = cs.new_zeros(cs.shape, dtype=ctx.x_dtype)
     dx, d_recurrent_weight, dh0, dc0, dn0 = _fused_recurrent_slstm_bwd_op(
         recurrent_weight,
         h0,

@@ -41,7 +41,6 @@ def _fused_recurrent_momentum_delta_rule_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
     with custom_op_ctx(q):
         q, k, v, p, log_alpha, log_mu, beta, eta, initial_S, initial_M, cu_seqlens = make_contiguous(
@@ -64,11 +63,7 @@ def _fused_recurrent_momentum_delta_rule_fwd_op(
             output_final_state=output_final_state,
         )
         o = o.to(q_work.dtype)
-        if final_state is not None:
-            final_S, final_M = final_state[0], final_state[1]
-        else:
-            final_S = empty_dummy(q, dtype=torch.float32)
-            final_M = empty_dummy(q, dtype=torch.float32)
+        final_state_out = final_state if final_state is not None else empty_dummy(q, dtype=torch.float32)
         if use_qk_l2norm_in_kernel and save_for_bwd:
             q_norm_out, k_norm_out, p_norm_out = q_work, k_work, p_work
             q_rstd_out, k_rstd_out, p_rstd_out = q_rstd, k_rstd, p_rstd
@@ -79,7 +74,7 @@ def _fused_recurrent_momentum_delta_rule_fwd_op(
             q_rstd_out = empty_dummy(q, dtype=torch.float32)
             k_rstd_out = empty_dummy(k, dtype=torch.float32)
             p_rstd_out = empty_dummy(p, dtype=torch.float32)
-        return o, final_S, final_M, q_norm_out, k_norm_out, p_norm_out, q_rstd_out, k_rstd_out, p_rstd_out
+        return o, final_state_out, q_norm_out, k_norm_out, p_norm_out, q_rstd_out, k_rstd_out, p_rstd_out
 
 
 @_fused_recurrent_momentum_delta_rule_fwd_op.register_fake
@@ -92,11 +87,9 @@ def _fused_recurrent_momentum_delta_rule_fwd_fake(
     V = v.shape[-1]
     o = v.new_empty(v.shape, dtype=q.dtype)
     if output_final_state:
-        final_S = q.new_empty(B, H, K, V, dtype=torch.float32)
-        final_M = q.new_empty(B, H, K, V, dtype=torch.float32)
+        final_state = q.new_empty(2, B, H, K, V, dtype=torch.float32)
     else:
-        final_S = empty_dummy(q, dtype=torch.float32)
-        final_M = empty_dummy(q, dtype=torch.float32)
+        final_state = empty_dummy(q, dtype=torch.float32)
     if use_qk_l2norm_in_kernel and save_for_bwd:
         q_norm_out = torch.empty_like(q)
         k_norm_out = torch.empty_like(k)
@@ -111,7 +104,7 @@ def _fused_recurrent_momentum_delta_rule_fwd_fake(
         q_rstd_out = empty_dummy(q, dtype=torch.float32)
         k_rstd_out = empty_dummy(k, dtype=torch.float32)
         p_rstd_out = empty_dummy(p, dtype=torch.float32)
-    return o, final_S, final_M, q_norm_out, k_norm_out, p_norm_out, q_rstd_out, k_rstd_out, p_rstd_out
+    return o, final_state, q_norm_out, k_norm_out, p_norm_out, q_rstd_out, k_rstd_out, p_rstd_out
 
 
 @torch.library.custom_op("fla::fused_recurrent_momentum_delta_rule_bwd", mutates_args=())
@@ -155,43 +148,44 @@ def _fused_recurrent_momentum_delta_rule_bwd_op(
             q, k, v, p, eta, beta, log_alpha, log_mu,
             initial_S, initial_M, q_rstd, k_rstd, p_rstd, do, dst, dmt,
         )
-        with torch.enable_grad():
-            q_r, k_r, v_r, p_r = [x.detach().requires_grad_(True) for x in (q, k, v, p)]
-            log_alpha_r = log_alpha.detach().requires_grad_(True)
-            log_mu_r = log_mu.detach().requires_grad_(True)
-            beta_r = beta.detach().requires_grad_(True)
-            eta_r = eta.detach().requires_grad_(True) if eta is not None else None
+        has_eta = eta is not None
+        has_init = initial_S is not None
+        state_offset = 8 if has_eta else 7
+
+        def _fwd_fn(*args):
+            q_r, k_r, v_r, p_r, log_alpha_r, log_mu_r, beta_r = args[:7]
+            eta_r = args[7] if has_eta else None
+            init_S_r, init_M_r = args[state_offset:state_offset + 2] if has_init else (None, None)
             k_eta = k_r if eta_r is None else k_r * eta_r.unsqueeze(-1)
             p_eff = p_r if not use_p_times_alpha else p_r * log_alpha_r.exp().unsqueeze(-1)
-            initial_S_r = initial_S.detach().requires_grad_(True) if initial_S is not None else None
-            initial_M_r = initial_M.detach().requires_grad_(True) if initial_M is not None else None
-            o, final_state = recurrent_momentum_delta_rule_ref(
+            o_r, fs_r = recurrent_momentum_delta_rule_ref(
                 q=q_r, k=k_eta, v=v_r, p=p_eff, log_alpha=log_alpha_r, log_mu=log_mu_r,
-                beta=beta_r, eta=torch.ones_like(beta_r), scale=scale, initial_S=initial_S_r,
-                initial_M=initial_M_r, output_final_state=True,
+                beta=beta_r, eta=torch.ones_like(beta_r), scale=scale, initial_S=init_S_r,
+                initial_M=init_M_r, output_final_state=True,
             )
-            inputs = (q_r, k_r, v_r, p_r, log_alpha_r, log_mu_r, beta_r)
-            if eta_r is not None:
-                inputs += (eta_r,)
-            if initial_S_r is not None:
-                inputs += (initial_S_r, initial_M_r)
-            grads = torch.autograd.grad(
-                (o, final_state[0], final_state[1]), inputs,
-                grad_outputs=(
-                    do,
-                    torch.zeros_like(final_state[0]) if dst is None else dst,
-                    torch.zeros_like(final_state[1]) if dmt is None else dmt,
-                ),
-                allow_unused=True,
-            )
+            return o_r, fs_r[0], fs_r[1]
+
+        primals = (q, k, v, p, log_alpha, log_mu, beta)
+        if has_eta:
+            primals += (eta,)
+        if has_init:
+            primals += (initial_S, initial_M)
+        primals_out, vjp_fn = torch.func.vjp(_fwd_fn, *primals)
+        grads = vjp_fn((
+            do,
+            torch.zeros_like(primals_out[1]) if dst is None else dst,
+            torch.zeros_like(primals_out[2]) if dmt is None else dmt,
+        ))
         dq, dk, dv, dp, dlog_alpha, dlog_mu, dbeta = grads[:7]
-        deta = grads[7] if eta is not None else None
-        state_offset = 8 if eta is not None else 7
-        ds0, dm0 = grads[state_offset:state_offset + 2] if initial_S is not None else (None, None)
+        deta = grads[7] if has_eta else None
+        ds0, dm0 = grads[state_offset:state_offset + 2] if has_init else (None, None)
         if use_qk_l2norm_in_kernel:
-            dq = l2norm_bwd(q, q_rstd, dq.contiguous())
-            dk = l2norm_bwd(k, k_rstd, dk.contiguous())
-            dp = l2norm_bwd(p, p_rstd, dp.contiguous())
+            if dq is not None:
+                dq = l2norm_bwd(q, q_rstd, dq.contiguous())
+            if dk is not None:
+                dk = l2norm_bwd(k, k_rstd, dk.contiguous())
+            if dp is not None:
+                dp = l2norm_bwd(p, p_rstd, dp.contiguous())
         dq = torch.zeros_like(q) if dq is None else dq
         dk = torch.zeros_like(k) if dk is None else dk
         dv = torch.zeros_like(v) if dv is None else dv
@@ -199,9 +193,9 @@ def _fused_recurrent_momentum_delta_rule_bwd_op(
         dlog_alpha = torch.zeros_like(log_alpha) if dlog_alpha is None else dlog_alpha
         dlog_mu = torch.zeros_like(log_mu) if dlog_mu is None else dlog_mu
         dbeta = torch.zeros_like(beta) if dbeta is None else dbeta
-        deta = empty_dummy(q) if eta is None else (torch.zeros_like(eta) if deta is None else deta)
-        ds0 = empty_dummy(q, dtype=torch.float32) if initial_S is None else (torch.zeros_like(initial_S) if ds0 is None else ds0)
-        dm0 = empty_dummy(q, dtype=torch.float32) if initial_M is None else (torch.zeros_like(initial_M) if dm0 is None else dm0)
+        deta = empty_dummy(q) if not has_eta else (torch.zeros_like(eta) if deta is None else deta)
+        ds0 = empty_dummy(q, dtype=torch.float32) if not has_init else (torch.zeros_like(initial_S) if ds0 is None else ds0)
+        dm0 = empty_dummy(q, dtype=torch.float32) if not has_init else (torch.zeros_like(initial_M) if dm0 is None else dm0)
         return dq, dk, dv, dp, dlog_alpha, dlog_mu, dbeta, deta, ds0, dm0
 
 
@@ -231,11 +225,11 @@ def _fused_recurrent_momentum_delta_rule_setup_context(ctx, inputs, output):
         initial_S, initial_M, output_final_state, cu_seqlens,
         use_qk_l2norm_in_kernel, use_p_times_alpha, save_for_bwd,
     ) = inputs
-    o, final_S, final_M, q_norm, k_norm, p_norm, q_rstd, k_rstd, p_rstd = output
+    o, final_state, q_norm, k_norm, p_norm, q_rstd, k_rstd, p_rstd = output
     ctx.set_materialize_grads(False)
     non_diff = [q_norm, k_norm, p_norm, q_rstd, k_rstd, p_rstd]
     if not output_final_state:
-        non_diff.extend([final_S, final_M])
+        non_diff.append(final_state)
     ctx.mark_non_differentiable(*non_diff)
     q_for_bwd = q_norm if use_qk_l2norm_in_kernel else q
     k_for_bwd = k_norm if use_qk_l2norm_in_kernel else k
@@ -255,16 +249,17 @@ def _fused_recurrent_momentum_delta_rule_setup_context(ctx, inputs, output):
     ctx.has_initial_state = initial_S is not None
 
 
-def _fused_recurrent_momentum_delta_rule_backward(ctx, do, dst, dmt, *_unused):
+def _fused_recurrent_momentum_delta_rule_backward(ctx, do, dfinal_state, *_unused):
     (
         q, k, v, p, eta, beta, log_alpha, log_mu,
         initial_S, initial_M, q_rstd, k_rstd, p_rstd,
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
-    if not ctx.output_final_state:
-        dst = None
-        dmt = None
+    if ctx.output_final_state and dfinal_state is not None:
+        dst, dmt = dfinal_state[0], dfinal_state[1]
+    else:
+        dst, dmt = None, None
     dq, dk, dv, dp, dlog_alpha, dlog_mu, dbeta, deta, ds0, dm0 = _fused_recurrent_momentum_delta_rule_bwd_op(
         q, k, v, p, eta, beta, log_alpha, log_mu,
         initial_S, initial_M, q_rstd, k_rstd, p_rstd,
@@ -389,14 +384,17 @@ def fused_recurrent_momentum_delta_rule(q, k, v, log_alpha, log_mu, p=None, beta
             q, k, v, p, log_alpha, log_mu, beta, eta, scale, initial_S, initial_M,
             output_final_state or inplace_final_state, cu_seqlens, use_qk_l2norm_in_kernel, use_p_times_alpha,
         )
+        final_state_packed = None
     else:
         want_final_state = bool(output_final_state or inplace_final_state)
         save_for_bwd = needs_backward(q, k, v, p, log_alpha, log_mu, beta, eta, initial_S, initial_M)
-        o, final_S, final_M, *_ = _fused_recurrent_momentum_delta_rule_fwd_op(
+        o, final_state_packed, *_ = _fused_recurrent_momentum_delta_rule_fwd_op(
             q, k, v, p, log_alpha, log_mu, beta, eta, float(scale), initial_S, initial_M,
             want_final_state, cu_seqlens, bool(use_qk_l2norm_in_kernel), bool(use_p_times_alpha),
             save_for_bwd,
         )
+        final_S = final_state_packed[0] if want_final_state else None
+        final_M = final_state_packed[1] if want_final_state else None
     if out is not None:
         assert out.shape == v.shape
         o = out.copy_(o)
@@ -404,6 +402,10 @@ def fused_recurrent_momentum_delta_rule(q, k, v, log_alpha, log_mu, p=None, beta
         initial_state[0].copy_(final_S)
         initial_state[1].copy_(final_M)
         final_state = initial_state
+    elif not output_final_state:
+        final_state = None
+    elif final_state_packed is not None:
+        final_state = final_state_packed
     else:
-        final_state = torch.stack([final_S, final_M], dim=0) if output_final_state else None
+        final_state = torch.stack([final_S, final_M], dim=0)
     return o, final_state

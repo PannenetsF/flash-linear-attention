@@ -1378,6 +1378,8 @@ def _chunk_abc_setup_context(ctx, inputs, output):
 
 def _chunk_abc_backward(ctx, dov, _dht_k, _dht_v, _dz, _dok, _dp, _dhk, _dhv, _dAv):
     q, k, v, s, z, ok, p, hk, hv, Av = ctx.saved_tensors
+    if dov is None:
+        dov = torch.zeros_like(v)
     dq, dk, dv, ds = _chunk_abc_bwd_op(q, k, v, s, z, ok, p, hk, hv, Av, dov)
     return dq, dk, dv, ds, None, None, None, None
 

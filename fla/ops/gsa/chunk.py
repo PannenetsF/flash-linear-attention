@@ -456,9 +456,10 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
         save_for_bwd,
     ) = inputs
     ov, hkt, hvt, g_cumsum, ok, p, Av, hk, hv = output
-    ctx.mark_non_differentiable(g_cumsum, ok, p, Av, hk, hv)
+    non_diff = [g_cumsum, ok, p, Av, hk, hv]
     if not output_final_state:
-        ctx.mark_non_differentiable(hkt, hvt)
+        non_diff.extend([hkt, hvt])
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q,
@@ -487,6 +488,8 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
 
 def _chunk_gsa_backward(ctx, dov, dhkt, dhvt, *_unused):
     q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
+    if dov is None:
+        dov = torch.zeros_like(v)
     dq, dk, dv, ds, dg, dhk0, dhv0 = _chunk_gsa_bwd_op(
         q,
         k,

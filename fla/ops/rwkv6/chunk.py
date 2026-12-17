@@ -1440,9 +1440,10 @@ def _chunk_rwkv6_setup_context(ctx, inputs, output):
         save_for_bwd,
     ) = inputs
     o, ht, A = output
-    ctx.mark_non_differentiable(A)
+    non_diff = [A]
     if not output_final_state:
-        ctx.mark_non_differentiable(ht)
+        non_diff.append(ht)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(q, k, v, g, u, A, initial_state, cu_seqlens, cu_seqlens_cpu)
     ctx.scale = scale
@@ -1452,6 +1453,8 @@ def _chunk_rwkv6_setup_context(ctx, inputs, output):
 
 def _chunk_rwkv6_backward(ctx, do, dht, _dA):
     q, k, v, g, u, A, initial_state, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v)
     dq, dk, dv, dg, du, dh0 = _chunk_rwkv6_bwd_op(
         q,
         k,

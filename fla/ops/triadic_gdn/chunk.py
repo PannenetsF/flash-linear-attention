@@ -365,9 +365,10 @@ def _chunk_triadic_gdn_setup_context(ctx, inputs, output):
         save_for_bwd,
     ) = inputs
     o, final_state, g_cumsum, Ai, Aqk, h, v_new = output
-    ctx.mark_non_differentiable(g_cumsum, Ai, Aqk, h, v_new)
+    non_diff = [g_cumsum, Ai, Aqk, h, v_new]
     if not output_final_state:
-        ctx.mark_non_differentiable(final_state)
+        non_diff.append(final_state)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q,
@@ -393,6 +394,8 @@ def _chunk_triadic_gdn_setup_context(ctx, inputs, output):
 
 def _chunk_triadic_gdn_backward(ctx, do, dht, *_unused):
     q, k, v, k2, q2, g, beta, Ai, Aqk, h, v_new, initial_state, cu_seqlens, chunk_indices = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v)
     dq, dk, dv, dk2, dq2, dg, dbeta, dh0 = _chunk_triadic_gdn_bwd_op(
         q,
         k,

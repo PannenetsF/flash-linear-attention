@@ -433,9 +433,10 @@ def _chunk_simple_gla_setup_context(ctx, inputs, output):
         chunk_size,
     ) = inputs
     _, ht, g_cumsum = output
+    non_diff = [g_cumsum]
     if not output_final_state:
-        ctx.mark_non_differentiable(ht)
-    ctx.mark_non_differentiable(g_cumsum)
+        non_diff.append(ht)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(
         q,

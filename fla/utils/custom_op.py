@@ -147,8 +147,8 @@ def cp_h0_batch_size(group_name: str | None, meta: Sequence[int] | None) -> int:
     return 2 if meta[0] == 1 else 1
 
 
-def custom_op_ctx(ref: torch.Tensor) -> contextlib.AbstractContextManager:
-    """Enter the input tensor's device context with autocast disabled.
+def custom_op_ctx(ref: torch.Tensor, *, disable_autocast: bool = True) -> contextlib.AbstractContextManager:
+    """Enter the input tensor's device context, optionally disabling autocast.
 
     Mirrors the runtime behavior of `@input_guard` + `@autocast_custom_fwd` /
     `@autocast_custom_bwd` inside `torch.library.custom_op` implementations.
@@ -156,9 +156,27 @@ def custom_op_ctx(ref: torch.Tensor) -> contextlib.AbstractContextManager:
     stack = contextlib.ExitStack()
     stack.enter_context(custom_device_ctx(ref.device.index))
     device_type = ref.device.type
-    if device_type != 'meta':
+    if disable_autocast and device_type != 'meta':
         stack.enter_context(torch.amp.autocast(device_type=device_type, enabled=False))
     return stack
+
+
+def register_effectful_op(op: Any) -> None:
+    """Mark a custom op as having ordered side effects (e.g. distributed collectives).
+
+    Prevents AOTAutograd / Inductor dead-code elimination from dropping a collective op
+    on ranks whose local computation does not consume the received tensor.
+    """
+    try:
+        from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
+        _register_effectful_op(op, _EffectType.ORDERED)
+    except Exception:
+        pass
+    try:
+        import torch.fx.node
+        torch.fx.node.has_side_effect(op)
+    except Exception:
+        pass
 
 
 def make_contiguous(*xs: torch.Tensor | None) -> Any:

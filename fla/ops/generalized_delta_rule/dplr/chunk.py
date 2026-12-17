@@ -1077,9 +1077,10 @@ def _chunk_dplr_delta_rule_triton_setup_context(ctx, inputs, output):
         save_for_bwd,
     ) = inputs
     o, final_state, cp_h0, gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv = output
-    ctx.mark_non_differentiable(cp_h0, gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv)
+    non_diff = [cp_h0, gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv]
     if not output_final_state:
-        ctx.mark_non_differentiable(final_state)
+        non_diff.append(final_state)
+    ctx.mark_non_differentiable(*non_diff)
     ctx.set_materialize_grads(False)
     h0_save = cp_h0 if cp_h0_batch_size(cp_group_name, cp_meta) > 0 else initial_state
     if disable_recompute:
@@ -1175,6 +1176,8 @@ def _chunk_dplr_delta_rule_triton_backward(ctx, do, dht, *_unused):
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
     ) = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v, dtype=q.dtype)
     dq, dk, dv, da, db, dgk, dh0 = _chunk_dplr_delta_rule_triton_bwd_op(
         q,
         k,
