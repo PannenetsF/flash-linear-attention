@@ -125,7 +125,7 @@ def _stateful_normalize_fwd_op(
     save_for_bwd: bool,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(o, meta_token=meta_token, cu_seqlens=cu_seqlens):
+    with custom_op_ctx(o, meta_token=meta_token, cu_seqlens=cu_seqlens, save_for_bwd=save_for_bwd):
         o, q, k, z_init, cu_seqlens = map(make_contiguous, (o, q, k, z_init, cu_seqlens))
         k_cum = chunk_global_cumsum(k, reverse=reverse, cu_seqlens=cu_seqlens, output_dtype=torch.float32)
         if z_init is not None:

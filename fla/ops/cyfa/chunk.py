@@ -1738,7 +1738,7 @@ def _chunk_cyfa_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
         (
             q_input, k_input, v, g, delta, beta, readout_table,
             q_norm_weight, k_norm_weight, initial_k, initial_v, initial_lambda, cu_seqlens,

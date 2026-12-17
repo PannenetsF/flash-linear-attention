@@ -132,7 +132,7 @@ def _chunk_gated_oja_rule2_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
         q, k, v, gv, b, c, initial_state, cu_seqlens = map(
             make_contiguous,
             (q, k, v, gv, b, c, initial_state, cu_seqlens),

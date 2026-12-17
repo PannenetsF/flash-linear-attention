@@ -2835,11 +2835,10 @@ def test_cpu_varlen_live_in_place_mutation_bounded_entries_and_finalizers():
     ref = torch.empty(1)
     cu = torch.tensor([0, 32, 64], dtype=torch.long)
 
-    with torch.no_grad():
-        for i in range(1, 257):
-            cu.copy_(torch.tensor([0, i, i + 32], dtype=torch.long))
-            with custom_op_ctx(ref, cu_seqlens=cu):
-                pass
+    for i in range(1, 257):
+        cu.copy_(torch.tensor([0, i, i + 32], dtype=torch.long))
+        with custom_op_ctx(ref, cu_seqlens=cu):
+            pass
 
     assert len(_CPU_VARLEN_CACHE) <= utils.FLA_TENSOR_CACHE_SIZE
     assert len(_CPU_VARLEN_LIVE) == 1, f"Expected 1 live key after in-place mutations, got {len(_CPU_VARLEN_LIVE)}"
@@ -3457,12 +3456,10 @@ def test_tensor_set_storage_swap_no_unbounded_cache_retention():
     cop._CPU_LIVE_OWNERS.clear()
     cop._CPU_TENSOR_LAST_CDATA.clear()
     cop._WATCH_CPU_OWNERS.clear()
-    cop._WATCH_CPU_SET.clear()
     cop._BWD_CU_CACHE.clear()
     cop._BWD_LIVE_OWNERS.clear()
     cop._BWD_TENSOR_LAST_CDATA.clear()
     cop._WATCH_BWD_OWNERS.clear()
-    cop._WATCH_BWD_SET.clear()
     gc.collect()
 
     ref = torch.empty(1)
@@ -3590,7 +3587,7 @@ def test_varlen_metadata_cache_stream_local_isolation(monkeypatch):
     when stream identity is unavailable) across CPU-mirror, meta_token, and BWD caches."""
     from types import SimpleNamespace
 
-    from fla.ops.utils.index import prepare_chunk_indices
+    from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
     from fla.utils import custom_op as cop
 
     # `_current_stream_key` extracts distinct stream identities from backend streams.
@@ -3640,13 +3637,56 @@ def test_varlen_metadata_cache_stream_local_isolation(monkeypatch):
     assert hit_other is None and not verified_other
     assert cop._lookup_bwd_cu_cache(cu1) is None
 
-    # Fail closed when stream cannot be determined.
+    # Fail closed when stream cannot be determined — including SSA `meta_token`.
     stream_id[0] = None
     with cop.custom_op_ctx(ref, cu_seqlens=cu1):
         idx_n1 = prepare_chunk_indices(cu1, 4)
     with cop.custom_op_ctx(ref, cu_seqlens=cu1):
         idx_n2 = prepare_chunk_indices(cu1, 4)
     assert idx_n1 is not idx_n2
+
+    token_none = cop._varlen_meta_token_op(cu1, None)
+    assert cop._lookup_op_cache(token_none, cu1, ref_device=ref.device) == (None, False)
+    with cop.custom_op_ctx(ref, cu_seqlens=cu1, meta_token=token_none):
+        off_n1 = prepare_chunk_offsets(cu1, 4)
+    with cop.custom_op_ctx(ref, cu_seqlens=cu1, meta_token=token_none):
+        off_n2 = prepare_chunk_offsets(cu1, 4)
+    assert off_n1 is not off_n2
+
+    # Stacked compiled layers must also fail closed when stream identity is unknown.
+    import fla.modules.token_shift.ops as ts_ops
+    from fla.ops.utils import index as index_mod
+
+    builds = [0]
+    orig_seg = index_mod._segmented_arange
+
+    def counting_seg(*args, **kwargs):
+        builds[0] += 1
+        return orig_seg(*args, **kwargs)
+
+    def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return x * 2.0, None
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counting_seg)
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+
+    def stacked(x, cu):
+        y = ts_ops.token_shift(x, cu_seqlens=cu)
+        y = ts_ops.token_shift(y, cu_seqlens=cu)
+        return y
+
+    big_cu = torch.zeros(65538, dtype=torch.long)
+    big_cu[-2], big_cu[-1] = 4, 8
+    for backend in ("aot_eager", "inductor"):
+        torch._dynamo.reset()
+        compiled_stacked = torch.compile(stacked, backend=backend, fullgraph=True)
+        builds[0] = 0
+        with torch.no_grad():
+            compiled_stacked(torch.randn(1, 8, 4), big_cu)
+            compiled_stacked(torch.randn(1, 8, 4), big_cu)
+        assert builds[0] == 4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -3686,8 +3726,9 @@ def test_varlen_metadata_cache_cuda_two_stream_isolation():
 
 def test_watched_storages_o1_amortized_reaping():
     """Temporary views backed by persistent storages move to `_WATCH_CPU_OWNERS`
-    and probe only `_WATCH_PROBE_BUDGET` alive entries per cache lookup (O(1)),
-    while `gc.collect()` reclaims all expired watched owners immediately."""
+    / `_WATCH_BWD_OWNERS` (strictly deduplicated `OrderedDict`s) and probe only
+    `_WATCH_PROBE_BUDGET` alive entries per cache lookup (O(1)), while
+    `gc.collect()` reclaims all expired watched owners immediately."""
     import gc
 
     from fla.ops.utils.index import prepare_chunk_indices
@@ -3698,13 +3739,34 @@ def test_watched_storages_o1_amortized_reaping():
     cop._CPU_LIVE_OWNERS.clear()
     cop._CPU_TENSOR_LAST_CDATA.clear()
     cop._WATCH_CPU_OWNERS.clear()
-    cop._WATCH_CPU_SET.clear()
+    cop._BWD_CU_CACHE.clear()
+    cop._BWD_LIVE_OWNERS.clear()
+    cop._BWD_TENSOR_LAST_CDATA.clear()
+    cop._WATCH_BWD_OWNERS.clear()
     gc.collect()
 
     ref = torch.empty(1)
     probe_cu = torch.tensor([0, 4, 8], dtype=torch.long)
     with cop.custom_op_ctx(ref, cu_seqlens=probe_cu):
         prepare_chunk_indices(probe_cu, 4)
+
+    # Repeated temporary views of the SAME persistent backing storage must never
+    # accumulate duplicate entries in `_WATCH_CPU_OWNERS` or `_WATCH_BWD_OWNERS`.
+    persistent = torch.tensor([0, 4, 8], dtype=torch.long)
+    for _ in range(1000):
+        v = persistent.view(-1)
+        with cop.custom_op_ctx(ref, cu_seqlens=v):
+            prepare_chunk_indices(v, 4)
+        cop._publish_bwd_cu_cache(v, {"k": 1})
+    del v
+    cop._get_cpu_varlen_cache(probe_cu, None, track_live=True)
+    cop._lookup_bwd_cu_cache(probe_cu)
+    assert len(cop._WATCH_CPU_OWNERS) == 1
+    assert len(cop._WATCH_BWD_OWNERS) == 1
+    del persistent
+    gc.collect()
+    assert len(cop._WATCH_CPU_OWNERS) == 0
+    assert len(cop._WATCH_BWD_OWNERS) == 0
 
     bases = [torch.tensor([0, 4, 8], dtype=torch.long) for _ in range(128)]
     for b in bases:
@@ -3727,7 +3789,6 @@ def test_watched_storages_o1_amortized_reaping():
     del bases
     gc.collect()
     assert len(cop._WATCH_CPU_OWNERS) == 0
-    assert len(cop._WATCH_CPU_SET) == 0
     assert len(cop._CPU_LIVE_OWNERS) == 1  # only `probe_cu`
 
     del probe_cu
@@ -3736,9 +3797,10 @@ def test_watched_storages_o1_amortized_reaping():
 
 
 def test_inflight_65_views_and_oversized_zero_backward_rebuilds(monkeypatch):
-    """65 simultaneously in-flight compiled forwards followed by reverse-order
-    backwards must incur 0 backward metadata rebuilds for both shared-storage
-    row views and independent oversized CPU tensors."""
+    """65 simultaneously in-flight compiled forwards with 65 distinct content
+    keys followed by reverse-order backwards must incur 0 backward metadata
+    rebuilds for both shared-storage row views and independent oversized CPU
+    tensors."""
     import gc
 
     import fla.modules.token_shift.ops as ts_ops
@@ -3769,34 +3831,122 @@ def test_inflight_65_views_and_oversized_zero_backward_rebuilds(monkeypatch):
     torch._dynamo.reset()
     compiled = torch.compile(ts_ops.token_shift, backend="inductor", fullgraph=True)
 
-    # 1) 65 shared-storage row views.
+    # 1) 65 shared-storage row views with 65 distinct packed-length patterns.
+    T = 140
     rows = torch.zeros((65, 3), dtype=torch.long)
     for i in range(65):
-        rows[i] = torch.tensor([0, 1 + (i % 7), 8], dtype=torch.long)
-    xs = [torch.randn(1, 8, 4, requires_grad=True) for _ in range(65)]
+        rows[i] = torch.tensor([0, i + 1, T], dtype=torch.long)
+    xs = [torch.randn(1, T, 4, requires_grad=True) for _ in range(65)]
     counts["fwd"] = counts["bwd"] = 0
     counts["phase"] = "fwd"
     ys = [compiled(xs[i], cu_seqlens=rows[i]) for i in range(65)]
     counts["phase"] = "bwd"
     for y in reversed(ys):
         y.sum().backward()
+    assert counts["fwd"] == 65
     assert counts["bwd"] == 0
 
     del ys, xs, rows
     gc.collect()
 
-    # 2) 65 independent oversized CPU tensors (exercises `_BWD_CU_CACHE` path).
+    # 2) 65 independent oversized CPU tensors with 65 distinct patterns (`_BWD_CU_CACHE`).
     cus = []
     for i in range(65):
         c = torch.zeros(65538, dtype=torch.long)
-        c[-2] = 1 + (i % 7)
-        c[-1] = 8
+        c[-2] = i + 1
+        c[-1] = T
         cus.append(c)
-    xs = [torch.randn(1, 8, 4, requires_grad=True) for _ in range(65)]
+    xs = [torch.randn(1, T, 4, requires_grad=True) for _ in range(65)]
     counts["fwd"] = counts["bwd"] = 0
     counts["phase"] = "fwd"
     ys = [compiled(xs[i], cu_seqlens=cus[i]) for i in range(65)]
     counts["phase"] = "bwd"
     for y in reversed(ys):
         y.sum().backward()
+    assert counts["fwd"] == 65
     assert counts["bwd"] == 0
+
+
+def test_inference_mode_and_no_grad_bounded_lru_no_live_retention(monkeypatch):
+    """Forward-only inference (`torch.inference_mode`, `torch.no_grad`, or
+    `save_for_bwd=False`) must stay bounded to the `FLA_TENSOR_CACHE_SIZE` LRU
+    without retaining entries in `_CPU_VARLEN_LIVE` or `_BWD_CU_CACHE`, while
+    still sharing metadata across stacked inference layers."""
+    import gc
+    import weakref
+
+    import fla.modules.token_shift.ops as ts_ops
+    from fla.ops.utils import index as index_mod
+    from fla.utils import custom_op as cop
+
+    cop._CPU_VARLEN_CACHE.clear()
+    cop._CPU_VARLEN_LIVE.clear()
+    cop._CPU_LIVE_OWNERS.clear()
+    cop._CPU_TENSOR_LAST_CDATA.clear()
+    cop._WATCH_CPU_OWNERS.clear()
+    cop._BWD_CU_CACHE.clear()
+    cop._BWD_LIVE_OWNERS.clear()
+    cop._BWD_TENSOR_LAST_CDATA.clear()
+    cop._WATCH_BWD_OWNERS.clear()
+    gc.collect()
+
+    ref = torch.empty(1)
+    rows = torch.zeros((128, 3), dtype=torch.long)
+    for i in range(128):
+        rows[i] = torch.tensor([0, i + 1, 256], dtype=torch.long)
+
+    # 1) Direct `custom_op_ctx` under `torch.inference_mode()` retains only the 4-entry LRU.
+    wrefs = []
+    with torch.inference_mode():
+        for i in range(128):
+            cu = rows[i]
+            with cop.custom_op_ctx(ref, cu_seqlens=cu):
+                idx = index_mod.prepare_chunk_indices(cu, 64)
+                off = index_mod.prepare_chunk_offsets(cu, 64)
+                wrefs.append(weakref.ref(idx))
+                wrefs.append(weakref.ref(off))
+                del idx, off
+    gc.collect()
+    alive = sum(1 for w in wrefs if w() is not None)
+    assert alive == 8
+    assert len(cop._CPU_VARLEN_LIVE) == 0
+    assert len(cop._CPU_VARLEN_CACHE) == 4
+    assert len(cop._BWD_CU_CACHE) == 0
+
+    # 2) Compiled `token_shift` under `no_grad()` and `inference_mode()` retains
+    #    zero live-storage entries while stacked layers still share LRU metadata.
+    builds = [0]
+    orig_seg = index_mod._segmented_arange
+
+    def counting_seg(*args, **kwargs):
+        builds[0] += 1
+        return orig_seg(*args, **kwargs)
+
+    def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return x * 2.0, None
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counting_seg)
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+
+    def stacked(x, cu):
+        y = ts_ops.token_shift(x, cu_seqlens=cu)
+        y = ts_ops.token_shift(y, cu_seqlens=cu)
+        return y
+
+    for mode_ctx in (torch.no_grad, torch.inference_mode):
+        cop._CPU_VARLEN_CACHE.clear()
+        cop._CPU_VARLEN_LIVE.clear()
+        cop._BWD_CU_CACHE.clear()
+        torch._dynamo.reset()
+        compiled_stacked = torch.compile(stacked, backend="inductor", fullgraph=True)
+        builds[0] = 0
+        with mode_ctx():
+            x = torch.randn(1, 256, 4)
+            for i in range(64):
+                compiled_stacked(x, rows[i])
+        assert builds[0] == 64  # 2 stacked layers share 1 build per distinct row
+        assert len(cop._CPU_VARLEN_LIVE) == 0
+        assert len(cop._CPU_VARLEN_CACHE) <= 4
+        assert len(cop._BWD_CU_CACHE) == 0

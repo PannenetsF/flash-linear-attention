@@ -12,7 +12,14 @@ from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv, chunk_fwd_o
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import GATE_LOG_MIN, RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, varlen_meta_token
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 
 def chunk_simple_gla_fwd(
@@ -253,9 +260,16 @@ def _chunk_simple_gla_fwd_op(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
+    save_for_bwd: bool = True,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
+    with custom_op_ctx(
+        q,
+        meta_token=meta_token,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        save_for_bwd=save_for_bwd,
+    ):
         q = q.contiguous()
         k = k.contiguous()
         v = v.contiguous()
@@ -317,6 +331,7 @@ def _chunk_simple_gla_fwd_fake(
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
+    save_for_bwd: bool = True,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, H, K = q.shape
@@ -433,6 +448,7 @@ def _chunk_simple_gla_setup_context(ctx, inputs, output):
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_size,
+        _save_for_bwd,
         _meta_token,
     ) = inputs
     _, ht, g_cumsum = output
@@ -483,6 +499,7 @@ def _chunk_simple_gla_backward(ctx, do, dht, _dg_cumsum):
         None,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -631,6 +648,7 @@ def chunk_simple_gla(
         cu_seqlens,
         cu_seqlens_cpu,
         64 if chunk_size is None else int(chunk_size),
+        needs_backward(q, k, v, g, initial_state),
         varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
     return o, final_state if output_final_state else None

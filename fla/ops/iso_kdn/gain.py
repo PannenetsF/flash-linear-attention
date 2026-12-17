@@ -604,7 +604,7 @@ def _iso_kdn_gain_fwd_op(
     save_for_bwd: bool,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(g, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
+    with custom_op_ctx(g, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
         g, omega, r, initial_state, cu_seqlens = map(
             make_contiguous,
             (g, omega, r, initial_state, cu_seqlens),

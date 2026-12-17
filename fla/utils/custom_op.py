@@ -15,7 +15,7 @@ import gc
 import sys
 import threading
 import weakref
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from typing import Any
 
@@ -51,10 +51,8 @@ _PENDING_BWD_TIDS: list[tuple[int, weakref.ReferenceType[torch.Tensor]]] = []
 # Probed with a strict O(1) alive-probe budget per cache call and swept completely on GC stop.
 _WATCH_PROBE_BUDGET = 2
 _WATCH_MAX_EXPIRED_REAPS = 64
-_WATCH_CPU_OWNERS: deque[int] = deque()
-_WATCH_CPU_SET: set[int] = set()
-_WATCH_BWD_OWNERS: deque[int] = deque()
-_WATCH_BWD_SET: set[int] = set()
+_WATCH_CPU_OWNERS: OrderedDict[int, None] = OrderedDict()
+_WATCH_BWD_OWNERS: OrderedDict[int, None] = OrderedDict()
 
 # Per-tensor last-known storage tracking (`id(cu) -> (tensor_wref, cdata)`) so
 # `Tensor.set_()` storage swaps immediately retire/watch the previous storage in
@@ -158,9 +156,9 @@ def _current_stream_key(device: torch.device) -> Any:
         return None
     for attr in ('cuda_stream', 'sycl_queue', 'npu_stream', 'mlu_stream', 'stream_id'):
         val = getattr(stream, attr, None)
-        if isinstance(val, int):
+        if isinstance(val, int) and not isinstance(val, bool):
             sid = getattr(stream, 'stream_id', None)
-            if attr != 'stream_id' and isinstance(sid, int):
+            if attr != 'stream_id' and isinstance(sid, int) and not isinstance(sid, bool):
                 return (sid, val)
             return val
     return None
@@ -255,8 +253,12 @@ def _bind_op_cache(
 def _lookup_op_cache(
     token: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None = None,
+    *,
+    ref_device: torch.device | None = None,
 ) -> tuple[dict[Any, Any] | None, bool]:
     if token is None or _tensor_cache_max_size() <= 0:
+        return None, False
+    if ref_device is not None and _current_stream_key(ref_device) is None:
         return None, False
     with _VARLEN_CACHE_LOCK:
         _drain_pending_op_reap_locked()
@@ -264,10 +266,12 @@ def _lookup_op_cache(
         if entry is None or entry[0]() is not token:
             return None, False
         _, op_cache, expected_cu_key = entry
-    if cu_seqlens is None or expected_cu_key is None:
+    if cu_seqlens is None:
         return op_cache, False
+    if expected_cu_key is None:
+        return None, False
     actual_cu_key = _cu_identity_key(cu_seqlens, allow_inference=True)
-    if actual_cu_key != expected_cu_key:
+    if actual_cu_key is None or actual_cu_key != expected_cu_key:
         return None, False
     return op_cache, True
 
@@ -364,9 +368,7 @@ def _attach_cpu_live_owner_locked(
 
 
 def _watch_cpu_owner_locked(cdata: int) -> None:
-    if cdata not in _WATCH_CPU_SET:
-        _WATCH_CPU_SET.add(cdata)
-        _WATCH_CPU_OWNERS.append(cdata)
+    _WATCH_CPU_OWNERS[cdata] = None
 
 
 def _evict_cpu_owner_locked(
@@ -379,7 +381,7 @@ def _evict_cpu_owner_locked(
 ) -> None:
     swr, view_entries, tensor_wrefs = owner_state
     _CPU_LIVE_OWNERS.pop(cdata, None)
-    _WATCH_CPU_SET.discard(cdata)
+    _WATCH_CPU_OWNERS.pop(cdata, None)
     for view_sig, (key, cache) in tuple(view_entries.items()):
         _detach_cpu_live_owner_locked(key, cache, (cdata, view_sig), swr)
     for ev_tid, ev_wref in tuple(tensor_wrefs.items()):
@@ -419,10 +421,7 @@ def _reap_expired_cpu_locked(*, sweep_all_watched: bool = False) -> None:
         return
     if sweep_all_watched:
         for _ in range(len(_WATCH_CPU_OWNERS)):
-            cdata = _WATCH_CPU_OWNERS.popleft()
-            if cdata not in _WATCH_CPU_SET:
-                continue
-            _WATCH_CPU_SET.discard(cdata)
+            cdata, _ = _WATCH_CPU_OWNERS.popitem(last=False)
             owner_state = _CPU_LIVE_OWNERS.get(cdata)
             if owner_state is None:
                 continue
@@ -430,8 +429,7 @@ def _reap_expired_cpu_locked(*, sweep_all_watched: bool = False) -> None:
             if swr.expired():
                 _evict_cpu_owner_locked(cdata, owner_state)
             elif not tensor_wrefs:
-                _WATCH_CPU_SET.add(cdata)
-                _WATCH_CPU_OWNERS.append(cdata)
+                _WATCH_CPU_OWNERS[cdata] = None
         return
 
     alive_probes = 0
@@ -442,10 +440,7 @@ def _reap_expired_cpu_locked(*, sweep_all_watched: bool = False) -> None:
             break
         if not _WATCH_CPU_OWNERS:
             break
-        cdata = _WATCH_CPU_OWNERS.popleft()
-        if cdata not in _WATCH_CPU_SET:
-            continue
-        _WATCH_CPU_SET.discard(cdata)
+        cdata, _ = _WATCH_CPU_OWNERS.popitem(last=False)
         owner_state = _CPU_LIVE_OWNERS.get(cdata)
         if owner_state is None:
             continue
@@ -454,8 +449,7 @@ def _reap_expired_cpu_locked(*, sweep_all_watched: bool = False) -> None:
             _evict_cpu_owner_locked(cdata, owner_state)
             expired_reaps += 1
         elif not tensor_wrefs:
-            _WATCH_CPU_SET.add(cdata)
-            _WATCH_CPU_OWNERS.append(cdata)
+            _WATCH_CPU_OWNERS[cdata] = None
             alive_probes += 1
 
 
@@ -628,7 +622,7 @@ def _get_cpu_varlen_cache(
                 if track_live:
                     if reused_wref is not None:
                         tensor_wrefs[tid] = reused_wref
-                        _WATCH_CPU_SET.discard(cdata)
+                        _WATCH_CPU_OWNERS.pop(cdata, None)
                     else:
                         need_wref = True
             else:
@@ -674,11 +668,9 @@ def _get_cpu_varlen_cache(
                 view_entries = OrderedDict()
                 tensor_wrefs = {}
                 _CPU_LIVE_OWNERS[cdata] = (swr, view_entries, tensor_wrefs)
-            for dead_tid in [k for k, w in tensor_wrefs.items() if w() is None]:
-                tensor_wrefs.pop(dead_tid, None)
             tensor_wrefs[tid] = tensor_wref
             _CPU_TENSOR_LAST_CDATA[tid] = (tensor_wref, cdata)
-            _WATCH_CPU_SET.discard(cdata)
+            _WATCH_CPU_OWNERS.pop(cdata, None)
             _update_cpu_live_view_locked(
                 cdata,
                 view_sig,
@@ -702,9 +694,7 @@ def _cu_storage_key(
 
 
 def _watch_bwd_owner_locked(cdata: int) -> None:
-    if cdata not in _WATCH_BWD_SET:
-        _WATCH_BWD_SET.add(cdata)
-        _WATCH_BWD_OWNERS.append(cdata)
+    _WATCH_BWD_OWNERS[cdata] = None
 
 
 def _evict_bwd_owner_locked(
@@ -717,7 +707,7 @@ def _evict_bwd_owner_locked(
 ) -> None:
     swr, view_keys, tensor_wrefs = owner_state
     _BWD_LIVE_OWNERS.pop(cdata, None)
-    _WATCH_BWD_SET.discard(cdata)
+    _WATCH_BWD_OWNERS.pop(cdata, None)
     for key in tuple(view_keys.values()):
         entry = _BWD_CU_CACHE.get(key)
         if entry is not None and entry[0] == cdata and entry[2] is swr:
@@ -759,10 +749,7 @@ def _reap_expired_bwd_locked(*, sweep_all_watched: bool = False) -> None:
         return
     if sweep_all_watched:
         for _ in range(len(_WATCH_BWD_OWNERS)):
-            cdata = _WATCH_BWD_OWNERS.popleft()
-            if cdata not in _WATCH_BWD_SET:
-                continue
-            _WATCH_BWD_SET.discard(cdata)
+            cdata, _ = _WATCH_BWD_OWNERS.popitem(last=False)
             owner_state = _BWD_LIVE_OWNERS.get(cdata)
             if owner_state is None:
                 continue
@@ -770,8 +757,7 @@ def _reap_expired_bwd_locked(*, sweep_all_watched: bool = False) -> None:
             if swr.expired():
                 _evict_bwd_owner_locked(cdata, owner_state)
             elif not tensor_wrefs:
-                _WATCH_BWD_SET.add(cdata)
-                _WATCH_BWD_OWNERS.append(cdata)
+                _WATCH_BWD_OWNERS[cdata] = None
         return
 
     alive_probes = 0
@@ -782,10 +768,7 @@ def _reap_expired_bwd_locked(*, sweep_all_watched: bool = False) -> None:
             break
         if not _WATCH_BWD_OWNERS:
             break
-        cdata = _WATCH_BWD_OWNERS.popleft()
-        if cdata not in _WATCH_BWD_SET:
-            continue
-        _WATCH_BWD_SET.discard(cdata)
+        cdata, _ = _WATCH_BWD_OWNERS.popitem(last=False)
         owner_state = _BWD_LIVE_OWNERS.get(cdata)
         if owner_state is None:
             continue
@@ -794,8 +777,7 @@ def _reap_expired_bwd_locked(*, sweep_all_watched: bool = False) -> None:
             _evict_bwd_owner_locked(cdata, owner_state)
             expired_reaps += 1
         elif not tensor_wrefs:
-            _WATCH_BWD_SET.add(cdata)
-            _WATCH_BWD_OWNERS.append(cdata)
+            _WATCH_BWD_OWNERS[cdata] = None
             alive_probes += 1
 
 
@@ -880,7 +862,7 @@ def _publish_bwd_cu_cache(
             _insert_bwd_entry_locked(cdata, view_sig, key, swr, view_keys, op_cache, bwd_limit)
             if reused_wref is not None:
                 tensor_wrefs[tid] = reused_wref
-                _WATCH_BWD_SET.discard(cdata)
+                _WATCH_BWD_OWNERS.pop(cdata, None)
                 return
             need_wref = True
         else:
@@ -921,11 +903,9 @@ def _publish_bwd_cu_cache(
             view_keys = {}
             tensor_wrefs = {}
             _BWD_LIVE_OWNERS[cdata] = (swr, view_keys, tensor_wrefs)
-        for dead_tid in [k for k, w in tensor_wrefs.items() if w() is None]:
-            tensor_wrefs.pop(dead_tid, None)
         tensor_wrefs[tid] = tensor_wref
         _BWD_TENSOR_LAST_CDATA[tid] = (tensor_wref, cdata)
-        _WATCH_BWD_SET.discard(cdata)
+        _WATCH_BWD_OWNERS.pop(cdata, None)
         _insert_bwd_entry_locked(cdata, view_sig, key, swr, view_keys, op_cache, bwd_limit)
 
 
@@ -990,7 +970,9 @@ def _varlen_meta_token_op(
 ) -> torch.Tensor:
     token = empty_dummy(cu_seqlens, dtype=torch.int8)
     if _tensor_cache_max_size() > 0:
-        _bind_op_cache(token, _OpCache(), _cu_identity_key(cu_seqlens, allow_inference=True))
+        cu_key = _cu_identity_key(cu_seqlens, allow_inference=True)
+        if cu_key is not None:
+            _bind_op_cache(token, _OpCache(), cu_key)
     return token
 
 
@@ -1184,6 +1166,7 @@ def custom_op_ctx(
     cu_seqlens: torch.Tensor | None = None,
     cu_seqlens_cpu: torch.Tensor | None = None,
     for_backward: bool = False,
+    save_for_bwd: bool | None = None,
 ) -> Iterator[None]:
     """Enter the input tensor's device context, optionally disabling autocast, and
     scope `@tensor_cache` lookups to a safe varlen metadata cache.
@@ -1195,30 +1178,41 @@ def custom_op_ctx(
     an eligible `cu_seqlens_cpu`, metadata is shared across stacked training
     layers, forward-only `no_grad`/`inference_mode` layers, and separately
     compiled blocks on the same execution stream via the stream-local,
-    content-verified cache (`_CPU_VARLEN_CACHE` + `_CPU_VARLEN_LIVE`, zero
-    device sync, immune to Inductor buffer reuse, `Tensor.set_()`, and in-place
-    mutation; bounded to `max(1024, FLA_TENSOR_CACHE_SIZE * 256)` live views per
-    backing storage). When `cu_seqlens` is device-only without `cu_seqlens_cpu`
-    (or oversized), forward ops use the stream-local, SSA-scoped `meta_token`
-    cache (merged across stacked training layers in one compiled graph by
-    AOTAutograd's joint-graph FX CSE) and publish it to the stream-local
-    backward-only `_BWD_CU_CACHE` (bounded to
-    `max(1024, FLA_TENSOR_CACHE_SIZE * 256)` entries) so backward ops reuse it
+    content-verified bounded LRU cache (`_CPU_VARLEN_CACHE`, zero device sync,
+    immune to Inductor buffer reuse, `Tensor.set_()`, and in-place mutation).
+    Only training forwards (`save_for_bwd=True`, or grad-enabled direct contexts
+    outside `inference_mode`) additionally retain live-storage entries in
+    `_CPU_VARLEN_LIVE` (bounded to `max(1024, FLA_TENSOR_CACHE_SIZE * 256)`
+    views per backing storage) or publish device-only/oversized entries to
+    `_BWD_CU_CACHE` (bounded to `max(1024, FLA_TENSOR_CACHE_SIZE * 256)`
+    entries); forward-only inference stays bounded by `FLA_TENSOR_CACHE_SIZE`
+    without retaining training-lifetime metadata. When `cu_seqlens` is
+    device-only without `cu_seqlens_cpu` (or oversized), forward ops use the
+    stream-local, SSA-scoped `meta_token` cache (merged across stacked training
+    layers in one compiled graph by AOTAutograd's joint-graph FX CSE) and, when
+    backward is needed, publish it to `_BWD_CU_CACHE` so backward ops reuse it
     without saving `meta_token` in `ctx.save_for_backward` (keeping AOTAutograd's
     donated-buffer set untouched for `retain_graph=True` switching). Exceeding
-    that many simultaneously in-flight live views or `_BWD_CU_CACHE` entries
-    evicts the oldest entry and may rebuild metadata in backward (which on
-    device-only inputs can incur a host synchronization unless `cu_seqlens_cpu`
-    or precomputed `chunk_indices` is passed). For zero-sync sharing across
-    stacked inference layers or separately compiled blocks on accelerators, pass
-    `cu_seqlens_cpu` or precomputed `chunk_indices`. Dense ops receive a fresh
-    per-invocation cache isolated from Inductor buffer reuse.
+    the live-view or `_BWD_CU_CACHE` bound evicts the oldest entry and may
+    rebuild metadata in backward (which on device-only inputs can incur a host
+    synchronization unless `cu_seqlens_cpu` or precomputed `chunk_indices` is
+    passed). For zero-sync sharing across stacked inference layers or separately
+    compiled blocks on accelerators, pass `cu_seqlens_cpu` or precomputed
+    `chunk_indices`. Dense ops receive a fresh per-invocation cache isolated from
+    Inductor buffer reuse.
     """
     with contextlib.ExitStack() as stack:
         stack.enter_context(custom_device_ctx(ref.device.index))
         device_type = ref.device.type
         if disable_autocast and device_type != 'meta':
             stack.enter_context(torch.amp.autocast(device_type=device_type, enabled=False))
+
+        if for_backward or torch.is_inference_mode_enabled():
+            track_live = False
+        elif save_for_bwd is not None:
+            track_live = bool(save_for_bwd)
+        else:
+            track_live = torch.is_grad_enabled()
 
         op_cache: dict[Any, Any] | None = None
         verified_cu: torch.Tensor | None = None
@@ -1228,7 +1222,7 @@ def custom_op_ctx(
             op_cache = _get_cpu_varlen_cache(
                 cu_seqlens,
                 cu_seqlens_cpu,
-                track_live=not for_backward,
+                track_live=track_live,
                 ref_device=ref.device,
             )
             if op_cache is not None:
@@ -1239,16 +1233,20 @@ def custom_op_ctx(
                 if op_cache is not None:
                     verified_cu = cu_seqlens
             else:
-                op_cache, cu_verified = _lookup_op_cache(meta_token, cu_seqlens)
+                op_cache, cu_verified = _lookup_op_cache(
+                    meta_token,
+                    cu_seqlens,
+                    ref_device=ref.device,
+                )
                 if op_cache is None:
                     op_cache = _OpCache()
                     verified_cu = cu_seqlens
                 elif cu_verified:
                     verified_cu = cu_seqlens
-                if verified_cu is cu_seqlens:
+                if track_live and verified_cu is cu_seqlens:
                     publish_cu = cu_seqlens
         elif meta_token is not None:
-            op_cache, _ = _lookup_op_cache(meta_token)
+            op_cache, _ = _lookup_op_cache(meta_token, ref_device=ref.device)
 
         if op_cache is None:
             op_cache = _OpCache()

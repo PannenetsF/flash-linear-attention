@@ -1300,7 +1300,7 @@ def _chunk_rwkv6_fwd_op(
     save_for_bwd: bool,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
         q, k, v, g, u, initial_state, cu_seqlens = map(
             make_contiguous,
             (q, k, v, g, u, initial_state, cu_seqlens),

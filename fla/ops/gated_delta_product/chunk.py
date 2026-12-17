@@ -197,7 +197,7 @@ def _chunk_gated_delta_product_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
         if cu_seqlens is not None:
             if chunk_indices is None:
                 chunk_indices = prepare_chunk_indices(

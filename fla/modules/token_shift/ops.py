@@ -16,7 +16,14 @@ import triton.language as tl
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.utils import IS_AMD, IS_NPU, autotune_cache_kwargs, input_guard
-from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous, varlen_meta_token
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -310,9 +317,16 @@ def _token_shift_fwd_op(
     chunk_indices: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_size: int,
+    save_for_bwd: bool = True,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(x, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
+    with custom_op_ctx(
+        x,
+        meta_token=meta_token,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        save_for_bwd=save_for_bwd,
+    ):
         x, cu_seqlens, cache, chunk_indices = make_contiguous(x, cu_seqlens, cache, chunk_indices)
         y, cache_out = token_shift_fwd(
             x=x,
@@ -328,7 +342,7 @@ def _token_shift_fwd_op(
 
 @_token_shift_fwd_op.register_fake
 def _token_shift_fwd_fake(
-    x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu, chunk_size, meta_token=None,
+    x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu, chunk_size, save_for_bwd=True, meta_token=None,
 ):
     B, _T, D = x.shape
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -373,7 +387,7 @@ def _token_shift_bwd_fake(
 
 
 def _token_shift_setup_context(ctx, inputs, output):
-    x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu, chunk_size, _meta_token = inputs
+    x, cu_seqlens, cache, output_cache, chunk_indices, cu_seqlens_cpu, chunk_size, _save_for_bwd, _meta_token = inputs
     _y, cache_out = output
     ctx.set_materialize_grads(False)
     if not output_cache:
@@ -396,7 +410,7 @@ def _token_shift_backward(ctx, dy, dcache_out):
     dx, dcache = _token_shift_bwd_op(
         dy, dcache_out, cu_seqlens, cu_seqlens_cpu, chunk_indices, ctx.output_dcache, ctx.chunk_size,
     )
-    return dx, None, dcache if ctx.output_dcache else None, None, None, None, None, None
+    return dx, None, dcache if ctx.output_dcache else None, None, None, None, None, None, None
 
 
 _token_shift_fwd_op.register_autograd(
@@ -459,7 +473,16 @@ def token_shift(
     else:
         meta_token = varlen_meta_token(cu_seqlens, cu_seqlens_cpu) if chunk_indices is None else None
         y, cache_out = call_contiguous_op(
-            _token_shift_fwd_op, x, cu_seqlens, cache, bool(output_cache), chunk_indices, cu_seqlens_cpu, 64, meta_token,
+            _token_shift_fwd_op,
+            x,
+            cu_seqlens,
+            cache,
+            bool(output_cache),
+            chunk_indices,
+            cu_seqlens_cpu,
+            64,
+            needs_backward(x, cache),
+            meta_token,
         )
     if output_cache:
         return y, cache_out

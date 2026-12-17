@@ -632,7 +632,7 @@ def _fused_chunk_fwd_op(
     save_for_bwd: bool,
     meta_token: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, save_for_bwd=save_for_bwd):
         q, k, v, g, g_gamma, initial_state, cu_seqlens = make_contiguous(
             q, k, v, g, g_gamma, initial_state, cu_seqlens,
         )

@@ -263,7 +263,7 @@ def _chunk_gdn2_fwd_op(
     torch.Tensor,
     torch.Tensor,
 ]:
-    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
         if return_intermediate_states:
             assert torch.is_inference_mode_enabled(), 'return_intermediate_states is only allowed in inference mode'
         q, k, v, g, b, w, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices = map(

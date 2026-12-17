@@ -15,7 +15,13 @@ import torch.nn.functional as F
 from fla.ops.cp.comm import send_recv, send_recv_zigzag
 from fla.ops.utils import prepare_chunk_indices
 from fla.utils import input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, varlen_meta_token
+from fla.utils.custom_op import (
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -33,11 +39,18 @@ def _causal_conv1d_cp_fwd_op(
     cu_seqlens_cpu: torch.Tensor | None,
     chunk_indices: torch.Tensor | None,
     chunk_size: int,
+    save_for_bwd: bool = True,
     meta_token: torch.Tensor | None = None,
 ) -> torch.Tensor:
     from fla.modules.causal_conv1d.ops import _has_non_standard_layout, causal_conv1d_fwd
 
-    with custom_op_ctx(x, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu):
+    with custom_op_ctx(
+        x,
+        meta_token=meta_token,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        save_for_bwd=save_for_bwd,
+    ):
         weight, bias, residual, initial_state, cu_seqlens, chunk_indices = make_contiguous(
             weight, bias, residual, initial_state, cu_seqlens, chunk_indices,
         )
@@ -64,7 +77,7 @@ def _causal_conv1d_cp_fwd_op(
 @_causal_conv1d_cp_fwd_op.register_fake
 def _causal_conv1d_cp_fwd_fake(
     x, weight, bias, residual, initial_state, activation,
-    cu_seqlens, cu_seqlens_cpu, chunk_indices, chunk_size, meta_token=None,
+    cu_seqlens, cu_seqlens_cpu, chunk_indices, chunk_size, save_for_bwd=True, meta_token=None,
 ):
     return torch.empty_like(x, memory_format=torch.contiguous_format)
 
@@ -131,7 +144,7 @@ def _causal_conv1d_cp_bwd_fake(
 def _causal_conv1d_cp_setup_context(ctx, inputs, output):
     (
         x, weight, bias, residual, initial_state, activation,
-        cu_seqlens, cu_seqlens_cpu, chunk_indices, chunk_size, _meta_token,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, chunk_size, _save_for_bwd, _meta_token,
     ) = inputs
     ctx.set_materialize_grads(False)
     ctx.save_for_backward(x, weight, bias, residual, initial_state, cu_seqlens, cu_seqlens_cpu, chunk_indices)
@@ -157,6 +170,7 @@ def _causal_conv1d_cp_backward(ctx, dy):
         db if ctx.has_bias else None,
         dy if ctx.has_residual else None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -302,5 +316,6 @@ def causal_conv1d_cp(
         cu_seqlens_cpu,
         chunk_indices,
         int(chunk_size),
+        needs_backward(x, weight, bias, residual, initial_state),
         meta_token,
     )

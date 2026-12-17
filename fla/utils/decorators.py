@@ -306,13 +306,17 @@ def tensor_cache(
     Inside a ``custom_op_ctx`` invocation, lookups are scoped to a stream-local varlen metadata cache
     rather than sharing the global queue, avoiding Inductor buffer-reuse aliasing and cross-stream hazards.
     For CPU ``cu_seqlens`` (``numel <= 65536``) or accelerator ``cu_seqlens`` paired with ``cu_seqlens_cpu``,
-    metadata is shared across stacked forward layers and recovered in backward via the content-verified
-    live cache (bounded per backing storage to ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)`` views).
-    For device-only or oversized ``cu_seqlens``, forward layers within one compiled training graph share
-    an SSA-scoped ``meta_token`` cache and publish to the backward-only ``_BWD_CU_CACHE`` (bounded to
-    ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)`` entries; exceeding that many simultaneously in-flight
-    entries evicts the oldest entry and may rebuild metadata in backward, which on device-only inputs
-    can incur a host synchronization unless ``cu_seqlens_cpu`` or precomputed ``chunk_indices`` is passed).
+    metadata is shared across stacked forward layers via a ``FLA_TENSOR_CACHE_SIZE``-bounded LRU; training
+    forwards (``save_for_bwd=True``) additionally retain entries in the content-verified live cache (bounded
+    per backing storage to ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)`` views) so backward recovers them without
+    rebuilding, while forward-only inference (``save_for_bwd=False``, ``no_grad``, ``inference_mode``) stays
+    strictly bounded by ``FLA_TENSOR_CACHE_SIZE`` with zero live-storage retention.
+    For device-only or oversized ``cu_seqlens``, forward layers within one compiled graph share
+    an SSA-scoped ``meta_token`` cache (fail-closed when stream identity is unknown), and training forwards
+    publish to the backward-only ``_BWD_CU_CACHE`` (bounded to ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)``
+    entries; exceeding that many simultaneously in-flight entries evicts the oldest entry and may rebuild
+    metadata in backward, which on device-only inputs can incur a host synchronization unless
+    ``cu_seqlens_cpu`` or precomputed ``chunk_indices`` is passed).
 
     Calls with inference tensor inputs bypass the cache because those tensors have no mutation counter.
     Dynamic metadata in captured graphs must use graph-compatible preparation, such as ``prepare_chunk_indices_static``.
