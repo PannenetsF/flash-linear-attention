@@ -303,9 +303,16 @@ def tensor_cache(
     On a hit the cached result is returned; on a miss ``fn`` is invoked and a new entry is appended,
     evicting the oldest when the queue is full.
 
-    Inside a ``custom_op_ctx`` invocation, lookups are isolated to that invocation's metadata cache
-    (and carried to its paired backward pass via ``meta_token``) rather than sharing the global queue,
-    avoiding Inductor buffer-reuse aliasing and cross-microbatch cache eviction.
+    Inside a ``custom_op_ctx`` invocation, lookups are scoped to a stream-local varlen metadata cache
+    rather than sharing the global queue, avoiding Inductor buffer-reuse aliasing and cross-stream hazards.
+    For CPU ``cu_seqlens`` (``numel <= 65536``) or accelerator ``cu_seqlens`` paired with ``cu_seqlens_cpu``,
+    metadata is shared across stacked forward layers and recovered in backward via the content-verified
+    live cache (bounded per backing storage to ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)`` views).
+    For device-only or oversized ``cu_seqlens``, forward layers within one compiled training graph share
+    an SSA-scoped ``meta_token`` cache and publish to the backward-only ``_BWD_CU_CACHE`` (bounded to
+    ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)`` entries; exceeding that many simultaneously in-flight
+    entries evicts the oldest entry and may rebuild metadata in backward, which on device-only inputs
+    can incur a host synchronization unless ``cu_seqlens_cpu`` or precomputed ``chunk_indices`` is passed).
 
     Calls with inference tensor inputs bypass the cache because those tensors have no mutation counter.
     Dynamic metadata in captured graphs must use graph-compatible preparation, such as ``prepare_chunk_indices_static``.

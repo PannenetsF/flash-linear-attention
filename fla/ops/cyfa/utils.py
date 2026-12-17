@@ -140,13 +140,14 @@ def prepare_cu_seqlens(
     batch_size: int,
     seq_len: int,
     device: torch.device,
+    defer_length_check: bool = False,
 ) -> torch.LongTensor | None:
     if cu_seqlens is None:
         return None
     if batch_size != 1:
         raise ValueError("Packed variable-length inputs must have batch size 1.")
     cu_seqlens = cu_seqlens.to(device=device, dtype=torch.long).contiguous()
-    if not torch.compiler.is_compiling() and int(cu_seqlens[-1].item()) != seq_len:
+    if not defer_length_check and int(cu_seqlens[-1].item()) != seq_len:
         raise ValueError("Packed sequence length does not match `cu_seqlens`.")
     return cu_seqlens
 

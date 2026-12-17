@@ -2238,6 +2238,7 @@ def chunk_cyfa(
         batch_size=q.shape[0],
         seq_len=q.shape[1],
         device=q.device,
+        defer_length_check=torch.compiler.is_compiling(),
     )
     _, _, n_heads, d_k = q.shape
     d_v = v.shape[-1]

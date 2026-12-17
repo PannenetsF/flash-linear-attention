@@ -2877,12 +2877,15 @@ def test_bwd_cu_cache_bounded_finalizers_on_repeated_publish_and_eviction():
     from fla.utils.custom_op import (
         _BWD_CU_CACHE,
         _BWD_LIVE_OWNERS,
+        _BWD_TENSOR_LAST_CDATA,
         _lookup_bwd_cu_cache,
         _publish_bwd_cu_cache,
+        _varlen_live_limit,
     )
 
     _BWD_CU_CACHE.clear()
     _BWD_LIVE_OWNERS.clear()
+    _BWD_TENSOR_LAST_CDATA.clear()
     gc.collect()
 
     def _count_finalizers_for(obj) -> int:
@@ -2907,7 +2910,7 @@ def test_bwd_cu_cache_bounded_finalizers_on_repeated_publish_and_eviction():
     assert weakref.getweakrefcount(cu) == 1
 
     # Exceeding bwd_limit detaches evicted tensors' weakrefs immediately.
-    bwd_limit = max(64, utils.FLA_TENSOR_CACHE_SIZE * 16)
+    bwd_limit = _varlen_live_limit(utils.FLA_TENSOR_CACHE_SIZE)
     tensors = [torch.tensor([0, i + 1, i + 2], dtype=torch.long) for i in range(bwd_limit + 20)]
     for idx, t in enumerate(tensors):
         _publish_bwd_cu_cache(t, {"idx": idx})
@@ -3437,3 +3440,363 @@ def test_bwd_cu_cache_temporary_view_and_post_gc_alias_safety(
     gc.collect()
     assert len(cop._BWD_CU_CACHE) == 0
     assert len(cop._BWD_LIVE_OWNERS) == 0
+
+
+def test_tensor_set_storage_swap_no_unbounded_cache_retention():
+    """Repeated `Tensor.set_()` storage swaps on a persistent `cu_seqlens` must
+    retire expired storages immediately without waiting for Python tensor death,
+    while preserving live aliases and C++-only references."""
+    import gc
+    import weakref
+
+    from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
+    from fla.utils import custom_op as cop
+
+    cop._CPU_VARLEN_CACHE.clear()
+    cop._CPU_VARLEN_LIVE.clear()
+    cop._CPU_LIVE_OWNERS.clear()
+    cop._CPU_TENSOR_LAST_CDATA.clear()
+    cop._WATCH_CPU_OWNERS.clear()
+    cop._WATCH_CPU_SET.clear()
+    cop._BWD_CU_CACHE.clear()
+    cop._BWD_LIVE_OWNERS.clear()
+    cop._BWD_TENSOR_LAST_CDATA.clear()
+    cop._WATCH_BWD_OWNERS.clear()
+    cop._WATCH_BWD_SET.clear()
+    gc.collect()
+
+    ref = torch.empty(1)
+    cu = torch.tensor([0, 1, 256], dtype=torch.long)
+    for step in range(1, 257):
+        cu.set_(torch.tensor([0, step, 256], dtype=torch.long))
+        with cop.custom_op_ctx(ref, cu_seqlens=cu):
+            prepare_chunk_indices(cu, 64)
+            prepare_chunk_offsets(cu, 64)
+    gc.collect()
+    assert len(cop._CPU_VARLEN_LIVE) == 1
+    assert len(cop._CPU_LIVE_OWNERS) == 1
+    assert sum(1 for swr, _, _ in cop._CPU_LIVE_OWNERS.values() if swr.expired()) == 0
+    assert weakref.getweakrefcount(cu) == 1
+
+    # Preserves valid alias when `cu.set_()` swaps away from shared storage.
+    shared = torch.tensor([0, 16, 256], dtype=torch.long)
+    alias = shared.view(-1)
+    cu.set_(shared)
+    del shared
+    with cop.custom_op_ctx(ref, cu_seqlens=cu):
+        idx_before = prepare_chunk_indices(cu, 64)
+    cu.set_(torch.tensor([0, 32, 256], dtype=torch.long))
+    with cop.custom_op_ctx(ref, cu_seqlens=cu):
+        prepare_chunk_indices(cu, 64)
+    gc.collect()
+    assert len(cop._CPU_LIVE_OWNERS) == 2
+    with cop.custom_op_ctx(ref, cu_seqlens=alias):
+        idx_alias = prepare_chunk_indices(alias, 64)
+    assert idx_alias is idx_before
+    del alias
+    gc.collect()
+    assert len(cop._CPU_LIVE_OWNERS) == 1
+
+    # Cross-path `set_()` (small CPU -> oversized CPU) detaches old CPU owner.
+    cu.set_(torch.arange(65600, dtype=torch.long))
+    with cop.custom_op_ctx(ref, cu_seqlens=cu):
+        prepare_chunk_indices(cu, 64)
+    gc.collect()
+    assert len(cop._CPU_LIVE_OWNERS) == 0
+    assert len(cop._BWD_LIVE_OWNERS) == 1
+
+    # Repeated `set_()` on oversized BWD path keeps 1 entry and 0 expired owners.
+    for step in range(1, 65):
+        t = torch.arange(65600, dtype=torch.long)
+        t[-1] = 65600 + step
+        cu.set_(t)
+        with cop.custom_op_ctx(ref, cu_seqlens=cu):
+            prepare_chunk_indices(cu, 64)
+    gc.collect()
+    assert len(cop._BWD_CU_CACHE) == 1
+    assert len(cop._BWD_LIVE_OWNERS) == 1
+    assert sum(1 for swr, _, _ in cop._BWD_LIVE_OWNERS.values() if swr.expired()) == 0
+    assert weakref.getweakrefcount(cu) == 1
+
+    del cu, t
+    gc.collect()
+    assert len(cop._BWD_CU_CACHE) == 0
+    assert len(cop._BWD_LIVE_OWNERS) == 0
+
+
+def test_cyfa_recurrent_packed_length_validation_under_compile(monkeypatch):
+    """Compiled `fused_recurrent_cyfa` must still validate `cu_seqlens[-1] == seq_len`
+    rather than skipping the check globally inside `prepare_cu_seqlens`."""
+    import fla.ops.cyfa.fused_recurrent as fr_mod
+    from fla.ops.cyfa.fused_recurrent import fused_recurrent_cyfa
+    from fla.ops.cyfa.utils import prepare_cu_seqlens
+
+    # Helper validates under compiling=True unless defer_length_check=True (chunk path).
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    for bad_cu in ([0, 2, 3], [0, 2, 5]):
+        bad = torch.tensor(bad_cu, dtype=torch.long)
+        with pytest.raises(ValueError, match="cu_seqlens"):
+            prepare_cu_seqlens(bad, batch_size=1, seq_len=4, device=torch.device("cpu"))
+        out = prepare_cu_seqlens(
+            bad,
+            batch_size=1,
+            seq_len=4,
+            device=torch.device("cpu"),
+            defer_length_check=True,
+        )
+        assert torch.equal(out, bad)
+    monkeypatch.undo()
+
+    # Public `fused_recurrent_cyfa` wrapper across eager, aot_eager, and inductor.
+    B, T, H, K, V, C = 1, 4, 2, 8, 8, 1
+    q = torch.randn(B, T, H, K)
+    k = torch.randn(B, T, H, K)
+    v = torch.randn(B, T, H, V)
+    g = torch.randn(B, T, H)
+    delta = torch.randn(B, T, H)
+    beta = torch.randn(B, T, H)
+    readout = torch.randn(H, C, C)
+    qw = torch.ones(K)
+    kw = torch.ones(K)
+
+    orig_validate = fr_mod.validate_cyfa_inputs
+
+    def _cpu_validate(*args, **kwargs):
+        kwargs["require_cuda"] = False
+        return orig_validate(*args, **kwargs)
+
+    def _stub_qk_norm(q_in, k_in, *args, **kwargs):
+        return q_in, k_in, torch.ones(q_in.shape[:-1]), torch.ones(k_in.shape[:-1])
+
+    def _stub_fused_fwd(*args, **kwargs):
+        return torch.zeros_like(args[5]), None
+
+    monkeypatch.setattr(fr_mod, "validate_cyfa_inputs", _cpu_validate)
+    monkeypatch.setattr(fr_mod, "qk_rmsnorm_fwd", _stub_qk_norm)
+    monkeypatch.setattr(fr_mod.FusedRecurrentCyFAFunction, "apply", _stub_fused_fwd)
+
+    for backend in (None, "aot_eager", "inductor"):
+        torch._dynamo.reset()
+        fn = fused_recurrent_cyfa if backend is None else torch.compile(fused_recurrent_cyfa, backend=backend)
+        o, _ = fn(q, k, v, g, delta, beta, readout, qw, kw, 1e-5, 1e-5, cu_seqlens=torch.tensor([0, 2, 4]))
+        assert o.shape == v.shape
+        for bad_cu in ([0, 2, 3], [0, 2, 5]):
+            with pytest.raises(ValueError, match="cu_seqlens"):
+                fn(q, k, v, g, delta, beta, readout, qw, kw, 1e-5, 1e-5, cu_seqlens=torch.tensor(bad_cu))
+
+
+def test_varlen_metadata_cache_stream_local_isolation(monkeypatch):
+    """Accelerator varlen metadata caches must be stream-local (and fail closed
+    when stream identity is unavailable) across CPU-mirror, meta_token, and BWD caches."""
+    from types import SimpleNamespace
+
+    from fla.ops.utils.index import prepare_chunk_indices
+    from fla.utils import custom_op as cop
+
+    # `_current_stream_key` extracts distinct stream identities from backend streams.
+    fake_streams = {
+        "a": SimpleNamespace(stream_id=7, cuda_stream=0x1000),
+        "b": SimpleNamespace(stream_id=8, cuda_stream=0x2000),
+    }
+    active = ["a"]
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: fake_streams[active[0]])
+    k_a = cop._current_stream_key(torch.device("cuda:0"))
+    active[0] = "b"
+    k_b = cop._current_stream_key(torch.device("cuda:0"))
+    assert k_a == (7, 0x1000)
+    assert k_b == (8, 0x2000)
+    assert k_a != k_b
+    assert cop._current_stream_key(torch.device("cpu")) == 0
+    monkeypatch.undo()
+
+    # Stream-local isolation across `_CPU_VARLEN_CACHE`, `_OP_CACHE_STORE`, and `_BWD_CU_CACHE`.
+    ref = torch.empty(1)
+    stream_id = [101]
+    monkeypatch.setattr(cop, "_current_stream_key", lambda dev: stream_id[0])
+
+    cu1 = torch.tensor([0, 4, 8], dtype=torch.long)
+    cu2 = torch.tensor([0, 4, 8], dtype=torch.long)
+    with cop.custom_op_ctx(ref, cu_seqlens=cu1):
+        idx_a1 = prepare_chunk_indices(cu1, 4)
+    with cop.custom_op_ctx(ref, cu_seqlens=cu2):
+        idx_a2 = prepare_chunk_indices(cu2, 4)
+    assert idx_a1 is idx_a2
+
+    stream_id[0] = 202
+    with cop.custom_op_ctx(ref, cu_seqlens=cu2):
+        idx_b = prepare_chunk_indices(cu2, 4)
+    assert idx_b is not idx_a1
+
+    # `_OP_CACHE_STORE` + `_BWD_CU_CACHE` also isolate by stream.
+    stream_id[0] = 101
+    token = cop._varlen_meta_token_op(cu1, None)
+    hit_same, verified_same = cop._lookup_op_cache(token, cu1)
+    assert hit_same is not None and verified_same
+    cop._publish_bwd_cu_cache(cu1, {"stream": 101})
+    assert cop._lookup_bwd_cu_cache(cu1) == {"stream": 101}
+
+    stream_id[0] = 202
+    hit_other, verified_other = cop._lookup_op_cache(token, cu1)
+    assert hit_other is None and not verified_other
+    assert cop._lookup_bwd_cu_cache(cu1) is None
+
+    # Fail closed when stream cannot be determined.
+    stream_id[0] = None
+    with cop.custom_op_ctx(ref, cu_seqlens=cu1):
+        idx_n1 = prepare_chunk_indices(cu1, 4)
+    with cop.custom_op_ctx(ref, cu_seqlens=cu1):
+        idx_n2 = prepare_chunk_indices(cu1, 4)
+    assert idx_n1 is not idx_n2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_varlen_metadata_cache_cuda_two_stream_isolation():
+    """Two distinct CUDA streams with distinct input storages and identical
+    `cu_seqlens_cpu` mirrors must not share unsynchronized device metadata."""
+    from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
+    from fla.utils.custom_op import custom_op_ctx
+
+    device = torch.device("cuda")
+    ref = torch.empty(1, device=device)
+    cu_cpu = torch.tensor([0, 32, 64], dtype=torch.long)
+    cu_a = cu_cpu.to(device)
+    cu_b = cu_cpu.to(device)
+
+    stream_a = torch.cuda.Stream(device=device)
+    stream_b = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream_a):
+        with custom_op_ctx(ref, cu_seqlens=cu_a, cu_seqlens_cpu=cu_cpu):
+            idx_a = prepare_chunk_indices(cu_a, 16)
+            off_a = prepare_chunk_offsets(cu_a, 16)
+        with custom_op_ctx(ref, cu_seqlens=cu_b, cu_seqlens_cpu=cu_cpu):
+            idx_a_reuse = prepare_chunk_indices(cu_b, 16)
+            off_a_reuse = prepare_chunk_offsets(cu_b, 16)
+    with torch.cuda.stream(stream_b), custom_op_ctx(ref, cu_seqlens=cu_b, cu_seqlens_cpu=cu_cpu):
+        idx_b = prepare_chunk_indices(cu_b, 16)
+        off_b = prepare_chunk_offsets(cu_b, 16)
+    torch.cuda.synchronize(device)
+
+    assert idx_a is idx_a_reuse
+    assert off_a is off_a_reuse
+    assert idx_b is not idx_a
+    assert off_b is not off_a
+    assert torch.equal(idx_b, idx_a)
+    assert torch.equal(off_b, off_a)
+
+
+def test_watched_storages_o1_amortized_reaping():
+    """Temporary views backed by persistent storages move to `_WATCH_CPU_OWNERS`
+    and probe only `_WATCH_PROBE_BUDGET` alive entries per cache lookup (O(1)),
+    while `gc.collect()` reclaims all expired watched owners immediately."""
+    import gc
+
+    from fla.ops.utils.index import prepare_chunk_indices
+    from fla.utils import custom_op as cop
+
+    cop._CPU_VARLEN_CACHE.clear()
+    cop._CPU_VARLEN_LIVE.clear()
+    cop._CPU_LIVE_OWNERS.clear()
+    cop._CPU_TENSOR_LAST_CDATA.clear()
+    cop._WATCH_CPU_OWNERS.clear()
+    cop._WATCH_CPU_SET.clear()
+    gc.collect()
+
+    ref = torch.empty(1)
+    probe_cu = torch.tensor([0, 4, 8], dtype=torch.long)
+    with cop.custom_op_ctx(ref, cu_seqlens=probe_cu):
+        prepare_chunk_indices(probe_cu, 4)
+
+    bases = [torch.tensor([0, 4, 8], dtype=torch.long) for _ in range(128)]
+    for b in bases:
+        with cop.custom_op_ctx(ref, cu_seqlens=b.view(-1)):
+            prepare_chunk_indices(b.view(-1), 4)
+    del b
+
+    # Drain newly dead view notifications into `_WATCH_CPU_OWNERS`.
+    cop._get_cpu_varlen_cache(probe_cu, None, track_live=True)
+    assert len(cop._WATCH_CPU_OWNERS) == 128
+
+    # Each lookup rotates at most `_WATCH_PROBE_BUDGET` alive entries (strict O(1)).
+    before = list(cop._WATCH_CPU_OWNERS)
+    cop._get_cpu_varlen_cache(probe_cu, None, track_live=True)
+    after = list(cop._WATCH_CPU_OWNERS)
+    budget = cop._WATCH_PROBE_BUDGET
+    assert after == before[budget:] + before[:budget]
+
+    # Deleting the backing storages + GC sweeps and reclaims all watched owners.
+    del bases
+    gc.collect()
+    assert len(cop._WATCH_CPU_OWNERS) == 0
+    assert len(cop._WATCH_CPU_SET) == 0
+    assert len(cop._CPU_LIVE_OWNERS) == 1  # only `probe_cu`
+
+    del probe_cu
+    gc.collect()
+    assert len(cop._CPU_LIVE_OWNERS) == 0
+
+
+def test_inflight_65_views_and_oversized_zero_backward_rebuilds(monkeypatch):
+    """65 simultaneously in-flight compiled forwards followed by reverse-order
+    backwards must incur 0 backward metadata rebuilds for both shared-storage
+    row views and independent oversized CPU tensors."""
+    import gc
+
+    import fla.modules.token_shift.ops as ts_ops
+    from fla.ops.utils import index as index_mod
+
+    def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return x * 2.0, None
+
+    def fake_ts_bwd(dy, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **_kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return dy * 2.0, None
+
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+    monkeypatch.setattr(ts_ops, "token_shift_bwd", fake_ts_bwd)
+
+    orig_seg = index_mod._segmented_arange
+    counts = {"fwd": 0, "bwd": 0, "phase": "fwd"}
+
+    def counting_seg(*args, **kwargs):
+        counts[counts["phase"]] += 1
+        return orig_seg(*args, **kwargs)
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counting_seg)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(ts_ops.token_shift, backend="inductor", fullgraph=True)
+
+    # 1) 65 shared-storage row views.
+    rows = torch.zeros((65, 3), dtype=torch.long)
+    for i in range(65):
+        rows[i] = torch.tensor([0, 1 + (i % 7), 8], dtype=torch.long)
+    xs = [torch.randn(1, 8, 4, requires_grad=True) for _ in range(65)]
+    counts["fwd"] = counts["bwd"] = 0
+    counts["phase"] = "fwd"
+    ys = [compiled(xs[i], cu_seqlens=rows[i]) for i in range(65)]
+    counts["phase"] = "bwd"
+    for y in reversed(ys):
+        y.sum().backward()
+    assert counts["bwd"] == 0
+
+    del ys, xs, rows
+    gc.collect()
+
+    # 2) 65 independent oversized CPU tensors (exercises `_BWD_CU_CACHE` path).
+    cus = []
+    for i in range(65):
+        c = torch.zeros(65538, dtype=torch.long)
+        c[-2] = 1 + (i % 7)
+        c[-1] = 8
+        cus.append(c)
+    xs = [torch.randn(1, 8, 4, requires_grad=True) for _ in range(65)]
+    counts["fwd"] = counts["bwd"] = 0
+    counts["phase"] = "fwd"
+    ys = [compiled(xs[i], cu_seqlens=cus[i]) for i in range(65)]
+    counts["phase"] = "bwd"
+    for y in reversed(ys):
+        y.sum().backward()
+    assert counts["bwd"] == 0
