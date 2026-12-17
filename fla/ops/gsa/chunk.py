@@ -13,7 +13,15 @@ from fla.ops.gsa.gate import fused_additive_gate
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    pad_varlen_h,
+    unpad_varlen_h,
+    varlen_nt_max,
+)
 
 
 class ChunkGSAFunction(torch.autograd.Function):
@@ -167,6 +175,7 @@ def _chunk_gsa_fwd_op(
     checkpoint_level: int,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     chunk_size: int,
     save_for_bwd: bool,
 ) -> tuple[
@@ -181,21 +190,21 @@ def _chunk_gsa_fwd_op(
     torch.Tensor,
 ]:
     with custom_op_ctx(q):
-        q, k, v, s, g, hk0, hv0, cu_seqlens = map(
+        q, k, v, s, g, hk0, hv0, cu_seqlens, chunk_indices = map(
             make_contiguous,
-            (q, k, v, s, g, hk0, hv0, cu_seqlens),
+            (q, k, v, s, g, hk0, hv0, cu_seqlens, chunk_indices),
         )
-        chunk_indices = (
+        chunk_indices_eff = (
             prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-            if cu_seqlens is not None
-            else None
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
         )
         g_cumsum = chunk_local_cumsum(
             g=g,
             chunk_size=chunk_size,
             scale=RCP_LN2,
             cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
+            chunk_indices=chunk_indices_eff,
         )
         hk, hkt, ok, p, Av, hv, hvt, ov = chunk_gsa_fwd(
             q=q,
@@ -209,7 +218,7 @@ def _chunk_gsa_fwd_op(
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
+            chunk_indices=chunk_indices_eff,
         )
         hkt_out = hkt if hkt is not None else empty_dummy(q, torch.float32)
         hvt_out = hvt if hvt is not None else empty_dummy(q, torch.float32)
@@ -218,8 +227,17 @@ def _chunk_gsa_fwd_op(
             ok_out = ok
             p_out = p
             Av_out = Av
-            hk_out = hk if checkpoint_level <= 1 else empty_dummy(k)
-            hv_out = hv if checkpoint_level <= 1 else empty_dummy(s)
+            if checkpoint_level <= 1:
+                if cu_seqlens is not None and chunk_indices is None:
+                    nt_max = varlen_nt_max(q.shape[1], chunk_size, cu_seqlens)
+                    hk_out = pad_varlen_h(hk, nt_max)
+                    hv_out = pad_varlen_h(hv, nt_max)
+                else:
+                    hk_out = hk
+                    hv_out = hv
+            else:
+                hk_out = empty_dummy(k)
+                hv_out = empty_dummy(s)
         else:
             g_out = empty_dummy(g, torch.float32)
             ok_out = empty_dummy(s)
@@ -245,6 +263,7 @@ def _chunk_gsa_fwd_fake(
     checkpoint_level: int,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     chunk_size: int,
     save_for_bwd: bool,
 ) -> tuple[
@@ -273,7 +292,12 @@ def _chunk_gsa_fwd_fake(
         p = torch.empty_like(s, dtype=torch.float32)
         Av = q.new_empty(B, T, H, chunk_size, dtype=torch.float32)
         if checkpoint_level <= 1:
-            NT = (T + chunk_size - 1) // chunk_size if cu_seqlens is None else torch.library.get_ctx().new_dynamic_size()
+            if cu_seqlens is None:
+                NT = (T + chunk_size - 1) // chunk_size
+            elif chunk_indices is not None:
+                NT = chunk_indices.shape[0]
+            else:
+                NT = varlen_nt_max(T, chunk_size, cu_seqlens)
             hk = k.new_empty(B, NT, H, *k_dims)
             hv = s.new_empty(B, NT, H, *v_dims)
         else:
@@ -308,6 +332,7 @@ def _chunk_gsa_bwd_op(
     dhvt: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     scale: float,
     state_v_first: bool,
     checkpoint_level: int,
@@ -322,22 +347,24 @@ def _chunk_gsa_bwd_op(
     torch.Tensor,
 ]:
     with custom_op_ctx(q):
-        q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, dov, dhkt, dhvt, cu_seqlens = map(
+        q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, dov, dhkt, dhvt, cu_seqlens, chunk_indices = map(
             make_contiguous,
-            (q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, dov, dhkt, dhvt, cu_seqlens),
+            (q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, dov, dhkt, dhvt, cu_seqlens, chunk_indices),
         )
-        chunk_indices = (
+        chunk_indices_eff = (
             prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-            if cu_seqlens is not None
-            else None
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
         )
+        hk = unpad_varlen_h(hk, chunk_indices_eff)
+        hv = unpad_varlen_h(hv, chunk_indices_eff)
         if checkpoint_level >= 1:
             g = chunk_local_cumsum(
                 g=g,
                 chunk_size=chunk_size,
                 scale=RCP_LN2,
                 cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
+                chunk_indices=chunk_indices_eff,
             )
         dq, dk, dv, ds, dg, dhk0, dhv0 = chunk_gsa_bwd(
             q=q,
@@ -356,7 +383,7 @@ def _chunk_gsa_bwd_op(
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
+            chunk_indices=chunk_indices_eff,
         )
         dhk0_out = dhk0 if dhk0 is not None else empty_dummy(q, torch.float32)
         dhv0_out = dhv0 if dhv0 is not None else empty_dummy(q, torch.float32)
@@ -382,6 +409,7 @@ def _chunk_gsa_bwd_fake(
     dhvt: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     scale: float,
     state_v_first: bool,
     checkpoint_level: int,
@@ -423,6 +451,7 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
         checkpoint_level,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         chunk_size,
         save_for_bwd,
     ) = inputs
@@ -446,6 +475,7 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
         hv if checkpoint_level <= 1 else None,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
     )
     ctx.scale = scale
     ctx.state_v_first = state_v_first
@@ -456,7 +486,7 @@ def _chunk_gsa_setup_context(ctx, inputs, output):
 
 
 def _chunk_gsa_backward(ctx, dov, dhkt, dhvt, *_unused):
-    q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, cu_seqlens, cu_seqlens_cpu = ctx.saved_tensors
+    q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, cu_seqlens, cu_seqlens_cpu, chunk_indices = ctx.saved_tensors
     dq, dk, dv, ds, dg, dhk0, dhv0 = _chunk_gsa_bwd_op(
         q,
         k,
@@ -475,6 +505,7 @@ def _chunk_gsa_backward(ctx, dov, dhkt, dhvt, *_unused):
         dhvt,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         ctx.scale,
         ctx.state_v_first,
         ctx.checkpoint_level,
@@ -489,6 +520,7 @@ def _chunk_gsa_backward(ctx, dov, dhkt, dhvt, *_unused):
         None,
         dhk0 if ctx.has_hk0 else None,
         dhv0 if ctx.has_hv0 else None,
+        None,
         None,
         None,
         None,
@@ -518,6 +550,7 @@ def chunk_gsa(
     checkpoint_level: int = 2,
     cu_seqlens: torch.LongTensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
@@ -655,6 +688,7 @@ def chunk_gsa(
         checkpoint_level,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         chunk_size,
         needs_backward(q, k, v, s, g, hk0, hv0),
     )

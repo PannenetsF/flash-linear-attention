@@ -37,7 +37,10 @@ from fla.utils.custom_op import (
     make_contiguous,
     needs_backward,
     pack_cp_context,
+    pad_varlen_h,
     unpack_cp_context,
+    unpad_varlen_h,
+    varlen_nt_max,
 )
 
 
@@ -656,6 +659,7 @@ def _chunk_dplr_delta_rule_triton_fwd_op(
     output_final_state: bool,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     safe_gate: bool,
     chunk_size: int,
     disable_recompute: bool,
@@ -683,17 +687,17 @@ def _chunk_dplr_delta_rule_triton_fwd_op(
     torch.Tensor,
 ]:
     with custom_op_ctx(q):
-        q, k, v, a, b, gk, initial_state, cu_seqlens = map(
+        q, k, v, a, b, gk, initial_state, cu_seqlens, chunk_indices = map(
             make_contiguous,
-            (q, k, v, a, b, gk, initial_state, cu_seqlens),
+            (q, k, v, a, b, gk, initial_state, cu_seqlens, chunk_indices),
         )
         cp_context = unpack_cp_context(
             cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
         )
-        chunk_indices = (
+        chunk_indices_eff = (
             prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-            if cu_seqlens is not None
-            else None
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
         )
         need_cache = disable_recompute and save_for_bwd
         o, final_state, cp_h0, cache = chunk_dplr_fwd(
@@ -709,7 +713,7 @@ def _chunk_dplr_delta_rule_triton_fwd_op(
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
             safe_gate=safe_gate,
-            chunk_indices=chunk_indices,
+            chunk_indices=chunk_indices_eff,
             disable_recompute=need_cache,
             cp_context=cp_context,
         )
@@ -722,6 +726,8 @@ def _chunk_dplr_delta_rule_triton_fwd_op(
         )
         if need_cache and cache is not None:
             gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv = cache
+            if cu_seqlens is not None and chunk_indices is None:
+                h = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
         else:
             gi = empty_dummy(gk, torch.float32)
             ge = empty_dummy(gk, torch.float32)
@@ -769,6 +775,7 @@ def _chunk_dplr_delta_rule_triton_fwd_fake(
     output_final_state: bool,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     safe_gate: bool,
     chunk_size: int,
     disable_recompute: bool,
@@ -810,7 +817,12 @@ def _chunk_dplr_delta_rule_triton_fwd_fake(
     else:
         cp_h0 = empty_dummy(q, torch.float32)
     if disable_recompute and save_for_bwd:
-        NT = (T + chunk_size - 1) // chunk_size if cu_seqlens is None else torch.library.get_ctx().new_dynamic_size()
+        if cu_seqlens is None:
+            NT = (T + chunk_size - 1) // chunk_size
+        elif chunk_indices is not None:
+            NT = chunk_indices.shape[0]
+        else:
+            NT = varlen_nt_max(T, chunk_size, cu_seqlens)
         gi = torch.empty_like(gk, dtype=torch.float32)
         ge = torch.empty_like(gk, dtype=torch.float32)
         A_qk = q.new_empty(B, T, H, chunk_size)
@@ -867,6 +879,7 @@ def _chunk_dplr_delta_rule_triton_bwd_op(
     A_ab_inv: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     scale: float,
     safe_gate: bool,
     chunk_size: int,
@@ -909,6 +922,7 @@ def _chunk_dplr_delta_rule_triton_bwd_op(
             v_new,
             A_ab_inv,
             cu_seqlens,
+            chunk_indices,
         ) = map(
             make_contiguous,
             (
@@ -935,16 +949,18 @@ def _chunk_dplr_delta_rule_triton_bwd_op(
                 v_new,
                 A_ab_inv,
                 cu_seqlens,
+                chunk_indices,
             ),
         )
         cp_context = unpack_cp_context(
             cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
         )
-        chunk_indices = (
+        chunk_indices_eff = (
             prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-            if cu_seqlens is not None
-            else None
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
         )
+        h = unpad_varlen_h(h, chunk_indices_eff)
         cache = (gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv) if disable_recompute else None
         dq, dk, dv, da, db, dgk, dh0 = _chunk_dplr_bwd_impl(
             q=q,
@@ -961,7 +977,7 @@ def _chunk_dplr_delta_rule_triton_bwd_op(
             safe_gate=safe_gate,
             disable_recompute=disable_recompute,
             cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
+            chunk_indices=chunk_indices_eff,
             cp_context=cp_context,
             cache=cache,
         )
@@ -995,6 +1011,7 @@ def _chunk_dplr_delta_rule_triton_bwd_fake(
     A_ab_inv: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     scale: float,
     safe_gate: bool,
     chunk_size: int,
@@ -1041,6 +1058,7 @@ def _chunk_dplr_delta_rule_triton_setup_context(ctx, inputs, output):
         output_final_state,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         safe_gate,
         chunk_size,
         disable_recompute,
@@ -1080,6 +1098,7 @@ def _chunk_dplr_delta_rule_triton_setup_context(ctx, inputs, output):
             A_ab_inv,
             cu_seqlens,
             cu_seqlens_cpu,
+            chunk_indices,
             cp_pre_num_ranks_dev,
             cp_post_num_ranks_dev,
         )
@@ -1107,6 +1126,7 @@ def _chunk_dplr_delta_rule_triton_setup_context(ctx, inputs, output):
             None,
             cu_seqlens,
             cu_seqlens_cpu,
+            chunk_indices,
             cp_pre_num_ranks_dev,
             cp_post_num_ranks_dev,
         )
@@ -1143,6 +1163,7 @@ def _chunk_dplr_delta_rule_triton_backward(ctx, do, dht, *_unused):
         A_ab_inv,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
     ) = ctx.saved_tensors
@@ -1171,6 +1192,7 @@ def _chunk_dplr_delta_rule_triton_backward(ctx, do, dht, *_unused):
         A_ab_inv,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         ctx.scale,
         ctx.safe_gate,
         ctx.chunk_size,
@@ -1189,6 +1211,7 @@ def _chunk_dplr_delta_rule_triton_backward(ctx, do, dht, *_unused):
         dgk,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -1227,6 +1250,7 @@ def chunk_dplr_delta_rule(
     disable_recompute: bool = False,
     cp_context: FLACPContext | None = None,
     lower_bound: float | None = None,
+    chunk_indices: torch.LongTensor | None = None,
     **kwargs,
 ):
     r"""
@@ -1342,6 +1366,7 @@ def chunk_dplr_delta_rule(
         output_final_state,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         safe_gate,
         chunk_size,
         disable_recompute,

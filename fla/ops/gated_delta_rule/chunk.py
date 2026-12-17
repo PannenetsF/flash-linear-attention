@@ -26,7 +26,10 @@ from fla.utils.custom_op import (
     make_contiguous,
     needs_backward,
     pack_cp_context,
+    pad_varlen_h,
     unpack_cp_context,
+    unpad_varlen_h,
+    varlen_nt_max,
 )
 
 
@@ -307,7 +310,13 @@ def _chunk_gated_delta_rule_fwd_op(
         o = o.to(q.dtype)
         final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
         need_h = return_intermediate_states or (disable_recompute and save_for_bwd)
-        h_out = h if (need_h and h is not None) else empty_dummy(k)
+        if need_h and h is not None:
+            if not return_intermediate_states and cu_seqlens is not None and not use_graph and chunk_indices is None:
+                h_out = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
+            else:
+                h_out = h
+        else:
+            h_out = empty_dummy(k)
         if save_for_bwd and not return_intermediate_states:
             g_out = g_cumsum
             A_out = A
@@ -408,9 +417,11 @@ def _chunk_gated_delta_rule_fwd_fake(
         if cu_seqlens is None:
             NT = (T + chunk_size - 1) // chunk_size
         elif use_graph:
-            NT = (T + chunk_size - 1) // chunk_size + cu_seqlens.shape[0] - 2
+            NT = varlen_nt_max(T, chunk_size, cu_seqlens)
         elif chunk_indices is not None:
             NT = chunk_indices.shape[0]
+        elif not return_intermediate_states:
+            NT = varlen_nt_max(T, chunk_size, cu_seqlens)
         else:
             NT = torch.library.get_ctx().new_dynamic_size()
         h = k.new_empty(B, NT, HV, *state_dims)
@@ -548,6 +559,7 @@ def _chunk_gated_delta_rule_bwd_op(
                 chunk_size=chunk_size,
                 cu_seqlens_cpu=cu_seqlens_cpu,
             )
+        h = unpad_varlen_h(h, chunk_indices)
         dq, dk, dv, db, dg, dh0, dA_log, ddt_bias = chunk_gated_delta_rule_bwd(
             q=q,
             k=k,

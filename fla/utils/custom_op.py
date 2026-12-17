@@ -181,6 +181,37 @@ def needs_backward(*tensors: torch.Tensor | None) -> bool:
     return any(isinstance(t, torch.Tensor) and t.requires_grad for t in tensors)
 
 
+def varlen_nt_max(T: int, chunk_size: int, cu_seqlens: torch.Tensor) -> int:
+    """Tight upper bound on the varlen chunk count: `ceil(T / chunk_size) + N - 1`.
+
+    For any sequence lengths summing to `T` across `N = cu_seqlens.shape[0] - 1`
+    segments, `sum(ceil(len_i / chunk_size)) <= ceil(T / chunk_size) + N - 1`.
+    Using this static upper bound for internal backward-only state tensors avoids
+    data-dependent `new_dynamic_size()` outputs under `torch.compile(fullgraph=True)`.
+    """
+    return (T + chunk_size - 1) // chunk_size + cu_seqlens.shape[0] - 2
+
+
+def pad_varlen_h(h: torch.Tensor, nt_max: int) -> torch.Tensor:
+    """Pad dim 1 of an internal varlen state tensor `(B, NT, ...)` up to `nt_max`."""
+    nt = h.shape[1]
+    if nt == nt_max:
+        return h
+    out = h.new_empty((h.shape[0], nt_max, *h.shape[2:]))
+    out[:, :nt].copy_(h)
+    return out
+
+
+def unpad_varlen_h(h: torch.Tensor | None, chunk_indices: torch.Tensor | None) -> torch.Tensor | None:
+    """Zero-copy slice of an upper-bound-padded varlen state tensor back to `len(chunk_indices)`."""
+    if h is None or chunk_indices is None:
+        return h
+    nt = chunk_indices.shape[0]
+    if h.shape[1] == nt:
+        return h
+    return h[:, :nt].contiguous()
+
+
 __all__ = [
     'cp_h0_batch_size',
     'custom_op_ctx',
@@ -189,6 +220,9 @@ __all__ = [
     'needs_backward',
     'pack_cp_context',
     'pack_process_group',
+    'pad_varlen_h',
     'unpack_cp_context',
     'unpack_process_group',
+    'unpad_varlen_h',
+    'varlen_nt_max',
 ]

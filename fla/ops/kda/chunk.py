@@ -27,7 +27,10 @@ from fla.utils.custom_op import (
     make_contiguous,
     needs_backward,
     pack_cp_context,
+    pad_varlen_h,
     unpack_cp_context,
+    unpad_varlen_h,
+    varlen_nt_max,
 )
 
 
@@ -230,8 +233,9 @@ def _prepare_kda_chunk_indices(
     chunk_size: int,
     use_graph: bool,
     max_num_seqs: int | None,
+    chunk_indices: torch.Tensor | None = None,
 ):
-    chunk_indices, chunk_offsets = None, None
+    chunk_offsets = None
     if cu_seqlens is not None:
         if use_graph:
             if max_num_seqs is None:
@@ -247,7 +251,7 @@ def _prepare_kda_chunk_indices(
                 chunk_size=chunk_size,
                 nt_max=nt_max,
             )
-        else:
+        elif chunk_indices is None:
             chunk_indices = prepare_chunk_indices(
                 cu_seqlens=cu_seqlens,
                 chunk_size=chunk_size,
@@ -275,6 +279,7 @@ def _chunk_kda_fwd_op(
     state_v_first: bool,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     safe_gate: bool,
     lower_bound: float | None,
     chunk_size: int,
@@ -307,9 +312,9 @@ def _chunk_kda_fwd_op(
     torch.Tensor,
 ]:
     with custom_op_ctx(q):
-        q, k, v, g, beta, A_log, dt_bias, initial_state, cu_seqlens = map(
+        q, k, v, g, beta, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices = map(
             make_contiguous,
-            (q, k, v, g, beta, A_log, dt_bias, initial_state, cu_seqlens),
+            (q, k, v, g, beta, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices),
         )
         cp_context = unpack_cp_context(
             cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
@@ -322,8 +327,8 @@ def _chunk_kda_fwd_op(
             q_norm, k_norm = q, k
 
         beta_post = fused_beta_sigmoid(x=beta, scale=2.0 if allow_neg_eigval else 1.0) if use_beta_sigmoid_in_kernel else beta
-        chunk_indices, chunk_offsets = _prepare_kda_chunk_indices(
-            q.shape[1], cu_seqlens, cu_seqlens_cpu, chunk_size, use_graph, max_num_seqs,
+        chunk_indices_eff, chunk_offsets = _prepare_kda_chunk_indices(
+            q.shape[1], cu_seqlens, cu_seqlens_cpu, chunk_size, use_graph, max_num_seqs, chunk_indices,
         )
 
         (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg, v_new, h, cp_h0) = chunk_kda_fwd(
@@ -345,7 +350,7 @@ def _chunk_kda_fwd_op(
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
-            chunk_indices=chunk_indices,
+            chunk_indices=chunk_indices_eff,
             chunk_offsets=chunk_offsets,
             chunk_size=chunk_size,
             cp_context=cp_context,
@@ -354,7 +359,13 @@ def _chunk_kda_fwd_op(
         o = o.type_as(q)
         final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
         need_h = return_intermediate_states or (disable_recompute and save_for_bwd)
-        h_out = h if (need_h and h is not None) else empty_dummy(k)
+        if need_h and h is not None:
+            if not return_intermediate_states and cu_seqlens is not None and not use_graph and chunk_indices is None:
+                h_out = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
+            else:
+                h_out = h
+        else:
+            h_out = empty_dummy(k)
         if save_for_bwd and not return_intermediate_states:
             g_cumsum_out = g_cumsum if g_cumsum is not None else empty_dummy(g, torch.float32)
             Aqk_out = Aqk
@@ -425,6 +436,7 @@ def _chunk_kda_fwd_fake(
     state_v_first: bool,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     safe_gate: bool,
     lower_bound: float | None,
     chunk_size: int,
@@ -473,6 +485,10 @@ def _chunk_kda_fwd_fake(
         elif use_graph:
             n_seqs = max_num_seqs if max_num_seqs is not None else cu_seqlens.shape[0] - 1
             NT = (T + chunk_size - 1) // chunk_size + n_seqs - 1
+        elif chunk_indices is not None:
+            NT = chunk_indices.shape[0]
+        elif not return_intermediate_states:
+            NT = varlen_nt_max(T, chunk_size, cu_seqlens)
         else:
             NT = torch.library.get_ctx().new_dynamic_size()
         h = k.new_empty(B, NT, HV, *state_dims)
@@ -563,6 +579,7 @@ def _chunk_kda_bwd_op(
     dht: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     scale: float,
     use_qk_l2norm_in_kernel: bool,
     use_gate_in_kernel: bool,
@@ -614,6 +631,7 @@ def _chunk_kda_bwd_op(
             do,
             dht,
             cu_seqlens,
+            chunk_indices,
         ) = map(
             make_contiguous,
             (
@@ -640,14 +658,17 @@ def _chunk_kda_bwd_op(
                 do,
                 dht,
                 cu_seqlens,
+                chunk_indices,
             ),
         )
         cp_context = unpack_cp_context(
             cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
         )
-        chunk_indices, chunk_offsets = _prepare_kda_chunk_indices(
-            q.shape[1], cu_seqlens, cu_seqlens_cpu, chunk_size, use_graph, max_num_seqs,
+        chunk_indices_eff, chunk_offsets = _prepare_kda_chunk_indices(
+            q.shape[1], cu_seqlens, cu_seqlens_cpu, chunk_size, use_graph, max_num_seqs, chunk_indices,
         )
+        if not use_graph:
+            h = unpad_varlen_h(h, chunk_indices_eff)
         dq, dk, dv, db, dg, dh0, dA, dbias = chunk_kda_bwd(
             q=q,
             k=k,
@@ -677,7 +698,7 @@ def _chunk_kda_bwd_op(
             disable_recompute=disable_recompute,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
+            chunk_indices=chunk_indices_eff,
             chunk_offsets=chunk_offsets,
             chunk_size=chunk_size,
             cp_context=cp_context,
@@ -729,6 +750,7 @@ def _chunk_kda_bwd_fake(
     dht: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     scale: float,
     use_qk_l2norm_in_kernel: bool,
     use_gate_in_kernel: bool,
@@ -793,6 +815,7 @@ def _chunk_kda_setup_context(ctx, inputs, output):
         state_v_first,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         safe_gate,
         lower_bound,
         chunk_size,
@@ -869,6 +892,7 @@ def _chunk_kda_setup_context(ctx, inputs, output):
         cp_h0 if cp_h0_batch_size(cp_group_name, cp_meta) > 0 else initial_state,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
     )
@@ -915,6 +939,7 @@ def _chunk_kda_backward(ctx, do, dht, *_unused):
         initial_state,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
     ) = ctx.saved_tensors
@@ -943,6 +968,7 @@ def _chunk_kda_backward(ctx, do, dht, *_unused):
         dht,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         ctx.scale,
         ctx.use_qk_l2norm_in_kernel,
         ctx.use_gate_in_kernel,
@@ -970,6 +996,7 @@ def _chunk_kda_backward(ctx, do, dht, *_unused):
         dbias if ctx.has_dt_bias else None,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -1023,6 +1050,7 @@ def chunk_kda(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
     max_num_seqs: int | None = None,
+    chunk_indices: torch.LongTensor | None = None,
     **kwargs,
 ):
     r"""
@@ -1307,6 +1335,7 @@ def chunk_kda(
         state_v_first,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         safe_gate,
         lower_bound,
         chunk_size,

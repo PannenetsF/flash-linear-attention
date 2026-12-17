@@ -43,7 +43,10 @@ from fla.utils.custom_op import (
     make_contiguous,
     needs_backward,
     pack_cp_context,
+    pad_varlen_h,
     unpack_cp_context,
+    unpad_varlen_h,
+    varlen_nt_max,
 )
 
 if TYPE_CHECKING:
@@ -227,6 +230,7 @@ def _chunk_gdn2_fwd_op(
     use_gate_in_kernel: bool,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     safe_gate: bool,
     lower_bound: float | None,
     chunk_size: int,
@@ -257,9 +261,11 @@ def _chunk_gdn2_fwd_op(
     torch.Tensor,
 ]:
     with custom_op_ctx(q):
-        q, k, v, g, b, w, A_log, dt_bias, initial_state, cu_seqlens = map(
+        if return_intermediate_states:
+            assert torch.is_inference_mode_enabled(), 'return_intermediate_states is only allowed in inference mode'
+        q, k, v, g, b, w, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices = map(
             make_contiguous,
-            (q, k, v, g, b, w, A_log, dt_bias, initial_state, cu_seqlens),
+            (q, k, v, g, b, w, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices),
         )
         cp_context = unpack_cp_context(
             cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
@@ -271,10 +277,10 @@ def _chunk_gdn2_fwd_op(
         else:
             q_norm, k_norm = q, k
 
-        chunk_indices = (
+        chunk_indices_eff = (
             prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-            if cu_seqlens is not None
-            else None
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
         )
         (
             o,
@@ -301,7 +307,7 @@ def _chunk_gdn2_fwd_op(
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
-            chunk_indices=chunk_indices,
+            chunk_indices=chunk_indices_eff,
             chunk_size=chunk_size,
             safe_gate=safe_gate,
             lower_bound=lower_bound,
@@ -318,7 +324,10 @@ def _chunk_gdn2_fwd_op(
         if return_intermediate_states:
             h_out = h.type_as(k)
         elif disable_recompute and save_for_bwd and h is not None:
-            h_out = h
+            if cu_seqlens is not None and chunk_indices is None:
+                h_out = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
+            else:
+                h_out = h
         else:
             h_out = empty_dummy(k)
         if save_for_bwd and not return_intermediate_states:
@@ -386,6 +395,7 @@ def _chunk_gdn2_fwd_fake(
     use_gate_in_kernel: bool,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     safe_gate: bool,
     lower_bound: float | None,
     chunk_size: int,
@@ -427,7 +437,14 @@ def _chunk_gdn2_fwd_fake(
     )
     need_h = return_intermediate_states or (disable_recompute and save_for_bwd)
     if need_h:
-        NT = (T + chunk_size - 1) // chunk_size if cu_seqlens is None else torch.library.get_ctx().new_dynamic_size()
+        if cu_seqlens is None:
+            NT = (T + chunk_size - 1) // chunk_size
+        elif chunk_indices is not None:
+            NT = chunk_indices.shape[0]
+        elif not return_intermediate_states:
+            NT = varlen_nt_max(T, chunk_size, cu_seqlens)
+        else:
+            NT = torch.library.get_ctx().new_dynamic_size()
         h = k.new_empty(B, NT, H, *state_dims)
     else:
         h = empty_dummy(k)
@@ -513,6 +530,7 @@ def _chunk_gdn2_bwd_op(
     dht: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     scale: float,
     use_qk_l2norm_in_kernel: bool,
     use_gate_in_kernel: bool,
@@ -561,6 +579,7 @@ def _chunk_gdn2_bwd_op(
             do,
             dht,
             cu_seqlens,
+            chunk_indices,
         ) = map(
             make_contiguous,
             (
@@ -587,16 +606,18 @@ def _chunk_gdn2_bwd_op(
                 do,
                 dht,
                 cu_seqlens,
+                chunk_indices,
             ),
         )
         cp_context = unpack_cp_context(
             cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
         )
-        chunk_indices = (
+        chunk_indices_eff = (
             prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-            if cu_seqlens is not None
-            else None
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
         )
+        h = unpad_varlen_h(h, chunk_indices_eff)
         dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad = chunk_gdn2_bwd(
             q=q,
             k=k,
@@ -612,7 +633,7 @@ def _chunk_gdn2_bwd_op(
             g=g_cumsum,
             g_org=g_input if use_gate_in_kernel else None,
             cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
+            chunk_indices=chunk_indices_eff,
             chunk_size=chunk_size,
             safe_gate=safe_gate,
             lower_bound=lower_bound,
@@ -674,6 +695,7 @@ def _chunk_gdn2_bwd_fake(
     dht: torch.Tensor | None,
     cu_seqlens: torch.Tensor | None,
     cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
     scale: float,
     use_qk_l2norm_in_kernel: bool,
     use_gate_in_kernel: bool,
@@ -734,6 +756,7 @@ def _chunk_gdn2_setup_context(ctx, inputs, output):
         use_gate_in_kernel,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         safe_gate,
         lower_bound,
         chunk_size,
@@ -807,6 +830,7 @@ def _chunk_gdn2_setup_context(ctx, inputs, output):
         cp_h0 if cp_h0_batch_size(cp_group_name, cp_meta) > 0 else initial_state,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
     )
@@ -849,6 +873,7 @@ def _chunk_gdn2_backward(ctx, do, dht, *_unused):
         initial_state,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         cp_pre_num_ranks_dev,
         cp_post_num_ranks_dev,
     ) = ctx.saved_tensors
@@ -877,6 +902,7 @@ def _chunk_gdn2_backward(ctx, do, dht, *_unused):
         dht,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         ctx.scale,
         ctx.use_qk_l2norm_in_kernel,
         ctx.use_gate_in_kernel,
@@ -901,6 +927,7 @@ def _chunk_gdn2_backward(ctx, do, dht, *_unused):
         dt_bias_grad if ctx.has_dt_bias else None,
         None,
         dh0 if ctx.has_initial_state else None,
+        None,
         None,
         None,
         None,
@@ -946,6 +973,7 @@ def chunk_gdn2(
     return_intermediate_states: bool = False,
     state_v_first: bool = False,
     cp_context: FLACPContext | None = None,
+    chunk_indices: torch.LongTensor | None = None,
     **kwargs,
 ):
     r"""
@@ -1094,7 +1122,9 @@ def chunk_gdn2(
     )
 
     if return_intermediate_states:
-        assert torch.is_inference_mode_enabled(), 'return_intermediate_states is only allowed in inference mode'
+        assert not torch.is_grad_enabled(), 'return_intermediate_states is only allowed in inference mode'
+        if not torch.compiler.is_compiling():
+            assert torch.is_inference_mode_enabled(), 'return_intermediate_states is only allowed in inference mode'
         assert disable_recompute is False, 'return_intermediate_states must be used with disable_recompute=False'
 
     if scale is None:
@@ -1117,6 +1147,7 @@ def chunk_gdn2(
         use_gate_in_kernel,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         safe_gate,
         lower_bound,
         chunk_size,

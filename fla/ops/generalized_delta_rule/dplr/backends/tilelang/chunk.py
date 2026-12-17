@@ -1349,9 +1349,10 @@ def chunk_dplr_delta_rule_tilelang(
     chunk_size: int | None = None,
     disable_recompute: bool = False,
     cp_context=None,
+    chunk_indices: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    del cu_seqlens_cpu, safe_gate
+    del cu_seqlens_cpu, safe_gate, chunk_indices
     if "head_first" in kwargs:
         raise DeprecationWarning(
             "head_first has been removed; inputs must use [B, T, H, ...]"

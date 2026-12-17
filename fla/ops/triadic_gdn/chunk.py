@@ -11,7 +11,15 @@ from fla.ops.triadic_gdn.chunk_bwd import chunk_triadic_gdn_bwd
 from fla.ops.triadic_gdn.chunk_fwd import chunk_triadic_gdn_fwd
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    pad_varlen_h,
+    unpad_varlen_h,
+    varlen_nt_max,
+)
 
 
 class ChunkTriadicGDNFunction(torch.autograd.Function):
@@ -148,7 +156,13 @@ def _chunk_triadic_gdn_fwd_op(
             g_out = g_cumsum
             Ai_out = Ai
             Aqk_out = Aqk
-            h_out = h if (save_states and h is not None) else empty_dummy(k)
+            if save_states and h is not None:
+                if cu_seqlens is not None and chunk_indices is None:
+                    h_out = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
+                else:
+                    h_out = h
+            else:
+                h_out = empty_dummy(k)
             v_new_out = v_new if (save_states and v_new is not None) else empty_dummy(v)
         else:
             g_out = empty_dummy(g, torch.float32)
@@ -205,7 +219,7 @@ def _chunk_triadic_gdn_fwd_fake(
             elif chunk_indices is not None:
                 NT = chunk_indices.shape[0]
             else:
-                NT = torch.library.get_ctx().new_dynamic_size()
+                NT = varlen_nt_max(T, chunk_size, cu_seqlens)
             h = k.new_empty(B, NT, H, E, K, V)
             v_new = torch.empty_like(v)
         else:
@@ -257,6 +271,7 @@ def _chunk_triadic_gdn_bwd_op(
         )
         if cu_seqlens is not None and chunk_indices is None:
             chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        h = unpad_varlen_h(h, chunk_indices)
         dq, dk, dv, dk2, dq2, dg, dbeta, dh0 = chunk_triadic_gdn_bwd(
             q=q,
             k=k,

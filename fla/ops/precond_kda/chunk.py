@@ -23,7 +23,15 @@ from fla.ops.precond_kda.wy_fast import recompute_w_u_fwd
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous, needs_backward
+from fla.utils.custom_op import (
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    pad_varlen_h,
+    unpad_varlen_h,
+    varlen_nt_max,
+)
 
 
 def chunk_precond_kda_fwd(
@@ -699,7 +707,13 @@ def _chunk_precond_kda_fwd_op(
         final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
         at_out = at if at is not None else empty_dummy(q, torch.float32)
         need_h = return_intermediate_states or (save_for_bwd and disable_recompute)
-        h_out = h if need_h else empty_dummy(k)
+        if need_h:
+            if not return_intermediate_states and cu_seqlens is not None and chunk_indices is None:
+                h_out = pad_varlen_h(h, varlen_nt_max(q.shape[1], chunk_size, cu_seqlens))
+            else:
+                h_out = h
+        else:
+            h_out = empty_dummy(k)
         if save_for_bwd:
             g_out = g_cumsum if not use_gate_in_kernel else empty_dummy(g, torch.float32)
             Aqk_out = Aqk
@@ -807,6 +821,8 @@ def _chunk_precond_kda_fwd_fake(
             NT = chunk_indices.shape[0]
         elif cu_seqlens is None:
             NT = (T + chunk_size - 1) // chunk_size
+        elif not return_intermediate_states:
+            NT = varlen_nt_max(T, chunk_size, cu_seqlens)
         else:
             NT = torch.library.get_ctx().new_dynamic_size()
         h = k.new_empty(B, NT, H, *state_dims)
@@ -969,6 +985,7 @@ def _chunk_precond_kda_bwd_op(
         ci = chunk_indices
         if ci is None and cu_seqlens is not None:
             ci = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        h = unpad_varlen_h(h, ci)
 
         if use_gate_in_kernel:
             g = chunk_gate_cumsum_fwd(
@@ -1528,7 +1545,9 @@ def chunk_precond_kda(
         scale = k.shape[-1] ** -0.5
 
     if return_intermediate_states:
-        assert torch.is_inference_mode_enabled(), "return_intermediate_states is only allowed in inference mode"
+        assert not torch.is_grad_enabled(), "return_intermediate_states is only allowed in inference mode"
+        if not torch.compiler.is_compiling():
+            assert torch.is_inference_mode_enabled(), "return_intermediate_states is only allowed in inference mode"
         assert disable_recompute is False, "return_intermediate_states must be used with disable_recompute=False"
 
     A_log, dt_bias = None, None
