@@ -80,10 +80,11 @@ _OP_CACHE_STORE: dict[
 #   `torch.compile` + GC). Immediately retires superseded keys when a tensor is
 #   mutated in place or swapped via `set_()`.
 _CPU_VARLEN_CACHE: OrderedDict[tuple[Any, ...], dict[Any, Any]] = OrderedDict()
-_CPU_VARLEN_LIVE: dict[
-    tuple[Any, ...],
-    tuple[dict[Any, Any], dict[tuple[int, tuple[Any, ...]], _StorageWeakRef]],
-] = {}
+# In-flight training live cache: maps `key -> [cache, owners, inflight]`, globally
+# bounded to `_varlen_live_limit(FLA_TENSOR_CACHE_SIZE)` across all storages and
+# retired immediately when `inflight` drops to 0 on backward completion (leaving
+# only the `FLA_TENSOR_CACHE_SIZE` recent LRU in `_CPU_VARLEN_CACHE`).
+_CPU_VARLEN_LIVE: OrderedDict[tuple[Any, ...], list[Any]] = OrderedDict()
 _CPU_LIVE_OWNERS: dict[
     int,
     tuple[
@@ -98,13 +99,18 @@ _CPU_LIVE_OWNERS: dict[
 # populated by forward and read exclusively by `for_backward=True` so backward
 # hits its paired forward's cache without saving `meta_token` in
 # `ctx.save_for_backward` (preventing AOTAutograd donated buffers on
-# implicit-index varlen ops). `_BWD_LIVE_OWNERS` tracks lifetime on the
-# underlying C++ `c10::StorageImpl` via `StorageWeakRef` (surviving temporary
-# views like `cu.view(-1)`, C++ AOTAutograd `SavedVariable`s, and Python
-# `UntypedStorage` wrapper GC) with zero `weakref.finalize` objects.
+# implicit-index varlen ops). Multiple training forwards sharing the same
+# verified `(storage, view, version, stream)` key merge their schedule entries
+# into a detached `_OpCache` rather than overwriting earlier schedules. Active
+# entries carry an `inflight` count and retire into `_BWD_RECENT_CACHE` (bounded
+# to `FLA_TENSOR_CACHE_SIZE`) once all matching backwards complete.
 _BWD_CU_CACHE: OrderedDict[
     tuple[Any, ...],
-    tuple[int, tuple[Any, ...], _StorageWeakRef, dict[Any, Any]],
+    tuple[int, tuple[Any, ...], _StorageWeakRef, _OpCache, int],
+] = OrderedDict()
+_BWD_RECENT_CACHE: OrderedDict[
+    tuple[Any, ...],
+    tuple[_StorageWeakRef, _OpCache],
 ] = OrderedDict()
 _BWD_LIVE_OWNERS: dict[
     int,
@@ -353,18 +359,55 @@ def _detach_cpu_live_owner_locked(
         _CPU_VARLEN_LIVE.pop(key, None)
 
 
+def _evict_cpu_live_entry_locked(
+    key: tuple[Any, ...],
+    cache: dict[Any, Any],
+    owners: dict[tuple[int, tuple[Any, ...]], _StorageWeakRef],
+) -> None:
+    for (ow_cdata, ow_view_sig), ow_swr in tuple(owners.items()):
+        ow_state = _CPU_LIVE_OWNERS.get(ow_cdata)
+        if ow_state is None or ow_state[0] is not ow_swr:
+            continue
+        ow_views = ow_state[1]
+        cur = ow_views.get(ow_view_sig)
+        if cur is not None and cur[0] == key and cur[1] is cache:
+            ow_views.pop(ow_view_sig, None)
+        if not ow_views:
+            _evict_cpu_owner_locked(ow_cdata, ow_state)
+
+
 def _attach_cpu_live_owner_locked(
     key: tuple[Any, ...],
     cache: dict[Any, Any],
     owner_tag: tuple[int, tuple[Any, ...]],
     swr: _StorageWeakRef,
+    *,
+    live_limit: int,
 ) -> None:
     entry = _CPU_VARLEN_LIVE.get(key)
     if entry is None or entry[0] is not cache:
         owners: dict[tuple[int, tuple[Any, ...]], _StorageWeakRef] = {owner_tag: swr}
-        _CPU_VARLEN_LIVE[key] = (cache, owners)
+        _CPU_VARLEN_LIVE[key] = [cache, owners, 1]
     else:
         entry[1][owner_tag] = swr
+        entry[2] += 1
+    _CPU_VARLEN_LIVE.move_to_end(key)
+    while len(_CPU_VARLEN_LIVE) > live_limit:
+        ev_key, (ev_cache, ev_owners, _) = _CPU_VARLEN_LIVE.popitem(last=False)
+        _evict_cpu_live_entry_locked(ev_key, ev_cache, ev_owners)
+
+
+def _release_cpu_varlen_live_key(key: tuple[Any, ...] | None) -> None:
+    if key is None:
+        return
+    with _VARLEN_CACHE_LOCK:
+        entry = _CPU_VARLEN_LIVE.get(key)
+        if entry is None:
+            return
+        entry[2] -= 1
+        if entry[2] <= 0:
+            cache, owners, _ = _CPU_VARLEN_LIVE.pop(key)
+            _evict_cpu_live_entry_locked(key, cache, owners)
 
 
 def _watch_cpu_owner_locked(cdata: int) -> None:
@@ -494,6 +537,8 @@ def _update_cpu_live_view_locked(
         old_key, old_cache = prev
         if old_key == key and old_cache is cache:
             view_entries.move_to_end(view_sig)
+            if track_live:
+                _attach_cpu_live_owner_locked(key, cache, owner_tag, swr, live_limit=view_limit)
             return
         _detach_cpu_live_owner_locked(old_key, old_cache, owner_tag, swr)
         if not track_live:
@@ -507,7 +552,7 @@ def _update_cpu_live_view_locked(
     if not track_live:
         return
 
-    _attach_cpu_live_owner_locked(key, cache, owner_tag, swr)
+    _attach_cpu_live_owner_locked(key, cache, owner_tag, swr, live_limit=view_limit)
     view_entries[view_sig] = (key, cache)
     view_entries.move_to_end(view_sig)
     while len(view_entries) > view_limit:
@@ -555,21 +600,21 @@ def _detach_stale_bwd_tid_if_swapped(cu: torch.Tensor) -> None:
             _detach_tid_from_bwd_owner_locked(tid, prev_ref, prev_cdata)
 
 
-def _get_cpu_varlen_cache(
+def _get_cpu_varlen_cache_with_key(
     cu_seqlens: torch.Tensor,
     cu_seqlens_cpu: torch.Tensor | None,
     *,
     track_live: bool = True,
     ref_device: torch.device | None = None,
-) -> dict[Any, Any] | None:
+) -> tuple[dict[Any, Any] | None, tuple[Any, ...] | None]:
     max_size = _tensor_cache_max_size()
     if max_size <= 0:
-        return None
+        return None, None
     stream_key = _ctx_stream_key(cu_seqlens.device, ref_device)
     key = _cpu_varlen_key(cu_seqlens, cu_seqlens_cpu, stream_key)
     if key is None:
         _detach_stale_cpu_tid_if_swapped(cu_seqlens)
-        return None
+        return None, None
     view_limit = _varlen_live_limit(max_size)
 
     storage: torch.UntypedStorage | None = None
@@ -609,22 +654,24 @@ def _get_cpu_varlen_cache(
             owner_state = _CPU_LIVE_OWNERS.get(cdata)
             if owner_state is not None and not owner_state[0].expired():
                 swr, view_entries, tensor_wrefs = owner_state
-                _update_cpu_live_view_locked(
-                    cdata,
-                    view_sig,
-                    key,
-                    cache,
-                    swr,
-                    view_entries,
-                    track_live=track_live,
-                    view_limit=view_limit,
-                )
-                if track_live:
-                    if reused_wref is not None:
+                if track_live and reused_wref is None:
+                    # Defer `_update_cpu_live_view_locked` to the second lock block
+                    # after allocating `tensor_wref` so `inflight` is incremented once.
+                    need_wref = True
+                else:
+                    _update_cpu_live_view_locked(
+                        cdata,
+                        view_sig,
+                        key,
+                        cache,
+                        swr,
+                        view_entries,
+                        track_live=track_live,
+                        view_limit=view_limit,
+                    )
+                    if track_live and reused_wref is not None:
                         tensor_wrefs[tid] = reused_wref
                         _WATCH_CPU_OWNERS.pop(cdata, None)
-                    else:
-                        need_wref = True
             else:
                 if owner_state is not None:
                     _evict_cpu_owner_locked(cdata, owner_state)
@@ -642,9 +689,9 @@ def _get_cpu_varlen_cache(
             )
             new_swr = _StorageWeakRef(storage) if need_swr else None
         except (RuntimeError, NotImplementedError, TypeError):
-            return cache
+            return cache, key
         if tensor_wref is None:
-            return cache
+            return cache, key
         with _VARLEN_CACHE_LOCK:
             live_entry = _CPU_VARLEN_LIVE.get(key)
             if live_entry is not None:
@@ -663,7 +710,7 @@ def _get_cpu_varlen_cache(
                     try:
                         new_swr = _StorageWeakRef(storage)
                     except (RuntimeError, NotImplementedError, TypeError):
-                        return cache
+                        return cache, key
                 swr = new_swr
                 view_entries = OrderedDict()
                 tensor_wrefs = {}
@@ -682,6 +729,22 @@ def _get_cpu_varlen_cache(
                 view_limit=view_limit,
             )
 
+    return cache, key
+
+
+def _get_cpu_varlen_cache(
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: torch.Tensor | None,
+    *,
+    track_live: bool = True,
+    ref_device: torch.device | None = None,
+) -> dict[Any, Any] | None:
+    cache, _ = _get_cpu_varlen_cache_with_key(
+        cu_seqlens,
+        cu_seqlens_cpu,
+        track_live=track_live,
+        ref_device=ref_device,
+    )
     return cache
 
 
@@ -695,6 +758,23 @@ def _cu_storage_key(
 
 def _watch_bwd_owner_locked(cdata: int) -> None:
     _WATCH_BWD_OWNERS[cdata] = None
+
+
+def _copy_op_cache(src: dict[Any, Any]) -> _OpCache:
+    dst = _OpCache()
+    dst.update(src)
+    if isinstance(src, _OpCache) and src._storage_keys:
+        dst._storage_keys.update(src._storage_keys)
+    return dst
+
+
+def _merge_op_cache(dst: _OpCache, src: dict[Any, Any]) -> None:
+    if not src:
+        return
+    dst.update(src)
+    if isinstance(src, _OpCache) and src._storage_keys:
+        dst._storage_keys.update(src._storage_keys)
+    _prune_expired_op_cache(dst)
 
 
 def _evict_bwd_owner_locked(
@@ -712,6 +792,9 @@ def _evict_bwd_owner_locked(
         entry = _BWD_CU_CACHE.get(key)
         if entry is not None and entry[0] == cdata and entry[2] is swr:
             _BWD_CU_CACHE.pop(key, None)
+        recent = _BWD_RECENT_CACHE.get(key)
+        if recent is not None and recent[0] is swr:
+            _BWD_RECENT_CACHE.pop(key, None)
     for ev_tid, ev_wref in tuple(tensor_wrefs.items()):
         prev = _BWD_TENSOR_LAST_CDATA.get(ev_tid)
         if prev is not None and prev[0] is ev_wref and prev[1] == cdata:
@@ -736,6 +819,12 @@ def _detach_tid_from_bwd_owner_locked(
 
 
 def _reap_expired_bwd_locked(*, sweep_all_watched: bool = False) -> None:
+    if _BWD_RECENT_CACHE:
+        for rk in tuple(_BWD_RECENT_CACHE):
+            r_entry = _BWD_RECENT_CACHE.get(rk)
+            if r_entry is not None and r_entry[0].expired():
+                _BWD_RECENT_CACHE.pop(rk, None)
+
     if _PENDING_BWD_TIDS:
         pending = tuple(_PENDING_BWD_TIDS)
         _PENDING_BWD_TIDS.clear()
@@ -744,6 +833,10 @@ def _reap_expired_bwd_locked(*, sweep_all_watched: bool = False) -> None:
             if prev is not None and prev[0] is dead_ref:
                 _BWD_TENSOR_LAST_CDATA.pop(tid, None)
                 _detach_tid_from_bwd_owner_locked(tid, dead_ref, prev[1])
+
+    if _BWD_RECENT_CACHE:
+        for r_key in [k for k, (r_swr, _) in _BWD_RECENT_CACHE.items() if r_swr.expired()]:
+            _BWD_RECENT_CACHE.pop(r_key, None)
 
     if not _WATCH_BWD_OWNERS:
         return
@@ -814,12 +907,28 @@ def _insert_bwd_entry_locked(
         prev_entry = _BWD_CU_CACHE.get(prev_key)
         if prev_entry is not None and prev_entry[0] == cdata and prev_entry[2] is swr:
             _BWD_CU_CACHE.pop(prev_key, None)
+        prev_recent = _BWD_RECENT_CACHE.get(prev_key)
+        if prev_recent is not None and prev_recent[0] is swr:
+            _BWD_RECENT_CACHE.pop(prev_key, None)
     view_keys[view_sig] = key
-    _BWD_CU_CACHE[key] = (cdata, view_sig, swr, op_cache)
+
+    existing = _BWD_CU_CACHE.get(key)
+    if existing is not None and existing[0] == cdata and existing[2] is swr:
+        _, _, _, bwd_cache, inflight = existing
+        _merge_op_cache(bwd_cache, op_cache)
+        _BWD_CU_CACHE[key] = (cdata, view_sig, swr, bwd_cache, inflight + 1)
+    else:
+        recent = _BWD_RECENT_CACHE.pop(key, None)
+        if recent is not None and not recent[0].expired():
+            bwd_cache = recent[1]
+            _merge_op_cache(bwd_cache, op_cache)
+        else:
+            bwd_cache = _copy_op_cache(op_cache)
+        _BWD_CU_CACHE[key] = (cdata, view_sig, swr, bwd_cache, 1)
     _BWD_CU_CACHE.move_to_end(key)
 
     while len(_BWD_CU_CACHE) > bwd_limit:
-        evicted_key, (ev_cdata, ev_view_sig, ev_swr, _) = _BWD_CU_CACHE.popitem(last=False)
+        evicted_key, (ev_cdata, ev_view_sig, ev_swr, _, _) = _BWD_CU_CACHE.popitem(last=False)
         ev_owner = _BWD_LIVE_OWNERS.get(ev_cdata)
         if ev_owner is not None and ev_owner[0] is ev_swr:
             ev_view_keys = ev_owner[1]
@@ -836,10 +945,20 @@ def _publish_bwd_cu_cache(
     ref_device: torch.device | None = None,
 ) -> None:
     max_size = _tensor_cache_max_size()
-    if max_size <= 0 or not op_cache:
+    if max_size <= 0:
         return
     key = _cu_storage_key(cu, ref_device=ref_device)
     if key is None:
+        return
+    if not op_cache:
+        # Even when a layer received precomputed `chunk_indices` (empty `op_cache`),
+        # increment `inflight` if an earlier layer already published `key` so this
+        # layer's backward release balances cleanly without prematurely retiring `key`.
+        with _VARLEN_CACHE_LOCK:
+            existing = _BWD_CU_CACHE.get(key)
+            if existing is not None and not existing[2].expired():
+                cdata_e, vsig_e, swr_e, bwd_cache_e, inflight_e = existing
+                _BWD_CU_CACHE[key] = (cdata_e, vsig_e, swr_e, bwd_cache_e, inflight_e + 1)
         return
     try:
         storage = cu.untyped_storage()
@@ -859,11 +978,13 @@ def _publish_bwd_cu_cache(
         owner_state = _BWD_LIVE_OWNERS.get(cdata)
         if owner_state is not None and not owner_state[0].expired():
             swr, view_keys, tensor_wrefs = owner_state
-            _insert_bwd_entry_locked(cdata, view_sig, key, swr, view_keys, op_cache, bwd_limit)
             if reused_wref is not None:
+                _insert_bwd_entry_locked(cdata, view_sig, key, swr, view_keys, op_cache, bwd_limit)
                 tensor_wrefs[tid] = reused_wref
                 _WATCH_BWD_OWNERS.pop(cdata, None)
                 return
+            # Defer `_insert_bwd_entry_locked` to the second lock block after
+            # allocating `tensor_wref` so `inflight` is incremented exactly once.
             need_wref = True
         else:
             if owner_state is not None:
@@ -909,25 +1030,64 @@ def _publish_bwd_cu_cache(
         _insert_bwd_entry_locked(cdata, view_sig, key, swr, view_keys, op_cache, bwd_limit)
 
 
+def _lookup_bwd_cu_cache_with_key(
+    cu: torch.Tensor,
+    *,
+    ref_device: torch.device | None = None,
+) -> tuple[dict[Any, Any] | None, tuple[Any, ...] | None]:
+    if _tensor_cache_max_size() <= 0:
+        return None, None
+    key = _cu_storage_key(cu, ref_device=ref_device)
+    if key is None:
+        return None, None
+    with _VARLEN_CACHE_LOCK:
+        _reap_expired_bwd_locked()
+        entry = _BWD_CU_CACHE.get(key)
+        if entry is not None:
+            cdata, view_sig, swr, op_cache, _ = entry
+            if not swr.expired():
+                _BWD_CU_CACHE.move_to_end(key)
+                return op_cache, key
+            _BWD_CU_CACHE.pop(key, None)
+            owner_state = _BWD_LIVE_OWNERS.get(cdata)
+            if owner_state is not None and owner_state[0] is swr:
+                owner_view_keys = owner_state[1]
+                if owner_view_keys.get(view_sig) == key:
+                    owner_view_keys.pop(view_sig, None)
+                if not owner_view_keys:
+                    _evict_bwd_owner_locked(cdata, owner_state)
+        recent = _BWD_RECENT_CACHE.get(key)
+        if recent is not None:
+            r_swr, r_cache = recent
+            if not r_swr.expired():
+                _BWD_RECENT_CACHE.move_to_end(key)
+                return r_cache, None
+            _BWD_RECENT_CACHE.pop(key, None)
+    return None, None
+
+
 def _lookup_bwd_cu_cache(
     cu: torch.Tensor,
     *,
     ref_device: torch.device | None = None,
 ) -> dict[Any, Any] | None:
-    if _tensor_cache_max_size() <= 0:
-        return None
-    key = _cu_storage_key(cu, ref_device=ref_device)
+    cache, _ = _lookup_bwd_cu_cache_with_key(cu, ref_device=ref_device)
+    return cache
+
+
+def _release_bwd_cu_cache_key(key: tuple[Any, ...] | None) -> None:
     if key is None:
-        return None
+        return
+    max_size = _tensor_cache_max_size()
     with _VARLEN_CACHE_LOCK:
-        _reap_expired_bwd_locked()
         entry = _BWD_CU_CACHE.get(key)
         if entry is None:
-            return None
-        cdata, view_sig, swr, op_cache = entry
-        if not swr.expired():
-            _BWD_CU_CACHE.move_to_end(key)
-            return op_cache
+            return
+        cdata, view_sig, swr, bwd_cache, inflight = entry
+        inflight -= 1
+        if inflight > 0:
+            _BWD_CU_CACHE[key] = (cdata, view_sig, swr, bwd_cache, inflight)
+            return
         _BWD_CU_CACHE.pop(key, None)
         owner_state = _BWD_LIVE_OWNERS.get(cdata)
         if owner_state is not None and owner_state[0] is swr:
@@ -936,7 +1096,11 @@ def _lookup_bwd_cu_cache(
                 owner_view_keys.pop(view_sig, None)
             if not owner_view_keys:
                 _evict_bwd_owner_locked(cdata, owner_state)
-    return None
+        if bwd_cache and max_size > 0 and not swr.expired():
+            _BWD_RECENT_CACHE[key] = (swr, bwd_cache)
+            _BWD_RECENT_CACHE.move_to_end(key)
+            while len(_BWD_RECENT_CACHE) > max_size:
+                _BWD_RECENT_CACHE.popitem(last=False)
 
 
 def _on_gc_stop(phase: str, _info: dict[str, Any]) -> None:
@@ -948,6 +1112,7 @@ def _on_gc_stop(phase: str, _info: dict[str, Any]) -> None:
         or _PENDING_BWD_TIDS
         or _WATCH_CPU_OWNERS
         or _WATCH_BWD_OWNERS
+        or _BWD_RECENT_CACHE
     ):
         return
     if not _VARLEN_CACHE_LOCK.acquire(blocking=False):
@@ -1180,13 +1345,16 @@ def custom_op_ctx(
     compiled blocks on the same execution stream via the stream-local,
     content-verified bounded LRU cache (`_CPU_VARLEN_CACHE`, zero device sync,
     immune to Inductor buffer reuse, `Tensor.set_()`, and in-place mutation).
-    Only training forwards (`save_for_bwd=True`, or grad-enabled direct contexts
-    outside `inference_mode`) additionally retain live-storage entries in
-    `_CPU_VARLEN_LIVE` (bounded to `max(1024, FLA_TENSOR_CACHE_SIZE * 256)`
-    views per backing storage) or publish device-only/oversized entries to
-    `_BWD_CU_CACHE` (bounded to `max(1024, FLA_TENSOR_CACHE_SIZE * 256)`
-    entries); forward-only inference stays bounded by `FLA_TENSOR_CACHE_SIZE`
-    without retaining training-lifetime metadata. When `cu_seqlens` is
+    Only in-flight training forwards (`save_for_bwd=True`, or grad-enabled direct
+    contexts outside `inference_mode`) retain entries in `_CPU_VARLEN_LIVE`
+    (globally bounded across all storages to `max(1024, FLA_TENSOR_CACHE_SIZE * 256)`)
+    or publish device-only/oversized entries to `_BWD_CU_CACHE` (globally bounded
+    to `max(1024, FLA_TENSOR_CACHE_SIZE * 256)` and merging schedules across
+    heterogeneous chunk sizes for the same verified key). Each entry is retired
+    immediately when its matching backward(s) complete, leaving only the
+    `FLA_TENSOR_CACHE_SIZE` recent LRU (`_CPU_VARLEN_CACHE` / `_BWD_RECENT_CACHE`);
+    forward-only inference stays bounded by `FLA_TENSOR_CACHE_SIZE` with zero
+    live-storage retention. When `cu_seqlens` is
     device-only without `cu_seqlens_cpu` (or oversized), forward ops use the
     stream-local, SSA-scoped `meta_token` cache (merged across stacked training
     layers in one compiled graph by AOTAutograd's joint-graph FX CSE) and, when
@@ -1217,9 +1385,11 @@ def custom_op_ctx(
         op_cache: dict[Any, Any] | None = None
         verified_cu: torch.Tensor | None = None
         publish_cu: torch.Tensor | None = None
+        release_cpu_key: tuple[Any, ...] | None = None
+        release_bwd_key: tuple[Any, ...] | None = None
 
         if cu_seqlens is not None:
-            op_cache = _get_cpu_varlen_cache(
+            op_cache, cpu_key = _get_cpu_varlen_cache_with_key(
                 cu_seqlens,
                 cu_seqlens_cpu,
                 track_live=track_live,
@@ -1228,8 +1398,13 @@ def custom_op_ctx(
             if op_cache is not None:
                 _detach_stale_bwd_tid_if_swapped(cu_seqlens)
                 verified_cu = cu_seqlens
+                if for_backward:
+                    release_cpu_key = cpu_key
             elif for_backward:
-                op_cache = _lookup_bwd_cu_cache(cu_seqlens, ref_device=ref.device)
+                op_cache, release_bwd_key = _lookup_bwd_cu_cache_with_key(
+                    cu_seqlens,
+                    ref_device=ref.device,
+                )
                 if op_cache is not None:
                     verified_cu = cu_seqlens
             else:
@@ -1255,26 +1430,90 @@ def custom_op_ctx(
             yield
         finally:
             _prune_expired_op_cache(op_cache)
-            if publish_cu is not None and op_cache:
+            if publish_cu is not None:
                 _publish_bwd_cu_cache(publish_cu, op_cache, ref_device=ref.device)
+            if release_cpu_key is not None:
+                _release_cpu_varlen_live_key(release_cpu_key)
+            if release_bwd_key is not None:
+                _release_bwd_cu_cache_key(release_bwd_key)
+
+
+_INFERENCE_MODE_EFFECTS_COMPAT_INSTALLED = False
+
+
+def _install_effectful_op_compat() -> None:
+    """Install idempotent PyTorch 2.7 compatibility shims for effectful custom ops:
+
+    1. Mark `higher_order.with_effects` and `prims._sink_tokens.default` as
+       impure in `torch.fx.node._side_effectful_functions` so Inductor's FX
+       `eliminate_dead_code()` does not drop unused collective ops during
+       inference-only lowering (before `GraphLowering` emits `EffectfulKernel`).
+    2. Register base `FunctionalTensor` outputs returned by `handle_effects`
+       into the active `FunctionalTensorMode._storage_to_base` under
+       `torch.inference_mode()` (in PyTorch 2.7, `handle_effects` wraps outputs
+       with a throwaway `PythonFunctionalizeAPI()` mode, causing subsequent
+       view ops like `unbind` / slicing / indexing on effectful outputs to
+       raise `KeyError` on `_storage_to_base`).
+    """
+    global _INFERENCE_MODE_EFFECTS_COMPAT_INSTALLED
+    try:
+        import torch.fx.node as _fx_node
+        _fx_node._side_effectful_functions.add(torch.ops.higher_order.with_effects)
+        _fx_node._side_effectful_functions.add(torch.ops.prims._sink_tokens.default)
+    except Exception:
+        pass
+
+    if _INFERENCE_MODE_EFFECTS_COMPAT_INSTALLED:
+        return
+    try:
+        import torch._subclasses.functional_tensor as _ft
+        from torch._higher_order_ops.effects import has_effects as _has_effects
+        from torch.utils import _pytree as _pytree
+
+        _orig_dispatch = _ft.FunctionalTensorMode.__torch_dispatch__
+
+        def _fla_ftm_dispatch(self, func, types, args=(), kwargs=None):
+            res = _orig_dispatch(self, func, types, args, kwargs)
+            if (
+                not self.export
+                and torch.is_inference_mode_enabled()
+                and hasattr(self, "_storage_to_base")
+                and _has_effects(func, args, kwargs or {})
+            ):
+                def _register_base(t: Any) -> None:
+                    if isinstance(t, _ft.FunctionalTensor) and t.is_base_tensor():
+                        st = t.elem.untyped_storage()
+                        if st not in self._storage_to_base:
+                            self._storage_to_base[st] = t
+
+                _pytree.tree_map_only(_ft.FunctionalTensor, _register_base, res)
+            return res
+
+        _ft.FunctionalTensorMode.__torch_dispatch__ = _fla_ftm_dispatch
+        _INFERENCE_MODE_EFFECTS_COMPAT_INSTALLED = True
+    except Exception:
+        pass
 
 
 def register_effectful_op(op: Any) -> None:
     """Mark a custom op as having ordered side effects (e.g. distributed collectives).
 
-    Prevents AOTAutograd / Inductor dead-code elimination from dropping a collective op
-    on ranks whose local computation does not consume the received tensor.
+    Prevents AOTAutograd / Inductor dead-code elimination and CSE from dropping
+    or merging collective ops across ranks (including inference-only lowering
+    and `torch.inference_mode()` views on PyTorch 2.7).
     """
+    overload = getattr(op, '_opoverload', op)
     try:
         from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
-        _register_effectful_op(op, _EffectType.ORDERED)
+        _register_effectful_op(overload, _EffectType.ORDERED)
     except Exception:
         pass
     try:
         import torch.fx.node
-        torch.fx.node.has_side_effect(op)
+        torch.fx.node.has_side_effect(overload)
     except Exception:
         pass
+    _install_effectful_op_compat()
 
 
 def _make_contiguous_one(x: torch.Tensor | None) -> torch.Tensor | None:
@@ -1365,6 +1604,7 @@ __all__ = [
     'pack_cp_context',
     'pack_process_group',
     'pad_varlen_h',
+    'register_effectful_op',
     'unpack_cp_context',
     'unpack_process_group',
     'unpad_varlen_h',

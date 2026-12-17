@@ -28,6 +28,7 @@ from fla.utils.custom_op import (
     needs_backward,
     pack_cp_context,
     pad_varlen_h,
+    register_effectful_op,
     unpack_cp_context,
     unpad_varlen_h,
     varlen_meta_token,
@@ -208,8 +209,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         )
 
 
-@torch.library.custom_op("fla::chunk_gated_delta_rule_fwd", mutates_args=())
-def _chunk_gated_delta_rule_fwd_op(
+def _chunk_gated_delta_rule_fwd_impl(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -361,7 +361,6 @@ def _chunk_gated_delta_rule_fwd_op(
         )
 
 
-@_chunk_gated_delta_rule_fwd_op.register_fake
 def _chunk_gated_delta_rule_fwd_fake(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -464,8 +463,122 @@ def _chunk_gated_delta_rule_fwd_fake(
     return o, final_state, h, g_out, A, q_norm, q_rstd, k_norm, k_rstd, beta_post, cp_h0, w, v_new
 
 
-@torch.library.custom_op("fla::chunk_gated_delta_rule_bwd", mutates_args=())
-def _chunk_gated_delta_rule_bwd_op(
+@torch.library.custom_op("fla::chunk_gated_delta_rule_fwd", mutates_args=())
+def _chunk_gated_delta_rule_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    state_v_first: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    use_beta_sigmoid_in_kernel: bool,
+    allow_neg_eigval: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    chunk_size: int,
+    return_intermediate_states: bool,
+    disable_recompute: bool,
+    use_graph: bool,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_gated_delta_rule_fwd_impl(
+        q, k, v, g, beta, scale, initial_state, output_final_state, state_v_first,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, use_qk_l2norm_in_kernel, use_gate_in_kernel,
+        A_log, dt_bias, use_beta_sigmoid_in_kernel, allow_neg_eigval,
+        cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        chunk_size, return_intermediate_states, disable_recompute, use_graph, save_for_bwd, meta_token,
+    )
+
+
+_chunk_gated_delta_rule_fwd_op.register_fake(_chunk_gated_delta_rule_fwd_fake)
+
+
+@torch.library.custom_op("fla::chunk_gated_delta_rule_cp_fwd", mutates_args=())
+def _chunk_gated_delta_rule_cp_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    state_v_first: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    use_beta_sigmoid_in_kernel: bool,
+    allow_neg_eigval: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    chunk_size: int,
+    return_intermediate_states: bool,
+    disable_recompute: bool,
+    use_graph: bool,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_gated_delta_rule_fwd_impl(
+        q, k, v, g, beta, scale, initial_state, output_final_state, state_v_first,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, use_qk_l2norm_in_kernel, use_gate_in_kernel,
+        A_log, dt_bias, use_beta_sigmoid_in_kernel, allow_neg_eigval,
+        cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        chunk_size, return_intermediate_states, disable_recompute, use_graph, save_for_bwd, meta_token,
+    )
+
+
+_chunk_gated_delta_rule_cp_fwd_op.register_fake(_chunk_gated_delta_rule_fwd_fake)
+register_effectful_op(torch.ops.fla.chunk_gated_delta_rule_cp_fwd.default)
+
+
+def _chunk_gated_delta_rule_bwd_impl(
     q: torch.Tensor,
     q_rstd: torch.Tensor | None,
     k: torch.Tensor,
@@ -604,7 +717,6 @@ def _chunk_gated_delta_rule_bwd_op(
         return dq.to(q), dk.to(k), dv.to(v), dg.to(g_ref), db.to(beta_raw), dh0_out, dA_log_out, ddt_bias_out
 
 
-@_chunk_gated_delta_rule_bwd_op.register_fake
 def _chunk_gated_delta_rule_bwd_fake(
     q: torch.Tensor,
     q_rstd: torch.Tensor | None,
@@ -669,6 +781,121 @@ def _chunk_gated_delta_rule_bwd_fake(
         dA_log,
         ddt_bias,
     )
+
+
+@torch.library.custom_op("fla::chunk_gated_delta_rule_bwd", mutates_args=())
+def _chunk_gated_delta_rule_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta_raw: torch.Tensor,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    g_input: torch.Tensor | None,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    w: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    h: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    state_v_first: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    use_beta_sigmoid_in_kernel: bool,
+    allow_neg_eigval: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    chunk_size: int,
+    use_graph: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_gated_delta_rule_bwd_impl(
+        q, q_rstd, k, k_rstd, v, g, beta_raw, beta, A, initial_state, do, dht,
+        g_input, A_log, dt_bias, w, v_new, h, cu_seqlens, cu_seqlens_cpu, chunk_indices,
+        scale, state_v_first, use_qk_l2norm_in_kernel, use_gate_in_kernel,
+        use_beta_sigmoid_in_kernel, allow_neg_eigval, cp_group_name, cp_meta,
+        cp_pre_num_ranks_dev, cp_post_num_ranks_dev, chunk_size, use_graph,
+    )
+
+
+_chunk_gated_delta_rule_bwd_op.register_fake(_chunk_gated_delta_rule_bwd_fake)
+
+
+@torch.library.custom_op("fla::chunk_gated_delta_rule_cp_bwd", mutates_args=())
+def _chunk_gated_delta_rule_cp_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta_raw: torch.Tensor,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    g_input: torch.Tensor | None,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    w: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    h: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    state_v_first: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    use_beta_sigmoid_in_kernel: bool,
+    allow_neg_eigval: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    chunk_size: int,
+    use_graph: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_gated_delta_rule_bwd_impl(
+        q, q_rstd, k, k_rstd, v, g, beta_raw, beta, A, initial_state, do, dht,
+        g_input, A_log, dt_bias, w, v_new, h, cu_seqlens, cu_seqlens_cpu, chunk_indices,
+        scale, state_v_first, use_qk_l2norm_in_kernel, use_gate_in_kernel,
+        use_beta_sigmoid_in_kernel, allow_neg_eigval, cp_group_name, cp_meta,
+        cp_pre_num_ranks_dev, cp_post_num_ranks_dev, chunk_size, use_graph,
+    )
+
+
+_chunk_gated_delta_rule_cp_bwd_op.register_fake(_chunk_gated_delta_rule_bwd_fake)
+register_effectful_op(torch.ops.fla.chunk_gated_delta_rule_cp_bwd.default)
 
 
 def _chunk_gated_delta_rule_setup_context(ctx, inputs, output):
@@ -799,7 +1026,8 @@ def _chunk_gated_delta_rule_backward(ctx, do, dht, *_unused):
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
-    dq, dk, dv, dg, db, dh0, dA_log, ddt_bias = _chunk_gated_delta_rule_bwd_op(
+    bwd_op = _chunk_gated_delta_rule_cp_bwd_op if ctx.cp_meta is not None else _chunk_gated_delta_rule_bwd_op
+    dq, dk, dv, dg, db, dh0, dA_log, ddt_bias = bwd_op(
         q,
         q_rstd,
         k,
@@ -867,6 +1095,10 @@ def _chunk_gated_delta_rule_backward(ctx, do, dht, *_unused):
 
 
 _chunk_gated_delta_rule_fwd_op.register_autograd(
+    _chunk_gated_delta_rule_backward,
+    setup_context=_chunk_gated_delta_rule_setup_context,
+)
+_chunk_gated_delta_rule_cp_fwd_op.register_autograd(
     _chunk_gated_delta_rule_backward,
     setup_context=_chunk_gated_delta_rule_setup_context,
 )
@@ -1126,8 +1358,9 @@ def chunk_gated_delta_rule(
             use_graph,
         )
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
+    fwd_op = _chunk_gated_delta_rule_cp_fwd_op if cp_meta is not None else _chunk_gated_delta_rule_fwd_op
     o, final_state, h, *_ = call_contiguous_op(
-        _chunk_gated_delta_rule_fwd_op,
+        fwd_op,
         q,
         k,
         v,

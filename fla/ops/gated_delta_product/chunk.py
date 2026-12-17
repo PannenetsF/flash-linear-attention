@@ -23,6 +23,7 @@ from fla.utils.custom_op import (
     make_contiguous,
     needs_backward,
     pack_cp_context,
+    register_effectful_op,
     unpack_cp_context,
     varlen_meta_token,
 )
@@ -164,8 +165,7 @@ class ChunkGatedDeltaProductFunction(torch.autograd.Function):
         return dq.to(q), dk.to(k), dv.to(v), dg, db.to(beta), None, None, dh0, None, None, None, None, None, None, None
 
 
-@torch.library.custom_op("fla::chunk_gated_delta_product_fwd", mutates_args=())
-def _chunk_gated_delta_product_fwd_op(
+def _chunk_gated_delta_product_fwd_impl(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -262,7 +262,6 @@ def _chunk_gated_delta_product_fwd_op(
         return o, final_state_out, g_int_out, A_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out, cp_h0_out
 
 
-@_chunk_gated_delta_product_fwd_op.register_fake
 def _chunk_gated_delta_product_fwd_fake(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -332,8 +331,94 @@ def _chunk_gated_delta_product_fwd_fake(
     return o, final_state, g_int, A, q_norm, q_rstd, k_norm, k_rstd, cp_h0
 
 
-@torch.library.custom_op("fla::chunk_gated_delta_product_bwd", mutates_args=())
-def _chunk_gated_delta_product_bwd_op(
+@torch.library.custom_op("fla::chunk_gated_delta_product_fwd", mutates_args=())
+def _chunk_gated_delta_product_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    scale: float,
+    num_householder: int,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    chunk_indices_dp: torch.Tensor | None,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_gated_delta_product_fwd_impl(
+        q, k, v, g, beta, scale, num_householder, initial_state, output_final_state,
+        use_qk_l2norm_in_kernel, cu_seqlens, cu_seqlens_cpu, chunk_indices, chunk_indices_dp,
+        cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev, save_for_bwd, meta_token,
+    )
+
+
+_chunk_gated_delta_product_fwd_op.register_fake(_chunk_gated_delta_product_fwd_fake)
+
+
+@torch.library.custom_op("fla::chunk_gated_delta_product_cp_fwd", mutates_args=())
+def _chunk_gated_delta_product_cp_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    beta: torch.Tensor,
+    scale: float,
+    num_householder: int,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    chunk_indices_dp: torch.Tensor | None,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_gated_delta_product_fwd_impl(
+        q, k, v, g, beta, scale, num_householder, initial_state, output_final_state,
+        use_qk_l2norm_in_kernel, cu_seqlens, cu_seqlens_cpu, chunk_indices, chunk_indices_dp,
+        cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev, save_for_bwd, meta_token,
+    )
+
+
+_chunk_gated_delta_product_cp_fwd_op.register_fake(_chunk_gated_delta_product_fwd_fake)
+register_effectful_op(torch.ops.fla.chunk_gated_delta_product_cp_fwd.default)
+
+
+def _chunk_gated_delta_product_bwd_impl(
     q: torch.Tensor,
     q_rstd: torch.Tensor | None,
     k: torch.Tensor,
@@ -395,7 +480,6 @@ def _chunk_gated_delta_product_bwd_op(
         return dq.to(q), dk.to(k), dv.to(v), dg_out, db.to(beta), dh0_out
 
 
-@_chunk_gated_delta_product_bwd_op.register_fake
 def _chunk_gated_delta_product_bwd_fake(
     q: torch.Tensor,
     q_rstd: torch.Tensor | None,
@@ -438,6 +522,75 @@ def _chunk_gated_delta_product_bwd_fake(
         torch.empty_like(beta, memory_format=torch.contiguous_format),
         dh0,
     )
+
+
+@torch.library.custom_op("fla::chunk_gated_delta_product_bwd", mutates_args=())
+def _chunk_gated_delta_product_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g_interleaved: torch.Tensor | None,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices_dp: torch.Tensor | None,
+    scale: float,
+    num_householder: int,
+    use_qk_l2norm_in_kernel: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _chunk_gated_delta_product_bwd_impl(
+        q, q_rstd, k, k_rstd, v, g_interleaved, beta, A, initial_state, do, dht,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices_dp, scale, num_householder,
+        use_qk_l2norm_in_kernel, cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+    )
+
+
+_chunk_gated_delta_product_bwd_op.register_fake(_chunk_gated_delta_product_bwd_fake)
+
+
+@torch.library.custom_op("fla::chunk_gated_delta_product_cp_bwd", mutates_args=())
+def _chunk_gated_delta_product_cp_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g_interleaved: torch.Tensor | None,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices_dp: torch.Tensor | None,
+    scale: float,
+    num_householder: int,
+    use_qk_l2norm_in_kernel: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _chunk_gated_delta_product_bwd_impl(
+        q, q_rstd, k, k_rstd, v, g_interleaved, beta, A, initial_state, do, dht,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices_dp, scale, num_householder,
+        use_qk_l2norm_in_kernel, cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+    )
+
+
+_chunk_gated_delta_product_cp_bwd_op.register_fake(_chunk_gated_delta_product_bwd_fake)
+register_effectful_op(torch.ops.fla.chunk_gated_delta_product_cp_bwd.default)
 
 
 def _chunk_gated_delta_product_setup_context(ctx, inputs, output):
@@ -513,7 +666,8 @@ def _chunk_gated_delta_product_backward(ctx, do, dht, *_unused):
     ) = ctx.saved_tensors
     if do is None:
         do = q.new_zeros(*q.shape[:-1], v.shape[-1])
-    dq, dk, dv, dg, db, dh0 = _chunk_gated_delta_product_bwd_op(
+    bwd_op = _chunk_gated_delta_product_cp_bwd_op if ctx.cp_meta is not None else _chunk_gated_delta_product_bwd_op
+    dq, dk, dv, dg, db, dh0 = bwd_op(
         q,
         q_rstd,
         k,
@@ -561,6 +715,10 @@ def _chunk_gated_delta_product_backward(ctx, do, dht, *_unused):
 
 
 _chunk_gated_delta_product_fwd_op.register_autograd(
+    _chunk_gated_delta_product_backward,
+    setup_context=_chunk_gated_delta_product_setup_context,
+)
+_chunk_gated_delta_product_cp_fwd_op.register_autograd(
     _chunk_gated_delta_product_backward,
     setup_context=_chunk_gated_delta_product_setup_context,
 )
@@ -698,8 +856,9 @@ def chunk_gated_delta_product(
             chunk_indices_dp,
         )
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
+    fwd_op = _chunk_gated_delta_product_cp_fwd_op if cp_meta is not None else _chunk_gated_delta_product_fwd_op
     o, final_state, *_ = call_contiguous_op(
-        _chunk_gated_delta_product_fwd_op,
+        fwd_op,
         q,
         k,
         v,

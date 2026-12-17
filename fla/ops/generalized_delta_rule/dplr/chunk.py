@@ -39,6 +39,7 @@ from fla.utils.custom_op import (
     needs_backward,
     pack_cp_context,
     pad_varlen_h,
+    register_effectful_op,
     unpack_cp_context,
     unpad_varlen_h,
     varlen_meta_token,
@@ -650,8 +651,7 @@ def _chunk_dplr_bwd_impl(
     return dq.to(q), dk.to(k), dv.to(v), da.to(a), db.to(b), dgk.to(gk), dh0
 
 
-@torch.library.custom_op("fla::chunk_dplr_delta_rule_triton_fwd", mutates_args=())
-def _chunk_dplr_delta_rule_triton_fwd_op(
+def _chunk_dplr_delta_rule_triton_fwd_impl(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -773,7 +773,6 @@ def _chunk_dplr_delta_rule_triton_fwd_op(
         )
 
 
-@_chunk_dplr_delta_rule_triton_fwd_op.register_fake
 def _chunk_dplr_delta_rule_triton_fwd_fake(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -865,8 +864,110 @@ def _chunk_dplr_delta_rule_triton_fwd_fake(
     return o, final_state, cp_h0, gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv
 
 
-@torch.library.custom_op("fla::chunk_dplr_delta_rule_triton_bwd", mutates_args=())
-def _chunk_dplr_delta_rule_triton_bwd_op(
+@torch.library.custom_op("fla::chunk_dplr_delta_rule_triton_fwd", mutates_args=())
+def _chunk_dplr_delta_rule_triton_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    gk: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    safe_gate: bool,
+    chunk_size: int,
+    disable_recompute: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_dplr_delta_rule_triton_fwd_impl(
+        q, k, v, a, b, gk, scale, initial_state, output_final_state,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, safe_gate, chunk_size, disable_recompute,
+        cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev, save_for_bwd, meta_token,
+    )
+
+
+_chunk_dplr_delta_rule_triton_fwd_op.register_fake(_chunk_dplr_delta_rule_triton_fwd_fake)
+
+
+@torch.library.custom_op("fla::chunk_dplr_delta_rule_triton_cp_fwd", mutates_args=())
+def _chunk_dplr_delta_rule_triton_cp_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    gk: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    safe_gate: bool,
+    chunk_size: int,
+    disable_recompute: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_dplr_delta_rule_triton_fwd_impl(
+        q, k, v, a, b, gk, scale, initial_state, output_final_state,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, safe_gate, chunk_size, disable_recompute,
+        cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev, save_for_bwd, meta_token,
+    )
+
+
+_chunk_dplr_delta_rule_triton_cp_fwd_op.register_fake(_chunk_dplr_delta_rule_triton_fwd_fake)
+register_effectful_op(torch.ops.fla.chunk_dplr_delta_rule_triton_cp_fwd.default)
+
+
+def _chunk_dplr_delta_rule_triton_bwd_impl(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -997,7 +1098,6 @@ def _chunk_dplr_delta_rule_triton_bwd_op(
         return dq, dk, dv, da, db, dgk, dh0_out
 
 
-@_chunk_dplr_delta_rule_triton_bwd_op.register_fake
 def _chunk_dplr_delta_rule_triton_bwd_fake(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1055,6 +1155,117 @@ def _chunk_dplr_delta_rule_triton_bwd_fake(
         torch.empty_like(gk, memory_format=torch.contiguous_format),
         dh0,
     )
+
+
+@torch.library.custom_op("fla::chunk_dplr_delta_rule_triton_bwd", mutates_args=())
+def _chunk_dplr_delta_rule_triton_bwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    gk: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    gi: torch.Tensor | None,
+    ge: torch.Tensor | None,
+    A_qk: torch.Tensor | None,
+    A_qb: torch.Tensor | None,
+    A_ak: torch.Tensor | None,
+    qg: torch.Tensor | None,
+    kg: torch.Tensor | None,
+    ag: torch.Tensor | None,
+    bg: torch.Tensor | None,
+    w: torch.Tensor | None,
+    h: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    A_ab_inv: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    safe_gate: bool,
+    chunk_size: int,
+    disable_recompute: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_dplr_delta_rule_triton_bwd_impl(
+        q, k, v, a, b, gk, initial_state, do, dht,
+        gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, scale, safe_gate, chunk_size, disable_recompute,
+        cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+    )
+
+
+_chunk_dplr_delta_rule_triton_bwd_op.register_fake(_chunk_dplr_delta_rule_triton_bwd_fake)
+
+
+@torch.library.custom_op("fla::chunk_dplr_delta_rule_triton_cp_bwd", mutates_args=())
+def _chunk_dplr_delta_rule_triton_cp_bwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    gk: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    gi: torch.Tensor | None,
+    ge: torch.Tensor | None,
+    A_qk: torch.Tensor | None,
+    A_qb: torch.Tensor | None,
+    A_ak: torch.Tensor | None,
+    qg: torch.Tensor | None,
+    kg: torch.Tensor | None,
+    ag: torch.Tensor | None,
+    bg: torch.Tensor | None,
+    w: torch.Tensor | None,
+    h: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    A_ab_inv: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    safe_gate: bool,
+    chunk_size: int,
+    disable_recompute: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_dplr_delta_rule_triton_bwd_impl(
+        q, k, v, a, b, gk, initial_state, do, dht,
+        gi, ge, A_qk, A_qb, A_ak, qg, kg, ag, bg, w, h, v_new, A_ab_inv,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, scale, safe_gate, chunk_size, disable_recompute,
+        cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+    )
+
+
+_chunk_dplr_delta_rule_triton_cp_bwd_op.register_fake(_chunk_dplr_delta_rule_triton_bwd_fake)
+register_effectful_op(torch.ops.fla.chunk_dplr_delta_rule_triton_cp_bwd.default)
 
 
 def _chunk_dplr_delta_rule_triton_setup_context(ctx, inputs, output):
@@ -1183,7 +1394,12 @@ def _chunk_dplr_delta_rule_triton_backward(ctx, do, dht, *_unused):
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
-    dq, dk, dv, da, db, dgk, dh0 = _chunk_dplr_delta_rule_triton_bwd_op(
+    bwd_op = (
+        _chunk_dplr_delta_rule_triton_cp_bwd_op
+        if ctx.cp_meta is not None
+        else _chunk_dplr_delta_rule_triton_bwd_op
+    )
+    dq, dk, dv, da, db, dgk, dh0 = bwd_op(
         q,
         k,
         v,
@@ -1244,6 +1460,10 @@ def _chunk_dplr_delta_rule_triton_backward(ctx, do, dht, *_unused):
 
 
 _chunk_dplr_delta_rule_triton_fwd_op.register_autograd(
+    _chunk_dplr_delta_rule_triton_backward,
+    setup_context=_chunk_dplr_delta_rule_triton_setup_context,
+)
+_chunk_dplr_delta_rule_triton_cp_fwd_op.register_autograd(
     _chunk_dplr_delta_rule_triton_backward,
     setup_context=_chunk_dplr_delta_rule_triton_setup_context,
 )
@@ -1391,8 +1611,13 @@ def chunk_dplr_delta_rule(
     if not safe_gate and lower_bound is not None and gate_bound_is_safe(lower_bound, chunk_size):
         safe_gate = True
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
+    fwd_op = (
+        _chunk_dplr_delta_rule_triton_cp_fwd_op
+        if cp_meta is not None
+        else _chunk_dplr_delta_rule_triton_fwd_op
+    )
     o, final_state, *_ = call_contiguous_op(
-        _chunk_dplr_delta_rule_triton_fwd_op,
+        fwd_op,
         q,
         k,
         v,

@@ -29,6 +29,7 @@ from fla.utils.custom_op import (
     needs_backward,
     pack_cp_context,
     pad_varlen_h,
+    register_effectful_op,
     unpack_cp_context,
     unpad_varlen_h,
     varlen_meta_token,
@@ -263,8 +264,7 @@ def _prepare_kda_chunk_indices(
     return chunk_indices, chunk_offsets
 
 
-@torch.library.custom_op("fla::chunk_kda_fwd", mutates_args=())
-def _chunk_kda_fwd_op(
+def _chunk_kda_fwd_impl(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -431,7 +431,6 @@ def _chunk_kda_fwd_op(
         )
 
 
-@_chunk_kda_fwd_op.register_fake
 def _chunk_kda_fwd_fake(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -584,8 +583,140 @@ def _chunk_kda_fwd_fake(
     )
 
 
-@torch.library.custom_op("fla::chunk_kda_bwd", mutates_args=())
-def _chunk_kda_bwd_op(
+@torch.library.custom_op("fla::chunk_kda_fwd", mutates_args=())
+def _chunk_kda_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    use_beta_sigmoid_in_kernel: bool,
+    allow_neg_eigval: bool,
+    state_v_first: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    return_intermediate_states: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    use_graph: bool,
+    max_num_seqs: int | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_kda_fwd_impl(
+        q, k, v, g, beta, A_log, dt_bias, scale, initial_state, output_final_state,
+        use_qk_l2norm_in_kernel, use_gate_in_kernel, use_beta_sigmoid_in_kernel, allow_neg_eigval,
+        state_v_first, cu_seqlens, cu_seqlens_cpu, chunk_indices, safe_gate, lower_bound,
+        chunk_size, disable_recompute, return_intermediate_states, cp_group_name, cp_meta,
+        cp_pre_num_ranks_dev, cp_post_num_ranks_dev, use_graph, max_num_seqs, save_for_bwd, meta_token,
+    )
+
+
+_chunk_kda_fwd_op.register_fake(_chunk_kda_fwd_fake)
+
+
+@torch.library.custom_op("fla::chunk_kda_cp_fwd", mutates_args=())
+def _chunk_kda_cp_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    use_beta_sigmoid_in_kernel: bool,
+    allow_neg_eigval: bool,
+    state_v_first: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    return_intermediate_states: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    use_graph: bool,
+    max_num_seqs: int | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_kda_fwd_impl(
+        q, k, v, g, beta, A_log, dt_bias, scale, initial_state, output_final_state,
+        use_qk_l2norm_in_kernel, use_gate_in_kernel, use_beta_sigmoid_in_kernel, allow_neg_eigval,
+        state_v_first, cu_seqlens, cu_seqlens_cpu, chunk_indices, safe_gate, lower_bound,
+        chunk_size, disable_recompute, return_intermediate_states, cp_group_name, cp_meta,
+        cp_pre_num_ranks_dev, cp_post_num_ranks_dev, use_graph, max_num_seqs, save_for_bwd, meta_token,
+    )
+
+
+_chunk_kda_cp_fwd_op.register_fake(_chunk_kda_fwd_fake)
+register_effectful_op(torch.ops.fla.chunk_kda_cp_fwd.default)
+
+
+def _chunk_kda_bwd_impl(
     q: torch.Tensor,
     q_rstd: torch.Tensor | None,
     k: torch.Tensor,
@@ -761,7 +892,6 @@ def _chunk_kda_bwd_op(
         )
 
 
-@_chunk_kda_bwd_op.register_fake
 def _chunk_kda_bwd_fake(
     q: torch.Tensor,
     q_rstd: torch.Tensor | None,
@@ -832,6 +962,141 @@ def _chunk_kda_bwd_fake(
         dA,
         dbias,
     )
+
+
+@torch.library.custom_op("fla::chunk_kda_bwd", mutates_args=())
+def _chunk_kda_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g_cumsum: torch.Tensor | None,
+    g_input: torch.Tensor,
+    beta_raw: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    Aqk: torch.Tensor,
+    Akk: torch.Tensor,
+    w: torch.Tensor | None,
+    u: torch.Tensor | None,
+    qg: torch.Tensor | None,
+    kg: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    h: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    use_beta_sigmoid_in_kernel: bool,
+    allow_neg_eigval: bool,
+    state_v_first: bool,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    use_graph: bool,
+    max_num_seqs: int | None,
+    chunk_offsets: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_kda_bwd_impl(
+        q, q_rstd, k, k_rstd, v, g_cumsum, g_input, beta_raw, beta, A_log, dt_bias,
+        Aqk, Akk, w, u, qg, kg, v_new, h, initial_state, do, dht,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, scale, use_qk_l2norm_in_kernel,
+        use_gate_in_kernel, use_beta_sigmoid_in_kernel, allow_neg_eigval, state_v_first,
+        safe_gate, lower_bound, chunk_size, disable_recompute, cp_group_name, cp_meta,
+        cp_pre_num_ranks_dev, cp_post_num_ranks_dev, use_graph, max_num_seqs, chunk_offsets,
+    )
+
+
+_chunk_kda_bwd_op.register_fake(_chunk_kda_bwd_fake)
+
+
+@torch.library.custom_op("fla::chunk_kda_cp_bwd", mutates_args=())
+def _chunk_kda_cp_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g_cumsum: torch.Tensor | None,
+    g_input: torch.Tensor,
+    beta_raw: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    Aqk: torch.Tensor,
+    Akk: torch.Tensor,
+    w: torch.Tensor | None,
+    u: torch.Tensor | None,
+    qg: torch.Tensor | None,
+    kg: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    h: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    use_beta_sigmoid_in_kernel: bool,
+    allow_neg_eigval: bool,
+    state_v_first: bool,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    use_graph: bool,
+    max_num_seqs: int | None,
+    chunk_offsets: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_kda_bwd_impl(
+        q, q_rstd, k, k_rstd, v, g_cumsum, g_input, beta_raw, beta, A_log, dt_bias,
+        Aqk, Akk, w, u, qg, kg, v_new, h, initial_state, do, dht,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, scale, use_qk_l2norm_in_kernel,
+        use_gate_in_kernel, use_beta_sigmoid_in_kernel, allow_neg_eigval, state_v_first,
+        safe_gate, lower_bound, chunk_size, disable_recompute, cp_group_name, cp_meta,
+        cp_pre_num_ranks_dev, cp_post_num_ranks_dev, use_graph, max_num_seqs, chunk_offsets,
+    )
+
+
+_chunk_kda_cp_bwd_op.register_fake(_chunk_kda_bwd_fake)
+register_effectful_op(torch.ops.fla.chunk_kda_cp_bwd.default)
 
 
 def _chunk_kda_setup_context(ctx, inputs, output):
@@ -992,7 +1257,8 @@ def _chunk_kda_backward(ctx, do, dht, *_unused):
     ) = ctx.saved_tensors
     if do is None:
         do = torch.zeros_like(v, dtype=q.dtype)
-    dq, dk, dv, dg, db, dh0, dA, dbias = _chunk_kda_bwd_op(
+    bwd_op = _chunk_kda_cp_bwd_op if ctx.cp_meta is not None else _chunk_kda_bwd_op
+    dq, dk, dv, dg, db, dh0, dA, dbias = bwd_op(
         q,
         q_rstd,
         k,
@@ -1072,6 +1338,10 @@ def _chunk_kda_backward(ctx, do, dht, *_unused):
 
 
 _chunk_kda_fwd_op.register_autograd(
+    _chunk_kda_backward,
+    setup_context=_chunk_kda_setup_context,
+)
+_chunk_kda_cp_fwd_op.register_autograd(
     _chunk_kda_backward,
     setup_context=_chunk_kda_setup_context,
 )
@@ -1402,8 +1672,9 @@ def chunk_kda(
             chunk_indices,
         )
     cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
+    fwd_op = _chunk_kda_cp_fwd_op if cp_meta is not None else _chunk_kda_fwd_op
     o, final_state, h, *_ = call_contiguous_op(
-        _chunk_kda_fwd_op,
+        fwd_op,
         q,
         k,
         v,

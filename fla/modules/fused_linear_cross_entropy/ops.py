@@ -33,6 +33,7 @@ from fla.utils.custom_op import (
     make_contiguous,
     needs_backward,
     pack_process_group,
+    register_effectful_op,
     unpack_process_group,
 )
 
@@ -317,8 +318,7 @@ class FusedLinearCrossEntropyFunction(torch.autograd.Function):
         return dx, None, dw, db, None, None, None, None, None, None, None, None, None, None
 
 
-@torch.library.custom_op("fla::fused_linear_cross_entropy_fwd", mutates_args=())
-def _fused_linear_cross_entropy_fwd_op(
+def _fused_linear_cross_entropy_fwd_impl(
     x: torch.Tensor,
     target: torch.Tensor,
     weight: torch.Tensor,
@@ -369,7 +369,58 @@ def _fused_linear_cross_entropy_fwd_op(
             )
 
 
-@_fused_linear_cross_entropy_fwd_op.register_fake
+@torch.library.custom_op("fla::fused_linear_cross_entropy_fwd", mutates_args=())
+def _fused_linear_cross_entropy_fwd_op(
+    x: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    ignore_index: int,
+    label_smoothing: float,
+    logit_scale: float,
+    logit_softcapping: float | None,
+    num_chunks: int,
+    reduction: str,
+    use_l2warp: bool,
+    l2_penalty_factor: float,
+    accumulate_grad_in_fp32: bool,
+    process_group_name: str | None,
+    save_for_bwd: bool,
+    amp_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _fused_linear_cross_entropy_fwd_impl(
+        x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
+        logit_softcapping, num_chunks, reduction, use_l2warp, l2_penalty_factor,
+        accumulate_grad_in_fp32, process_group_name, save_for_bwd, amp_dtype,
+    )
+
+
+@torch.library.custom_op("fla::fused_linear_cross_entropy_dist_fwd", mutates_args=())
+def _fused_linear_cross_entropy_dist_fwd_op(
+    x: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    ignore_index: int,
+    label_smoothing: float,
+    logit_scale: float,
+    logit_softcapping: float | None,
+    num_chunks: int,
+    reduction: str,
+    use_l2warp: bool,
+    l2_penalty_factor: float,
+    accumulate_grad_in_fp32: bool,
+    process_group_name: str | None,
+    save_for_bwd: bool,
+    amp_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _fused_linear_cross_entropy_fwd_impl(
+        x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
+        logit_softcapping, num_chunks, reduction, use_l2warp, l2_penalty_factor,
+        accumulate_grad_in_fp32, process_group_name, save_for_bwd, amp_dtype,
+    )
+
+
 def _fused_linear_cross_entropy_fwd_fake(
     x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
     logit_softcapping, num_chunks, reduction, use_l2warp, l2_penalty_factor,
@@ -380,6 +431,11 @@ def _fused_linear_cross_entropy_fwd_fake(
     dw = torch.empty_like(weight, memory_format=torch.contiguous_format) if save_for_bwd else empty_dummy(weight)
     db = torch.empty_like(bias, memory_format=torch.contiguous_format) if (bias is not None and save_for_bwd) else empty_dummy(x)
     return loss, dx, dw, db
+
+
+_fused_linear_cross_entropy_fwd_op.register_fake(_fused_linear_cross_entropy_fwd_fake)
+_fused_linear_cross_entropy_dist_fwd_op.register_fake(_fused_linear_cross_entropy_fwd_fake)
+register_effectful_op(torch.ops.fla.fused_linear_cross_entropy_dist_fwd.default)
 
 
 def _fused_linear_cross_entropy_setup_context(ctx, inputs, output):
@@ -430,6 +486,10 @@ def _fused_linear_cross_entropy_backward(ctx, do, *_unused):
 
 
 _fused_linear_cross_entropy_fwd_op.register_autograd(
+    _fused_linear_cross_entropy_backward,
+    setup_context=_fused_linear_cross_entropy_setup_context,
+)
+_fused_linear_cross_entropy_dist_fwd_op.register_autograd(
     _fused_linear_cross_entropy_backward,
     setup_context=_fused_linear_cross_entropy_setup_context,
 )
@@ -522,8 +582,13 @@ def fused_linear_cross_entropy_loss(
         if dev_type != "meta" and torch.is_autocast_enabled(dev_type)
         else None
     )
+    fwd_op = (
+        _fused_linear_cross_entropy_dist_fwd_op
+        if process_group_name is not None
+        else _fused_linear_cross_entropy_fwd_op
+    )
     loss, _, _, _ = call_contiguous_op(
-        _fused_linear_cross_entropy_fwd_op,
+        fwd_op,
         x,
         target,
         weight,

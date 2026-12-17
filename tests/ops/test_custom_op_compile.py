@@ -1391,7 +1391,7 @@ def test_custom_op_ctx_meta_token_cache_canonicalization_and_gc(monkeypatch):
     bwd_cu = torch.tensor([0, 8, 16], dtype=torch.int32)
     bwd_cache = {"k": "v"}
     _publish_bwd_cu_cache(bwd_cu, bwd_cache)
-    assert _lookup_bwd_cu_cache(bwd_cu) is bwd_cache
+    assert _lookup_bwd_cu_cache(bwd_cu) == bwd_cache
     bwd_cu[1] = 10  # version bump invalidates immediately
     assert _lookup_bwd_cu_cache(bwd_cu) is None
     _publish_bwd_cu_cache(bwd_cu, bwd_cache)
@@ -3041,6 +3041,7 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
     import weakref
 
     custom_op_mod._BWD_CU_CACHE.clear()
+    custom_op_mod._BWD_RECENT_CACHE.clear()
     custom_op_mod._BWD_LIVE_OWNERS.clear()
     for _ in range(3):
         q_t, k_t, v_t, g_t, b_t = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta)]
@@ -3048,13 +3049,17 @@ def test_compiled_device_only_varlen_fallback_token_and_bwd_cache(
         counts["bwd"] = 0
         counts["phase"] = "fwd"
         out = compiled(q_t, k_t, v_t, g_t, b_t, cu)
+        assert len(custom_op_mod._BWD_LIVE_OWNERS) == 1
+        assert len(custom_op_mod._BWD_CU_CACHE) == 1
         counts["phase"] = "bwd"
         out.sum().backward()
         assert counts["fwd"] == 1, f"Expected 1 device-only fwd build ({op_kind}), got {counts['fwd']}"
         assert counts["bwd"] == 0, f"Expected 0 device-only bwd rebuilds ({op_kind}), got {counts['bwd']}"
+        # Completed training graph retires immediately from live backward cache.
+        assert len(custom_op_mod._BWD_LIVE_OWNERS) == 0
+        assert len(custom_op_mod._BWD_CU_CACHE) == 0
     fin_count = sum(1 for info in weakref.finalize._registry.values() if info.weakref() is cu)
     assert fin_count == 0, f"Expected 0 finalizers on cu across repeated runs, got {fin_count}"
-    assert len(custom_op_mod._BWD_LIVE_OWNERS) == 1
 
     # 2) Stacked inference under torch.no_grad() and torch.inference_mode() runs cleanly
     #    without aliasing or cache leaks (PyTorch's inference AOT path does not run
@@ -3422,7 +3427,8 @@ def test_bwd_cu_cache_temporary_view_and_post_gc_alias_safety(
         cop._publish_bwd_cu_cache(cu.view(-1), {"k": step + 1000})
     gc.collect()
     assert weakref.getweakrefcount(cu) - w0 <= 1
-    assert cop._lookup_bwd_cu_cache(cu) == {"k": 1099}
+    looked_up = cop._lookup_bwd_cu_cache(cu)
+    assert looked_up is not None and looked_up["k"] == 1099
 
     # 3) SavedVariable-only temporary tensor (no Python ref alive during backward).
     x2 = torch.randn(1, 16, 8, requires_grad=True)
@@ -3950,3 +3956,509 @@ def test_inference_mode_and_no_grad_bounded_lru_no_live_retention(monkeypatch):
         assert len(cop._CPU_VARLEN_LIVE) == 0
         assert len(cop._CPU_VARLEN_CACHE) <= 4
         assert len(cop._BWD_CU_CACHE) == 0
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_effectful_cp_ops_inference_no_dce_and_inference_mode_views(monkeypatch, backend: str):
+    """[P1-1 / P1-2] Effectful CP collective ops must never be eliminated by
+    Inductor or AOTAutograd during inference (`no_grad` and `inference_mode`)
+    when `recv` is discarded, and views of their outputs must work inside
+    `torch.inference_mode()` without FunctionalTensorMode storage KeyErrors."""
+    import fla.modules.causal_conv1d.cp as conv_cp_mod
+    import fla.modules.causal_conv1d.ops as conv_ops
+    import fla.modules.token_shift.cp as ts_cp_mod
+    import fla.modules.token_shift.ops as ts_ops
+    import fla.ops.cp.comm as comm_mod
+    from fla.ops.cp.context import FLACPContext
+
+    comm_calls = [0]
+
+    def fake_send_recv_fwd(x, group=None, reverse=False):
+        comm_calls[0] += 1
+        return x + 1.0
+
+    def fake_send_recv_zigzag_fwd(front, back, group=None, reverse=False):
+        comm_calls[0] += 1
+        return front + 1.0, back + 2.0
+
+    monkeypatch.setattr(comm_mod, "send_recv_fwd", fake_send_recv_fwd)
+    monkeypatch.setattr(comm_mod, "send_recv_zigzag_fwd", fake_send_recv_zigzag_fwd)
+    monkeypatch.setattr(comm_mod, "pack_process_group", lambda g: "fake_cp_pg" if g is not None else None)
+    monkeypatch.setattr(comm_mod, "unpack_process_group", lambda name: "fake_pg_obj" if name else None)
+    monkeypatch.setattr(
+        conv_ops,
+        "causal_conv1d_fwd",
+        lambda x, weight, bias, residual, initial_state, output_final_state, activation, cu_seqlens, **kw: (x * 2.0, None),
+    )
+    monkeypatch.setattr(
+        ts_ops,
+        "token_shift_fwd",
+        lambda x, cu_seqlens=None, cache=None, output_cache=False, **kw: (x * 2.0, None),
+    )
+
+    pg = object()
+    ctx_r0 = FLACPContext(
+        group=pg,
+        cu_seqlens=torch.tensor([0, 8], dtype=torch.long),
+        is_first_rank=True,
+        is_last_rank=False,
+        conv1d_kernel_size=4,
+        pre_num_conv_tokens=0,
+    )
+    ctx_r1 = FLACPContext(
+        group=pg,
+        cu_seqlens=torch.tensor([0, 8], dtype=torch.long),
+        is_first_rank=False,
+        is_last_rank=True,
+        conv1d_kernel_size=4,
+        pre_num_conv_tokens=3,
+    )
+
+    def send_recv_discard(x):
+        _ = comm_mod.send_recv(x, group=pg)
+        return x * 2.0
+
+    def send_recv_view(x):
+        recv = comm_mod.send_recv(x, group=pg)
+        return recv[:, -2:].contiguous()
+
+    def send_recv_slice_discard(x):
+        x_view, _ = comm_mod.send_recv(x, group=pg, length=2, dim=1)
+        return x_view * 2.0
+
+    def send_recv_zigzag_discard_and_view(x):
+        _xv, _rf, rb = comm_mod.send_recv_zigzag(x, group=pg, length=2, dim=1)
+        return rb[:, -1:].contiguous()
+
+    def conv_r0(x, w):
+        return conv_cp_mod.causal_conv1d_cp(x, w, cp_context=ctx_r0)
+
+    def conv_r1(x, w):
+        return conv_cp_mod.causal_conv1d_cp(x, w, cp_context=ctx_r1)
+
+    def ts_r0(x):
+        return ts_cp_mod.token_shift_cp(x, cp_context=ctx_r0)
+
+    def ts_r1(x):
+        return ts_cp_mod.token_shift_cp(x, cp_context=ctx_r1)
+
+    x = torch.randn(1, 8, 4)
+    w = torch.randn(4, 4)
+    for mode_ctx in (torch.no_grad, torch.inference_mode):
+        for fn, args in (
+            (send_recv_discard, (x,)),
+            (send_recv_view, (x,)),
+            (send_recv_slice_discard, (x,)),
+            (send_recv_zigzag_discard_and_view, (x,)),
+            (conv_r0, (x, w)),
+            (conv_r1, (x, w)),
+            (ts_r0, (x,)),
+            (ts_r1, (x,)),
+        ):
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, backend=backend, fullgraph=True)
+            comm_calls[0] = 0
+            with mode_ctx():
+                out = compiled(*args)
+            assert comm_calls[0] == 1, f"{fn.__name__} ({backend}, {mode_ctx.__name__}): calls={comm_calls[0]}"
+            assert out.isfinite().all()
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_distributed_flce_effectful_no_dce_no_cse_and_pure_local_path(monkeypatch, backend: str):
+    """[P1-3] Distributed FLCE (`process_group is not None`) must route to the
+    effectful custom op so neither DCE nor CSE drops or merges collectives, while
+    local FLCE (`process_group is None`) remains pure."""
+    from torch._higher_order_ops.effects import SIDE_EFFECTS, _EffectType
+
+    import fla.modules.fused_linear_cross_entropy.ops as flce_ops
+
+    assert SIDE_EFFECTS.get(torch.ops.fla.fused_linear_cross_entropy_fwd.default) is None
+    assert SIDE_EFFECTS.get(torch.ops.fla.fused_linear_cross_entropy_dist_fwd.default) is _EffectType.ORDERED
+
+    calls = [0]
+    seen_pg = []
+
+    def fake_flce_fwd(
+        x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
+        logit_softcapping, num_chunks, reduction, use_l2warp, l2_penalty_factor,
+        accumulate_grad_in_fp32, process_group, **kw,
+    ):
+        calls[0] += 1
+        seen_pg.append(process_group)
+        loss = (x.float().sum() + weight.float().sum()) * 0.0 + 1.0
+        dx = torch.ones_like(x)
+        dw = torch.ones_like(weight)
+        db = torch.ones_like(bias) if bias is not None else None
+        return loss, dx, dw, db
+
+    monkeypatch.setattr(flce_ops, "fused_linear_cross_entropy_fwd", fake_flce_fwd)
+    monkeypatch.setattr(flce_ops, "pack_process_group", lambda pg: "fake_flce_pg" if pg is not None else None)
+    monkeypatch.setattr(flce_ops, "unpack_process_group", lambda name: "fake_pg_obj" if name else None)
+
+    pg = object()
+    x = torch.randn(2, 4, 8)
+    t = torch.zeros(2, 4, dtype=torch.long)
+    w = torch.randn(16, 8)
+
+    def discard_dist(xi, ti, wi):
+        _ = flce_ops.fused_linear_cross_entropy_loss(xi, ti, wi, process_group=pg)
+        return xi * 2.0
+
+    def dup_dist(xi, ti, wi):
+        l1 = flce_ops.fused_linear_cross_entropy_loss(xi, ti, wi, process_group=pg)
+        l2 = flce_ops.fused_linear_cross_entropy_loss(xi, ti, wi, process_group=pg)
+        return l1 + l2
+
+    def view_dist(xi, ti, wi):
+        loss = flce_ops.fused_linear_cross_entropy_loss(xi, ti, wi, process_group=pg)
+        return loss.view(1).expand(4).contiguous()
+
+    # Pure local path works without effectful wrapper
+    torch._dynamo.reset()
+    c_local = torch.compile(
+        lambda xi, ti, wi: flce_ops.fused_linear_cross_entropy_loss(xi, ti, wi),
+        backend=backend,
+        fullgraph=True,
+    )
+    calls[0] = 0
+    seen_pg.clear()
+    with torch.no_grad():
+        c_local(x, t, w)
+    assert calls[0] == 1 and seen_pg == [None]
+
+    # Distributed path: no DCE, no CSE, views work under inference_mode, and training works
+    for mode_ctx in (torch.no_grad, torch.inference_mode):
+        for fn, expected in ((discard_dist, 1), (dup_dist, 2), (view_dist, 1)):
+            torch._dynamo.reset()
+            c_fn = torch.compile(fn, backend=backend, fullgraph=True)
+            calls[0] = 0
+            seen_pg.clear()
+            with mode_ctx():
+                out = c_fn(x, t, w)
+            assert calls[0] == expected, f"{fn.__name__} ({backend}, {mode_ctx.__name__}): calls={calls[0]}"
+            assert seen_pg == ["fake_pg_obj"] * expected
+            assert out.isfinite().all()
+
+    # Training: duplicate identical distributed FLCE calls must both execute (no CSE)
+    torch._dynamo.reset()
+    c_dup_train = torch.compile(dup_dist, backend=backend, fullgraph=True)
+    x_tr = x.clone().requires_grad_(True)
+    w_tr = w.clone().requires_grad_(True)
+    calls[0] = 0
+    seen_pg.clear()
+    out_tr = c_dup_train(x_tr, t, w_tr)
+    out_tr.backward()
+    assert calls[0] == 2
+    assert seen_pg == ["fake_pg_obj", "fake_pg_obj"]
+    assert x_tr.grad is not None and w_tr.grad is not None
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_cp_attention_effectful_vs_pure_local_no_dce_no_cse_and_views(monkeypatch, backend: str):
+    """[P1-3 / P1-1 / P1-2] All 5 CP attention ops must register separate pure
+    local vs effectful CP fwd/bwd custom ops, preserving collectives against
+    DCE/CSE and supporting `torch.inference_mode()` views."""
+    from torch._higher_order_ops.effects import SIDE_EFFECTS, _EffectType
+
+    import fla.ops.gated_delta_product.chunk as gdp_chunk
+    import fla.ops.gated_delta_rule.chunk as gdn_chunk
+    import fla.ops.gdn2.chunk as gdn2_chunk
+    import fla.ops.generalized_delta_rule.dplr.chunk as dplr_chunk
+    import fla.ops.kda.chunk as kda_chunk
+    import fla.utils.custom_op as cop
+    from fla.ops.cp.context import FLACPContext
+
+    # 1) Verify effect registry separation across all 5 CP attention op families.
+    for pure_name, cp_name in (
+        ("chunk_gated_delta_rule_fwd", "chunk_gated_delta_rule_cp_fwd"),
+        ("chunk_gated_delta_rule_bwd", "chunk_gated_delta_rule_cp_bwd"),
+        ("chunk_kda_fwd", "chunk_kda_cp_fwd"),
+        ("chunk_kda_bwd", "chunk_kda_cp_bwd"),
+        ("chunk_gated_delta_product_fwd", "chunk_gated_delta_product_cp_fwd"),
+        ("chunk_gated_delta_product_bwd", "chunk_gated_delta_product_cp_bwd"),
+        ("chunk_gdn2_fwd", "chunk_gdn2_cp_fwd"),
+        ("chunk_gdn2_bwd", "chunk_gdn2_cp_bwd"),
+        ("chunk_dplr_delta_rule_triton_fwd", "chunk_dplr_delta_rule_triton_cp_fwd"),
+        ("chunk_dplr_delta_rule_triton_bwd", "chunk_dplr_delta_rule_triton_cp_bwd"),
+    ):
+        assert SIDE_EFFECTS.get(getattr(torch.ops.fla, pure_name).default) is None, pure_name
+        assert SIDE_EFFECTS.get(getattr(torch.ops.fla, cp_name).default) is _EffectType.ORDERED, cp_name
+
+    # Keep references to imported modules so ruff sees them as used.
+    assert all(m is not None for m in (gdp_chunk, gdn_chunk, gdn2_chunk, dplr_chunk, kda_chunk))
+
+    # 2) End-to-end compiled verification on GDN CP (discarded output, duplicate CSE,
+    #    inference_mode views, and training fwd+bwd).
+    monkeypatch.setattr(cop, "pack_process_group", lambda pg: "fake_cp_attn_pg" if pg is not None else None)
+    monkeypatch.setattr(cop, "unpack_process_group", lambda name: "fake_pg_obj" if name else None)
+
+    fwd_calls = [0]
+    bwd_calls = [0]
+
+    def fake_gdn_fwd(q, k, v, g, beta, cp_context=None, **_kw):
+        fwd_calls[0] += 1
+        cp_h0 = q.new_zeros(1, v.shape[2], q.shape[3], v.shape[3], dtype=torch.float32) if cp_context is not None else None
+        return (
+            g.float().clone(), v * 2.0, k.new_zeros(q.shape[0], q.shape[1], v.shape[2], 64),
+            None, cp_h0, None, None, None, None,
+        )
+
+    def fake_gdn_bwd(q, k, v, g, beta, A, scale, initial_state, do, dht, cp_context=None, **_kw):
+        bwd_calls[0] += 1
+        return (
+            torch.zeros_like(q), torch.zeros_like(k), do * 2.0,
+            torch.zeros_like(beta), torch.zeros_like(g), None, None, None,
+        )
+
+    monkeypatch.setattr(gdn_chunk, "chunk_gated_delta_rule_fwd", fake_gdn_fwd)
+    monkeypatch.setattr(gdn_chunk, "chunk_gated_delta_rule_bwd", fake_gdn_bwd)
+
+    cu = torch.tensor([0, 8], dtype=torch.long)
+    cp_ctx = FLACPContext(group=object(), cu_seqlens=cu, is_first_rank=False, is_last_rank=False)
+    q = torch.randn(1, 8, 2, 16)
+    k = torch.randn(1, 8, 2, 16)
+    v = torch.randn(1, 8, 2, 16)
+    g = -torch.rand(1, 8, 2)
+    beta = torch.sigmoid(torch.randn(1, 8, 2))
+
+    def cp_discard(qi, ki, vi, gi, bi):
+        _ = gdn_chunk.chunk_gated_delta_rule(qi, ki, vi, gi, bi, cp_context=cp_ctx)
+        return vi * 3.0
+
+    def cp_dup_view(qi, ki, vi, gi, bi):
+        o1, _ = gdn_chunk.chunk_gated_delta_rule(qi, ki, vi, gi, bi, cp_context=cp_ctx)
+        o2, _ = gdn_chunk.chunk_gated_delta_rule(qi, ki, vi, gi, bi, cp_context=cp_ctx)
+        return (o1[:, :4] + o2[:, 4:]).contiguous()
+
+    for mode_ctx in (torch.no_grad, torch.inference_mode):
+        for fn, expected in ((cp_discard, 1), (cp_dup_view, 2)):
+            torch._dynamo.reset()
+            c_fn = torch.compile(fn, backend=backend, fullgraph=True)
+            fwd_calls[0] = 0
+            with mode_ctx():
+                out = c_fn(q, k, v, g, beta)
+            assert fwd_calls[0] == expected, f"{fn.__name__} ({backend}, {mode_ctx.__name__}): {fwd_calls[0]}"
+            assert out.isfinite().all()
+
+    # Training with duplicate CP calls: both forwards AND both backwards execute (no CSE).
+    torch._dynamo.reset()
+    c_train = torch.compile(cp_dup_view, backend=backend, fullgraph=True)
+    qt, kt, vt, gt, bt = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta)]
+    fwd_calls[0] = 0
+    bwd_calls[0] = 0
+    out_tr = c_train(qt, kt, vt, gt, bt)
+    out_tr.sum().backward()
+    assert fwd_calls[0] == 2
+    assert bwd_calls[0] == 2
+    assert vt.grad is not None
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_bwd_cu_cache_merges_heterogeneous_chunk_sizes_without_overwrite(monkeypatch, backend: str):
+    """[P2-1] Different training ops with distinct chunk sizes (e.g. BT=128 and
+    BT=64) sharing the same device-only/oversized `cu_seqlens` must merge their
+    schedules in `_BWD_CU_CACHE` instead of overwriting, incurring 0 backward
+    rebuilds in both separate compiled blocks and single fullgraph views."""
+    import gc
+
+    import fla.modules.causal_conv1d.cp as conv_cp_mod
+    import fla.modules.causal_conv1d.ops as conv_ops
+    import fla.modules.token_shift.ops as ts_ops
+    import fla.ops.cp.comm as comm_mod
+    import fla.ops.utils.index as index_mod
+    import fla.utils.custom_op as cop
+    import fla.utils.decorators as dec_mod
+    from fla.ops.cp.context import FLACPContext
+
+    monkeypatch.setattr(dec_mod, "_CPU_SNAPSHOT_MAX_NUMEL", 0)
+    monkeypatch.setattr(cop, "_CPU_SNAPSHOT_MAX_NUMEL", 0)
+    monkeypatch.setattr(comm_mod, "pack_process_group", lambda g: "fake_pg" if g is not None else None)
+    monkeypatch.setattr(comm_mod, "unpack_process_group", lambda name: "fake_pg_obj" if name else None)
+    monkeypatch.setattr(comm_mod, "send_recv_fwd", lambda x, group=None, reverse=False: x.clone())
+
+    orig_seg = index_mod._segmented_arange
+    counts = {"fwd": 0, "bwd": 0, "phase": "fwd"}
+
+    def counted_seg(*args, **kwargs):
+        counts[counts["phase"]] += 1
+        return orig_seg(*args, **kwargs)
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counted_seg)
+
+    def fake_conv_fwd(x, weight, bias, residual, initial_state, output_final_state, activation, cu_seqlens, **kw):
+        # `_causal_conv1d_cp_fwd_op` already computed `prepare_chunk_indices(cu_seqlens, chunk_size=128)`.
+        assert kw.get("chunk_size") == 128 and kw.get("chunk_indices") is not None
+        return x * 2.0, None
+
+    def fake_conv_bwd(x, dy, dht, weight, bias, residual, initial_state, activation, cu_seqlens, **kw):
+        assert kw.get("chunk_size") == 128 and kw.get("chunk_indices") is not None
+        dh0 = torch.zeros_like(initial_state) if initial_state is not None else None
+        return dy * 2.0, torch.zeros_like(weight), None, None, dh0
+
+    def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **kw):
+        index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return x * 2.0, None
+
+    def fake_ts_bwd(dy, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **kw):
+        index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return dy * 2.0, None
+
+    monkeypatch.setattr(conv_ops, "causal_conv1d_fwd", fake_conv_fwd)
+    monkeypatch.setattr(conv_ops, "causal_conv1d_bwd", fake_conv_bwd)
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+    monkeypatch.setattr(ts_ops, "token_shift_bwd", fake_ts_bwd)
+
+    cu = torch.tensor([0, 64, 192], dtype=torch.long)
+    cp_ctx = FLACPContext(
+        group=object(),
+        cu_seqlens=cu,
+        is_first_rank=False,
+        is_last_rank=False,
+        conv1d_kernel_size=4,
+        pre_num_conv_tokens=3,
+    )
+
+    # Case 1: Two separately compiled blocks sharing the same `cu`.
+    torch._dynamo.reset()
+    c_conv = torch.compile(
+        lambda xi, wi: conv_cp_mod.causal_conv1d_cp(xi, wi, cp_context=cp_ctx, chunk_size=128),
+        backend=backend,
+        fullgraph=True,
+    )
+    c_ts = torch.compile(lambda xi, cui: ts_ops.token_shift(xi, cu_seqlens=cui), backend=backend, fullgraph=True)
+
+    cop._BWD_CU_CACHE.clear()
+    cop._BWD_RECENT_CACHE.clear()
+    x = torch.randn(1, 192, 4, requires_grad=True)
+    w = torch.randn(4, 4, requires_grad=True)
+    counts["fwd"] = counts["bwd"] = 0
+    counts["phase"] = "fwd"
+    y = c_ts(c_conv(x, w), cu)
+    counts["phase"] = "bwd"
+    y.sum().backward()
+    assert counts["fwd"] == 2
+    assert counts["bwd"] == 0
+
+    # Case 2: Single fullgraph using `cu` and `cu.view(-1)` (distinct SSA tokens, same storage).
+    torch._dynamo.reset()
+
+    def combined(xi, wi, cui):
+        h = conv_cp_mod.causal_conv1d_cp(xi, wi, cp_context=cp_ctx, chunk_size=128)
+        return ts_ops.token_shift(h, cu_seqlens=cui.view(-1))
+
+    c_combined = torch.compile(combined, backend=backend, fullgraph=True)
+    cop._BWD_CU_CACHE.clear()
+    cop._BWD_RECENT_CACHE.clear()
+    x2 = torch.randn(1, 192, 4, requires_grad=True)
+    w2 = torch.randn(4, 4, requires_grad=True)
+    counts["fwd"] = counts["bwd"] = 0
+    counts["phase"] = "fwd"
+    y2 = c_combined(x2, w2, cu)
+    counts["phase"] = "bwd"
+    y2.sum().backward()
+    assert counts["fwd"] == 2
+    assert counts["bwd"] == 0
+
+    del cu, x, w, y, x2, w2, y2
+    gc.collect()
+    assert len(cop._BWD_CU_CACHE) == 0
+
+
+def test_completed_training_graphs_retire_live_metadata_and_global_cap(monkeypatch):
+    """[P2-2] Completed training iterations must retire their live metadata
+    entries immediately on backward completion (keeping only the bounded recent
+    LRU for `retain_graph=True`), and abandoned forwards across distinct storages
+    must obey a global live entry bound."""
+    import gc
+
+    import fla.modules.token_shift.ops as ts_ops
+    import fla.ops.utils.index as index_mod
+    import fla.utils.custom_op as cop
+
+    orig_seg = index_mod._segmented_arange
+    counts = {"fwd": 0, "bwd": 0, "phase": "fwd"}
+
+    def counted_seg(*args, **kwargs):
+        counts[counts["phase"]] += 1
+        return orig_seg(*args, **kwargs)
+
+    def fake_ts_fwd(x, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return x * 2.0, None
+
+    def fake_ts_bwd(dy, cu_seqlens=None, cu_seqlens_cpu=None, chunk_indices=None, chunk_size=64, **kw):
+        if cu_seqlens is not None and chunk_indices is None:
+            index_mod.prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        return dy * 2.0, None
+
+    monkeypatch.setattr(index_mod, "_segmented_arange", counted_seg)
+    monkeypatch.setattr(ts_ops, "token_shift_fwd", fake_ts_fwd)
+    monkeypatch.setattr(ts_ops, "token_shift_bwd", fake_ts_bwd)
+
+    for cache in (
+        cop._CPU_VARLEN_CACHE,
+        cop._CPU_VARLEN_LIVE,
+        cop._CPU_LIVE_OWNERS,
+        cop._CPU_TENSOR_LAST_CDATA,
+        cop._WATCH_CPU_OWNERS,
+        cop._BWD_CU_CACHE,
+        cop._BWD_RECENT_CACHE,
+        cop._BWD_LIVE_OWNERS,
+        cop._BWD_TENSOR_LAST_CDATA,
+        cop._WATCH_BWD_OWNERS,
+    ):
+        cache.clear()
+    gc.collect()
+
+    torch._dynamo.reset()
+    compiled = torch.compile(ts_ops.token_shift, backend="inductor", fullgraph=True)
+
+    # 1) 128 sequential completed training steps over one persistent backing storage:
+    #    live caches retire to 0 after each backward, recent LRU stays <= 4, 0 bwd rebuilds.
+    T = 256
+    rows = torch.zeros((128, 3), dtype=torch.long)
+    for i in range(128):
+        rows[i] = torch.tensor([0, i + 1, T], dtype=torch.long)
+
+    counts["fwd"] = counts["bwd"] = 0
+    for i in range(128):
+        x = torch.randn(1, T, 4, requires_grad=True)
+        counts["phase"] = "fwd"
+        y = compiled(x, cu_seqlens=rows[i])
+        assert len(cop._CPU_VARLEN_LIVE) == 1
+        counts["phase"] = "bwd"
+        y.sum().backward()
+        assert len(cop._CPU_VARLEN_LIVE) == 0
+    assert counts["fwd"] == 128
+    assert counts["bwd"] == 0
+    assert len(cop._CPU_VARLEN_LIVE) == 0
+    assert len(cop._CPU_VARLEN_CACHE) <= 4
+    assert len(cop._BWD_CU_CACHE) == 0
+    assert len(cop._BWD_RECENT_CACHE) <= 4
+
+    # 2) `retain_graph=True` second backward still hits the recent LRU with 0 rebuilds.
+    x_rg = torch.randn(1, T, 4, requires_grad=True)
+    counts["fwd"] = counts["bwd"] = 0
+    counts["phase"] = "fwd"
+    y_rg = compiled(x_rg, cu_seqlens=rows[0])
+    counts["phase"] = "bwd"
+    y_rg.sum().backward(retain_graph=True)
+    y_rg.sum().backward()
+    assert counts["bwd"] == 0
+
+    # 3) Global live bound across multiple distinct persistent storages without backward.
+    monkeypatch.setattr(cop, "_varlen_live_limit", lambda _max_size: 16)
+    cop._CPU_VARLEN_LIVE.clear()
+    cop._CPU_LIVE_OWNERS.clear()
+    cop._BWD_CU_CACHE.clear()
+    cop._BWD_LIVE_OWNERS.clear()
+    ref = torch.empty(1)
+    storages = [torch.tensor([0, i + 1, T], dtype=torch.long) for i in range(40)]
+    for s in storages:
+        with cop.custom_op_ctx(ref, cu_seqlens=s, save_for_bwd=True):
+            index_mod.prepare_chunk_indices(s, 64)
+        cop._publish_bwd_cu_cache(s, {"k": 1})
+    assert len(cop._CPU_VARLEN_LIVE) <= 16
+    assert len(cop._BWD_CU_CACHE) <= 16
