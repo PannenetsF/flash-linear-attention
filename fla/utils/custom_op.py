@@ -1500,11 +1500,13 @@ _VARLEN_TOKEN_DONATED_COMPAT_INSTALLED = False
 def _install_varlen_token_compile_compat() -> None:
     """Install compile-time-only PyTorch compatibility shims for FLA custom ops.
 
-    Installed deterministically at `fla.utils.custom_op` module import time when
-    AOTAutograd is already loaded in `sys.modules` (standard on PyTorch 2.7+
-    once `torch` is imported, avoiding private AOTAutograd import cycles), with
-    a lightweight lazy retry from `_varlen_meta_token_fake` / `empty_dummy` if
-    a future PyTorch version defers loading AOTAutograd until `torch.compile`:
+    Installed deterministically at `fla.utils.custom_op` module import time on
+    PyTorch 2.7+ (checking `sys.modules` first and importing the version's
+    AOTAutograd module directly if not yet loaded, independent of whether
+    `torch._dynamo` was imported beforehand or whether any op creates
+    `empty_dummy` / `varlen_meta_token`), with a lightweight lazy retry from
+    `_varlen_meta_token_fake` / `empty_dummy` as a fallback for future PyTorch
+    module layouts:
 
     1. Ensures `torch._functorch.partitioners.cleanup_recompute_tags` marks
        forward `fla::varlen_meta_token` nodes (1-byte host on CPU, 0-element
@@ -1515,31 +1517,44 @@ def _install_varlen_token_compile_compat() -> None:
        for PyTorch 2.7 and `graph_compile` for PyTorch 2.15+) to exclude ONLY
        saved backward placeholders whose sole consumers in `bw_module` are
        opaque `torch.ops.fla.*` custom ops (including `fla::varlen_meta_token`,
-       GDN/KDA `g_cumsum`/`A`/`Aqk`/`Akk`, and `call_contiguous_op`'s
-       `aten.clone` inputs consumed exclusively by `fla::*_bwd`). Opaque custom
-       ops cannot donate/reuse input buffers in Inductor anyway (0 bytes
-       saved), whereas saved tensors consumed by Inductor-lowered ATen ops
-       (such as FLCE's precomputed `dx`/`dw`/`db` scaled by `_scale_ce_grad`,
-       and all non-FLA PyTorch ops) remain in `bw_donated_idxs` so Inductor
-       preserves full in-place buffer reuse.
+       GDN/KDA `g_cumsum`/`A`/`Aqk`/`Akk`, HGRN/other recurrent states, and
+       `call_contiguous_op`'s `aten.clone` inputs consumed exclusively by
+       `fla::*_bwd`). Opaque custom ops cannot donate/reuse input buffers in
+       Inductor anyway (0 bytes saved), whereas saved tensors consumed by
+       Inductor-lowered ATen ops (such as FLCE's precomputed `dx`/`dw`/`db`
+       scaled by `_scale_ce_grad`, and all non-FLA PyTorch ops) intentionally
+       remain in `bw_donated_idxs` under PyTorch's standard `donated_buffer`
+       and `AOTAutogradCache` contract so default training preserves full
+       in-place buffer reuse (workloads that mix `retain_graph=False` and
+       `retain_graph=True` on compiled FLCE opt out via
+       `torch._functorch.config.donated_buffer = False` with a dedicated
+       `TORCHINDUCTOR_CACHE_DIR`, matching native PyTorch ops).
     """
     global _VARLEN_TOKEN_DONATED_COMPAT_INSTALLED
     _install_checkpoint_compat()
     if _VARLEN_TOKEN_DONATED_COMPAT_INSTALLED:
         return
     installed_any = False
-    for mod_name in (
+    target_mod_names = (
         'torch._functorch._aot_autograd.jit_compile_runtime_wrappers',
         'torch._functorch._aot_autograd.graph_compile',
-    ):
-        mod = sys.modules.get(mod_name)
-        if mod is None and 'torch._dynamo' in sys.modules:
+    )
+    candidate_mods = [
+        mod
+        for mod_name in target_mod_names
+        if (mod := sys.modules.get(mod_name)) is not None
+        and getattr(mod, 'collect_bw_donated_buffer_idxs', None) is not None
+    ]
+    if not candidate_mods:
+        for mod_name in target_mod_names:
             try:
                 mod = importlib.import_module(mod_name)
             except Exception:
-                mod = None
-        if mod is None:
-            continue
+                continue
+            if getattr(mod, 'collect_bw_donated_buffer_idxs', None) is not None:
+                candidate_mods.append(mod)
+                break
+    for mod in candidate_mods:
         orig_fn = getattr(mod, 'collect_bw_donated_buffer_idxs', None)
         if orig_fn is None or getattr(orig_fn, '_fla_varlen_wrapped', False):
             if orig_fn is not None:

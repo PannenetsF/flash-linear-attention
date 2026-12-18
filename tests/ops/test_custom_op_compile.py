@@ -5817,7 +5817,27 @@ def test_flce_default_compiled_backward_reuses_gradient_storage(monkeypatch):
             ]
             assert not large_allocs, f"Unexpected large backward allocations: {large_allocs}"
 
-    # Retained backward must scale functionally without mutating saved precomputed gradients.
+    # Under PyTorch's default `donated_buffer=True`, switching `retain_graph=False -> True` on the
+    # same compiled FLCE function follows PyTorch's native donated-buffer contract (`RuntimeError`).
+    torch._dynamo.reset()
+    monkeypatch.setattr(flce_ops, "_fused_linear_cross_entropy_fwd_impl", _stub_flce_fwd_impl)
+    t_sw = torch.arange(8, dtype=torch.long)
+    compiled_sw = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
+    compiled_sw(
+        torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
+        t_sw,
+        torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
+        torch.randn(128, dtype=torch.float32, requires_grad=True),
+    ).backward(retain_graph=False)
+    with pytest.raises(RuntimeError, match="donated buffers"):
+        compiled_sw(
+            torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
+            t_sw,
+            torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
+            torch.randn(128, dtype=torch.float32, requires_grad=True),
+        ).backward(retain_graph=True)
+
+    # First-call retained backward must scale functionally without mutating saved precomputed gradients.
     torch._dynamo.reset()
     monkeypatch.setattr(flce_ops, "_fused_linear_cross_entropy_fwd_impl", _stub_flce_fwd_impl)
     x_r = torch.randn(8, 64, dtype=torch.float32, requires_grad=True)
@@ -5834,17 +5854,170 @@ def test_flce_default_compiled_backward_reuses_gradient_storage(monkeypatch):
     for a, b_ in zip(g1, g2):
         assert torch.allclose(a * 1.5, b_, rtol=1e-5, atol=1e-5)
 
+    # With `torch._functorch.config.donated_buffer = False`, the same compiled FLCE function supports
+    # full `retain_graph=False -> True (2x -> 3x) -> False` switching with exact non-mutating gradients.
+    import torch._functorch.config as _ft_cfg
+
+    prev_donated = _ft_cfg.donated_buffer
+    try:
+        _ft_cfg.donated_buffer = False
+        torch._dynamo.reset()
+        compiled_opt = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
+        compiled_opt(
+            torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
+            t_r,
+            torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
+            torch.randn(128, dtype=torch.float32, requires_grad=True),
+        ).backward(retain_graph=False)
+        x_o = torch.randn(8, 64, dtype=torch.float32, requires_grad=True)
+        w_o = torch.randn(128, 64, dtype=torch.float32, requires_grad=True)
+        b_o = torch.randn(128, dtype=torch.float32, requires_grad=True)
+        loss_o = compiled_opt(x_o, t_r, w_o, b_o)
+        (loss_o * 2.0).backward(retain_graph=True)
+        go1 = (x_o.grad.clone(), w_o.grad.clone(), b_o.grad.clone())
+        x_o.grad = w_o.grad = b_o.grad = None
+        (loss_o * 3.0).backward()
+        go2 = (x_o.grad.clone(), w_o.grad.clone(), b_o.grad.clone())
+        for a, b_ in zip(go1, go2):
+            assert torch.allclose(a * 1.5, b_, rtol=1e-5, atol=1e-5)
+        compiled_opt(
+            torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
+            t_r,
+            torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
+            torch.randn(128, dtype=torch.float32, requires_grad=True),
+        ).backward(retain_graph=False)
+    finally:
+        _ft_cfg.donated_buffer = prev_donated
+
+
+def test_flce_cache_reuse_and_donated_buffer_isolation(tmp_path):
+    """[Round 21 P2-1] Persistent Inductor cache preserves FLCE gradient-storage reuse across
+    default `donated_buffer=True` processes, and bidirectional `donated_buffer=True <-> False`
+    processes using dedicated cache directories stay isolated without regressions."""
+    import os
+    import subprocess
+    import sys
+
+    def _run_flce_proc(donated_buffer: bool, cache_dir: str, *, expect_cache_hit: bool = False) -> None:
+        env = os.environ.copy()
+        env["TORCHINDUCTOR_CACHE_DIR"] = cache_dir
+        env["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
+        env["TORCHINDUCTOR_AUTOGRAD_CACHE"] = "1"
+        script = (
+            "import torch, torch._functorch.config as _ft_cfg\n"
+            "try:\n"
+            "    import triton\n"
+            "    import triton.compiler.compiler as _tc\n"
+            "    if not hasattr(_tc, 'triton_key'):\n"
+            "        _tc.triton_key = lambda: triton.__version__\n"
+            "except Exception:\n"
+            "    pass\n"
+            "from torch._dynamo.utils import counters\n"
+            f"_ft_cfg.donated_buffer = {donated_buffer!r}\n"
+            "from fla.modules.fused_linear_cross_entropy import ops as flce_ops\n"
+            "saved = {}\n"
+            "def spy(x, target, weight, bias, *rest):\n"
+            "    loss = x.float().mean() + weight.float().mean()\n"
+            "    dx = torch.ones_like(x)\n"
+            "    dw = torch.ones_like(weight)\n"
+            "    db = torch.ones_like(bias) if bias is not None else flce_ops.empty_dummy(x)\n"
+            "    saved['dx'], saved['dw'] = dx.data_ptr(), dw.data_ptr()\n"
+            "    return loss, dx, dw, db\n"
+            "flce_ops._fused_linear_cross_entropy_fwd_impl = spy\n"
+            "c = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend='inductor')\n"
+            "t = torch.arange(8, dtype=torch.long)\n"
+            "x = torch.randn(8, 64, dtype=torch.bfloat16, requires_grad=True)\n"
+            "w = torch.randn(128, 64, dtype=torch.bfloat16, requires_grad=True)\n"
+            "c(x, t, w).backward(retain_graph=False)\n"
+            "if _ft_cfg.donated_buffer:\n"
+            "    assert x.grad.data_ptr() == saved['dx'] and w.grad.data_ptr() == saved['dw']\n"
+            f"    if {expect_cache_hit!r}:\n"
+            "        assert counters['aot_autograd']['autograd_cache_hit'] >= 1, dict(counters['aot_autograd'])\n"
+            "else:\n"
+            "    x2 = torch.randn(8, 64, dtype=torch.float32, requires_grad=True)\n"
+            "    w2 = torch.randn(128, 64, dtype=torch.float32, requires_grad=True)\n"
+            "    loss = c(x2, t, w2)\n"
+            "    (loss * 2.0).backward(retain_graph=True)\n"
+            "    g1 = (x2.grad.clone(), w2.grad.clone())\n"
+            "    x2.grad = w2.grad = None\n"
+            "    (loss * 3.0).backward()\n"
+            "    assert torch.allclose(g1[0] * 1.5, x2.grad, rtol=1e-5, atol=1e-5)\n"
+            "    assert torch.allclose(g1[1] * 1.5, w2.grad, rtol=1e-5, atol=1e-5)\n"
+            "    c(torch.randn(8, 64, dtype=torch.float32, requires_grad=True), t,\n"
+            "      torch.randn(128, 64, dtype=torch.float32, requires_grad=True)).backward(retain_graph=False)\n"
+            "print('FLCE_CACHE_PROC_OK')\n"
+        )
+        res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
+        assert res.returncode == 0 and "FLCE_CACHE_PROC_OK" in res.stdout, res.stdout + res.stderr
+
+    # 1) Default training processes sharing the same cache dir hit the cache and keep full reuse.
+    shared_default = str(tmp_path / "shared_default")
+    _run_flce_proc(True, shared_default)
+    _run_flce_proc(True, shared_default, expect_cache_hit=True)
+
+    # 2) Bidirectional order with isolated cache dirs: True -> False and False -> True.
+    _run_flce_proc(True, str(tmp_path / "dir_t1"))
+    _run_flce_proc(False, str(tmp_path / "dir_f1"))
+    _run_flce_proc(False, str(tmp_path / "dir_f2"))
+    _run_flce_proc(True, str(tmp_path / "dir_t2"))
+
 
 def test_compile_compat_shim_cold_start_order_independent():
-    """[Round 20 P2-2] `_install_varlen_token_compile_compat()` must be active deterministically
-    from the very first compile in a cold subprocess, regardless of whether optional outputs or
-    varlen tokens are empty."""
+    """[Round 20/21 P2-2] `_install_varlen_token_compile_compat()` must install deterministically at
+    module import time on both PyTorch 2.7 and 2.15+, regardless of whether `torch._dynamo` was
+    pre-imported and regardless of whether the first compiled op creates any `empty_dummy` or
+    `varlen_meta_token`."""
     import os
     import subprocess
     import sys
 
     env = os.environ.copy()
     env.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "0")
+
+    # 1) Cold & dynamo-preloaded HGRN with `initial_state != None, output_final_state=True`:
+    #    zero `empty_dummy`, zero `varlen_meta_token` — must install at import time before compile.
+    for preload_dynamo in (False, True):
+        preload_line = "import torch._dynamo\n" if preload_dynamo else ""
+        cold_hgrn_script = (
+            preload_line
+            + "import torch\n"
+            + "from fla.ops.hgrn import fused_recurrent as hgrn\n"
+            + "from fla.utils import custom_op as cop\n"
+            + "assert cop._VARLEN_TOKEN_DONATED_COMPAT_INSTALLED is True, (\n"
+            + f"    'shim not installed at import time (preload={preload_dynamo!r})'\n"
+            + ")\n"
+            + "hgrn.fused_recurrent_hgrn_fwd = lambda x, g, initial_state, output_final_state, cu_seqlens=None: (\n"
+            + "    (x * g.exp()).clone(), (initial_state + x[:, -1]).clone()\n"
+            + ")\n"
+            + "hgrn.fused_recurrent_hgrn_bwd = lambda g, o, do, dht, initial_state, cu_seqlens=None: (\n"
+            + "    do.clone(), (do * o).clone(), dht.clone()\n"
+            + ")\n"
+            + "def loss_fn(x, g, h0):\n"
+            + "    out, ht = hgrn.fused_recurrent_hgrn(x, g, initial_state=h0, output_final_state=True)\n"
+            + "    return out.sum() + ht.sum()\n"
+            + "compiled = torch.compile(loss_fn, backend='inductor', fullgraph=True)\n"
+            + "def mk(seed):\n"
+            + "    torch.manual_seed(seed)\n"
+            + "    return (\n"
+            + "        torch.randn(2, 8, 32, dtype=torch.float32, requires_grad=True),\n"
+            + "        (-torch.rand(2, 8, 32, dtype=torch.float32)).requires_grad_(),\n"
+            + "        torch.randn(2, 32, dtype=torch.float32, requires_grad=True),\n"
+            + "    )\n"
+            + "compiled(*mk(1)).backward(retain_graph=False)\n"
+            + "x, g, h0 = mk(2)\n"
+            + "out = compiled(x, g, h0)\n"
+            + "(out * 2.0).backward(retain_graph=True)\n"
+            + "g1 = (x.grad.clone(), g.grad.clone(), h0.grad.clone())\n"
+            + "x.grad = g.grad = h0.grad = None\n"
+            + "(out * 3.0).backward()\n"
+            + "g2 = (x.grad.clone(), g.grad.clone(), h0.grad.clone())\n"
+            + "for a, b in zip(g1, g2):\n"
+            + "    assert torch.allclose(a * 1.5, b, rtol=1e-5, atol=1e-5)\n"
+            + "compiled(*mk(3)).backward(retain_graph=False)\n"
+            + "print('COLD_HGRN_OK')\n"
+        )
+        res_hgrn = subprocess.run([sys.executable, "-c", cold_hgrn_script], capture_output=True, text=True, env=env)
+        assert res_hgrn.returncode == 0 and "COLD_HGRN_OK" in res_hgrn.stdout, res_hgrn.stdout + res_hgrn.stderr
 
     cold_gdn_script = (
         "import torch\n"

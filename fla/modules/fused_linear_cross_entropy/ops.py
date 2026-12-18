@@ -460,6 +460,12 @@ def _scale_ce_grad(grad: torch.Tensor, do_fp32: torch.Tensor) -> torch.Tensor:
 
 
 def _fused_linear_cross_entropy_backward(ctx, do, *_unused):
+    # Pure ATen scaling lets Inductor reuse saved `dx`/`dw`/`db` storage in-place
+    # via AOTAutograd's standard `donated_buffer` path during normal training
+    # (`retain_graph=False`), while keeping repeated `retain_graph=True` backward
+    # passes mathematically non-mutating. Because these saved tensors are consumed
+    # by ATen ops, compiled FLCE follows PyTorch's native `donated_buffer` /
+    # `AOTAutogradCache` lifecycle (identical to `torch.compile(F.cross_entropy(F.linear(...)))`).
     dx, dw, db = ctx.saved_tensors
     do_fp32 = dx.new_zeros((), dtype=torch.float32) if do is None else do.float()
     dx_out = _scale_ce_grad(dx, do_fp32)
@@ -556,6 +562,21 @@ def fused_linear_cross_entropy_loss(
     Returns:
         torch.Tensor:
             Scalar loss in fp32.
+
+    Note:
+        Under `torch.compile`, this function compiles fullgraph and participates in
+        PyTorch's standard AOTAutograd `donated_buffer` optimization so default
+        training (`retain_graph=False`, `create_graph=False`) reuses precomputed
+        `dx`/`dw`/`db` storage in-place with zero extra gradient allocation.
+        Consequently, compiled FLCE follows PyTorch's native donated-buffer and
+        persistent cache (`AOTAutogradCache`/`FxGraphCache`) contract (matching
+        `torch.compile(F.cross_entropy(F.linear(...)))`): switching from
+        `retain_graph=False` to `retain_graph=True` on the same compiled graph (or
+        sharing a `TORCHINDUCTOR_CACHE_DIR` across processes mixing those modes)
+        is rejected by PyTorch unless `torch._functorch.config.donated_buffer = False`
+        is set with a dedicated `TORCHINDUCTOR_CACHE_DIR` (or
+        `TORCHINDUCTOR_FX_GRAPH_CACHE=0`), which preserves exact non-mutating
+        gradients across repeated `retain_graph=True` backward passes.
     """
     if not torch.compiler.is_compiling():
         return FusedLinearCrossEntropyFunction.apply(
@@ -657,6 +678,11 @@ class FusedLinearCrossEntropyLoss(nn.Module):
                 Group with equal contiguous vocabulary shards of weight and bias, and replicated inputs and targets.
                 Loss and input gradients are replicated; weight and bias gradients remain sharded. Default: `None`.
                 Multi-rank groups are not supported by the Ascend backend.
+        Note:
+            Under `torch.compile`, gradient buffer donation and persistent cache
+            behavior follow PyTorch's native `donated_buffer` contract; see
+            :func:`fused_linear_cross_entropy_loss` for details on combining
+            `torch.compile` with `retain_graph=True`.
         """
         super().__init__()
 
