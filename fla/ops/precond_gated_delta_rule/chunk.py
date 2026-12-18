@@ -20,6 +20,14 @@ from fla.ops.utils import chunk_local_cumsum, solve_tril
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 
 def chunk_precond_gated_delta_rule_fwd(
@@ -408,7 +416,501 @@ class ChunkPrecondGatedDeltaRuleFunction(torch.autograd.Function):
         )
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_precond_gated_delta_rule_fwd", mutates_args=())
+def _chunk_precond_gated_delta_rule_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g_atk: torch.Tensor,
+    g: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    log_atk_scale: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
+        q, k, v, g_atk, g, beta_atk, beta, initial_state, initial_A_state, cu_seqlens, log_atk_scale = map(
+            make_contiguous,
+            (q, k, v, g_atk, g, beta_atk, beta, initial_state, initial_A_state, cu_seqlens, log_atk_scale),
+        )
+        q_rstd, k_rstd = None, None
+        q_norm, k_norm = q, k
+        if use_qk_l2norm_in_kernel:
+            q_norm, q_rstd = l2norm_fwd(q)
+            k_norm, k_rstd = l2norm_fwd(k)
+
+        H = k_norm.shape[2]
+        log_atk_scale_eff = (
+            log_atk_scale
+            if log_atk_scale is not None
+            else torch.full((H,), -0.2, dtype=torch.float32, device=k_norm.device)
+        )
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        g_cumsum, o, A, h_final, at = chunk_precond_gated_delta_rule_fwd(
+            q=q_norm,
+            k_read=k_norm,
+            k_write=k_norm,
+            v=v,
+            g_atk=g_atk,
+            g=g,
+            beta_atk=beta_atk,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            initial_A_state=initial_A_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            cp_context=None,
+            chunk_indices=chunk_indices,
+            x=x,
+            eps=eps,
+            log_atk_scale=log_atk_scale_eff,
+            transpose_state_layout=transpose_state_layout,
+        )
+        o = o.to(q.dtype)
+        h_final_out = h_final if h_final is not None else empty_dummy(q, torch.float32)
+        at_out = at if at is not None else empty_dummy(q, torch.float32)
+        if save_for_bwd:
+            g_out = g_cumsum
+            A_out = A
+            q_norm_out = q_norm if use_qk_l2norm_in_kernel else empty_dummy(q)
+            q_rstd_out = q_rstd if q_rstd is not None else empty_dummy(q, torch.float32)
+            k_norm_out = k_norm if use_qk_l2norm_in_kernel else empty_dummy(k)
+            k_rstd_out = k_rstd if k_rstd is not None else empty_dummy(k, torch.float32)
+        else:
+            g_out = empty_dummy(g, torch.float32)
+            A_out = empty_dummy(k)
+            q_norm_out = empty_dummy(q)
+            q_rstd_out = empty_dummy(q, torch.float32)
+            k_norm_out = empty_dummy(k)
+            k_rstd_out = empty_dummy(k, torch.float32)
+        return o, h_final_out, at_out, g_out, A_out, q_norm_out, q_rstd_out, k_norm_out, k_rstd_out
+
+
+@_chunk_precond_gated_delta_rule_fwd_op.register_fake
+def _chunk_precond_gated_delta_rule_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g_atk: torch.Tensor,
+    g: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    log_atk_scale: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, H, K = k.shape
+    HV, V = v.shape[2], v.shape[3]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    o = q.new_empty(B, T, HV, V)
+    state_dims = (V, K) if transpose_state_layout else (K, V)
+    h_final = q.new_empty(N, HV, *state_dims, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    at = q.new_empty(N, H, K, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    if save_for_bwd:
+        g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format)
+        A = k.new_empty(B, T, HV, 64)
+        q_norm = torch.empty_like(q, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(q)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        k_norm = torch.empty_like(k, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(k)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+    else:
+        g_out = empty_dummy(g, torch.float32)
+        A = empty_dummy(k)
+        q_norm = empty_dummy(q)
+        q_rstd = empty_dummy(q, torch.float32)
+        k_norm = empty_dummy(k)
+        k_rstd = empty_dummy(k, torch.float32)
+    return o, h_final, at, g_out, A, q_norm, q_rstd, k_norm, k_rstd
+
+
+@torch.library.custom_op("fla::chunk_precond_gated_delta_rule_bwd", mutates_args=())
+def _chunk_precond_gated_delta_rule_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g_atk: torch.Tensor,
+    g: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    log_atk_scale: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    dat: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
+        (
+            q,
+            q_rstd,
+            k,
+            k_rstd,
+            v,
+            g_atk,
+            g,
+            beta_atk,
+            beta,
+            A,
+            initial_state,
+            initial_A_state,
+            log_atk_scale,
+            do,
+            dht,
+            dat,
+            cu_seqlens,
+        ) = map(
+            make_contiguous,
+            (
+                q,
+                q_rstd,
+                k,
+                k_rstd,
+                v,
+                g_atk,
+                g,
+                beta_atk,
+                beta,
+                A,
+                initial_state,
+                initial_A_state,
+                log_atk_scale,
+                do,
+                dht,
+                dat,
+                cu_seqlens,
+            ),
+        )
+        H = k.shape[2]
+        log_atk_scale_eff = (
+            log_atk_scale
+            if log_atk_scale is not None
+            else torch.full((H,), -0.2, dtype=torch.float32, device=k.device)
+        )
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        (
+            dq,
+            dk_read,
+            dk_write,
+            dv,
+            dbeta_atk,
+            dbeta,
+            dg_atk,
+            dg,
+            dh0,
+            dh0_atk,
+            d_log_atk_scale,
+        ) = chunk_precond_gated_delta_rule_bwd(
+            q=q,
+            k_read=k,
+            k_write=k,
+            v=v,
+            g_atk=g_atk,
+            g=g,
+            beta_atk=beta_atk,
+            beta=beta,
+            A=A,
+            scale=scale,
+            initial_state=initial_state,
+            initial_A_state=initial_A_state,
+            do=do,
+            dht=dht,
+            cu_seqlens=cu_seqlens,
+            cp_context=None,
+            chunk_indices=chunk_indices,
+            x=x,
+            eps=eps,
+            log_atk_scale=log_atk_scale_eff,
+            transpose_state_layout=transpose_state_layout,
+            dat=dat,
+        )
+        dk_read.add_(dk_write)
+        dk = dk_read
+        if use_qk_l2norm_in_kernel:
+            dq = l2norm_bwd(q, q_rstd, dq)
+            dk = l2norm_bwd(k, k_rstd, dk)
+        dh0_out = dh0 if dh0 is not None else empty_dummy(q, torch.float32)
+        dh0_atk_out = dh0_atk if dh0_atk is not None else empty_dummy(q, torch.float32)
+        d_log_atk_scale_out = (
+            d_log_atk_scale.to(log_atk_scale)
+            if (log_atk_scale is not None and d_log_atk_scale is not None)
+            else empty_dummy(k, torch.float32)
+        )
+        return (
+            dq.to(q),
+            dk.to(k),
+            dv.to(v),
+            dg_atk.to(g_atk),
+            dg.to(g),
+            dbeta_atk.to(beta_atk),
+            dbeta.to(beta),
+            dh0_out,
+            dh0_atk_out,
+            d_log_atk_scale_out,
+        )
+
+
+@_chunk_precond_gated_delta_rule_bwd_op.register_fake
+def _chunk_precond_gated_delta_rule_bwd_fake(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g_atk: torch.Tensor,
+    g: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    A: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    log_atk_scale: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    dat: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(q, torch.float32)
+    dh0_atk = torch.empty_like(initial_A_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_A_state is not None else empty_dummy(q, torch.float32)
+    d_log_atk_scale = torch.empty_like(log_atk_scale, memory_format=torch.contiguous_format) if log_atk_scale is not None else empty_dummy(k, torch.float32)
+    return (
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(g_atk, memory_format=torch.contiguous_format),
+        torch.empty_like(g, memory_format=torch.contiguous_format),
+        torch.empty_like(beta_atk, memory_format=torch.contiguous_format),
+        torch.empty_like(beta, memory_format=torch.contiguous_format),
+        dh0,
+        dh0_atk,
+        d_log_atk_scale,
+    )
+
+
+def _chunk_precond_gated_delta_rule_setup_context(ctx, inputs, output):
+    (
+        q,
+        k,
+        v,
+        g_atk,
+        g_raw,
+        beta_atk,
+        beta,
+        scale,
+        initial_state,
+        initial_A_state,
+        output_final_state,
+        use_qk_l2norm_in_kernel,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        transpose_state_layout,
+        x,
+        eps,
+        log_atk_scale,
+        save_for_bwd,
+        meta_token,
+    ) = inputs
+    o, h_final, at, g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd = output
+    non_diff = [g_cumsum, A, q_norm, q_rstd, k_norm, k_rstd]
+    if not output_final_state:
+        non_diff.extend([h_final, at])
+    ctx.mark_non_differentiable(*non_diff)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        q_norm if use_qk_l2norm_in_kernel else q,
+        q_rstd if use_qk_l2norm_in_kernel else None,
+        k_norm if use_qk_l2norm_in_kernel else k,
+        k_rstd if use_qk_l2norm_in_kernel else None,
+        v,
+        g_atk,
+        g_cumsum,
+        beta_atk,
+        beta,
+        A,
+        initial_state,
+        initial_A_state,
+        log_atk_scale,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        meta_token,
+    )
+    ctx.scale = scale
+    ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+    ctx.transpose_state_layout = transpose_state_layout
+    ctx.x = x
+    ctx.eps = eps
+    ctx.g_raw_dtype = g_raw.dtype
+    ctx.has_initial_state = initial_state is not None
+    ctx.has_initial_A_state = initial_A_state is not None
+    ctx.has_log_atk_scale = log_atk_scale is not None
+
+
+def _chunk_precond_gated_delta_rule_backward(ctx, do, dht, dat, *_unused):
+    (
+        q,
+        q_rstd,
+        k,
+        k_rstd,
+        v,
+        g_atk,
+        g,
+        beta_atk,
+        beta,
+        A,
+        initial_state,
+        initial_A_state,
+        log_atk_scale,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        meta_token,
+    ) = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v, dtype=q.dtype)
+    dq, dk, dv, dg_atk, dg, dbeta_atk, dbeta, dh0, dh0_atk, d_log_atk_scale = _chunk_precond_gated_delta_rule_bwd_op(
+        q,
+        q_rstd,
+        k,
+        k_rstd,
+        v,
+        g_atk,
+        g,
+        beta_atk,
+        beta,
+        A,
+        initial_state,
+        initial_A_state,
+        log_atk_scale,
+        do,
+        dht,
+        dat,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        ctx.scale,
+        ctx.use_qk_l2norm_in_kernel,
+        ctx.transpose_state_layout,
+        ctx.x,
+        ctx.eps,
+        meta_token,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        dg_atk,
+        dg.to(ctx.g_raw_dtype),
+        dbeta_atk,
+        dbeta,
+        None,
+        dh0 if ctx.has_initial_state else None,
+        dh0_atk if ctx.has_initial_A_state else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        d_log_atk_scale if ctx.has_log_atk_scale else None,
+        None,
+        None,
+    )
+
+
+_chunk_precond_gated_delta_rule_fwd_op.register_autograd(
+    _chunk_precond_gated_delta_rule_backward,
+    setup_context=_chunk_precond_gated_delta_rule_setup_context,
+)
+
+
 def chunk_precond_gated_delta_rule(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -551,10 +1053,38 @@ def chunk_precond_gated_delta_rule(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    o, h_final, a_final = ChunkPrecondGatedDeltaRuleFunction.apply(
-        q, k, v,
-        g_atk, g,
-        beta_atk, beta,
+    if not torch.compiler.is_compiling():
+        return ChunkPrecondGatedDeltaRuleFunction.apply(
+            q,
+            k,
+            v,
+            g_atk,
+            g,
+            beta_atk,
+            beta,
+            scale,
+            initial_state,
+            initial_A_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            cp_context,
+            transpose_state_layout,
+            x,
+            eps,
+            log_atk_scale,
+        )
+
+    o, h_final, a_final, *_ = call_contiguous_op(
+        _chunk_precond_gated_delta_rule_fwd_op,
+        q,
+        k,
+        v,
+        g_atk,
+        g,
+        beta_atk,
+        beta,
         scale,
         initial_state,
         initial_A_state,
@@ -562,11 +1092,14 @@ def chunk_precond_gated_delta_rule(
         use_qk_l2norm_in_kernel,
         cu_seqlens,
         cu_seqlens_cpu,
-        cp_context,
         transpose_state_layout,
         x,
         eps,
         log_atk_scale,
+        needs_backward(q, k, v, g_atk, g, beta_atk, beta, initial_state, initial_A_state, log_atk_scale),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
 
+    if not output_final_state:
+        return o, None, None
     return o, h_final, a_final

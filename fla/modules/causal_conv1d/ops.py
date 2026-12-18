@@ -680,7 +680,7 @@ def compute_dh0_triton(
     N = initial_state.shape[0]
     T = dy.shape[1]
 
-    dh0 = torch.zeros_like(initial_state)
+    dh0 = torch.zeros_like(initial_state, memory_format=torch.contiguous_format)
 
     BD = 32
     grid = (triton.cdiv(D, BD) * N,)
@@ -755,8 +755,10 @@ def causal_conv1d_bwd(
             cu_seqlens=cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            layout_fallback=layout_fallback,
         )
-    dx = torch.empty_like(x)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     dw = weight.new_empty(B*NT, *weight.shape, dtype=torch.float) if weight is not None else None
     db = bias.new_empty(B*NT, *bias.shape, dtype=torch.float) if bias is not None else None
 
@@ -954,6 +956,7 @@ class CausalConv1dFunction(torch.autograd.Function):
         ctx.cu_seqlens = cu_seqlens
         ctx.cu_seqlens_cpu = cu_seqlens_cpu
         ctx.chunk_indices = chunk_indices
+        ctx.chunk_size = chunk_size
         ctx.layout_fallback = _has_non_standard_layout(x=x)
         ctx.save_for_backward(x, weight, bias, residual, initial_state)
         y, final_state = causal_conv1d_fwd(
@@ -988,12 +991,13 @@ class CausalConv1dFunction(torch.autograd.Function):
             cu_seqlens=ctx.cu_seqlens,
             cu_seqlens_cpu=ctx.cu_seqlens_cpu,
             chunk_indices=ctx.chunk_indices,
+            chunk_size=ctx.chunk_size,
             layout_fallback=ctx.layout_fallback,
         )
         return dx, dw, db, dr, dh0, None, None, None, None, None, None
 
 
-@input_guard(no_guard_contiguous=["x"])
+@input_guard(no_guard_contiguous=["x", "chunk_indices"])
 def causal_conv1d(
     x: torch.Tensor,
     weight: torch.Tensor | None = None,

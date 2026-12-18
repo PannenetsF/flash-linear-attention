@@ -125,6 +125,12 @@ def _segmented_arange(counts: torch.LongTensor) -> tuple[torch.LongTensor, torch
     With CUDA ``counts``, ``repeat_interleave`` reads ``counts.sum()`` on the
     host (one device sync). Pass host-side counts to avoid it.
     """
+    if counts.device.type == 'cuda' and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Dynamic varlen index preparation (`prepare_chunk_indices` / `_segmented_arange`) "
+            "requires host synchronization and cannot run during CUDA Graph capture; "
+            "pass precomputed `chunk_indices` or `use_graph=True`."
+        )
     seg_id = torch.repeat_interleave(
         torch.arange(counts.numel(), device=counts.device, dtype=counts.dtype),
         counts,
@@ -154,6 +160,16 @@ def prepare_token_indices(cu_seqlens: torch.LongTensor, cu_seqlens_cpu: torch.Lo
     return torch.stack([prepare_sequence_ids(cu_seqlens, cu_seqlens_cpu), position_ids], 1).to(cu_seqlens)
 
 
+def _prepare_chunk_indices_from_lens(
+    lens: torch.LongTensor,
+    chunk_size: int,
+    target: torch.Tensor,
+) -> torch.LongTensor:
+    chunk_counts = (lens + (chunk_size - 1)).div(chunk_size, rounding_mode='floor')
+    seg_id, intra_chunk_idx = _segmented_arange(chunk_counts)
+    return torch.stack([seg_id, intra_chunk_idx], 1).to(target)
+
+
 @tensor_cache
 def prepare_chunk_indices(
     cu_seqlens: torch.LongTensor,
@@ -161,9 +177,7 @@ def prepare_chunk_indices(
     cu_seqlens_cpu: torch.LongTensor | None = None,
 ) -> torch.LongTensor:
     src = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens
-    chunk_counts = (prepare_lens(src) + (chunk_size - 1)).div(chunk_size, rounding_mode='floor')
-    seg_id, intra_chunk_idx = _segmented_arange(chunk_counts)
-    return torch.stack([seg_id, intra_chunk_idx], 1).to(cu_seqlens)
+    return _prepare_chunk_indices_from_lens(prepare_lens(src), chunk_size, cu_seqlens)
 
 
 @tensor_cache

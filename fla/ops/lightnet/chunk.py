@@ -11,7 +11,6 @@ from fla.ops.gla import chunk_gla
 from fla.ops.gsa.gate import fused_additive_gate
 
 
-@torch.compiler.disable
 def chunk_lightnet(
     q: torch.Tensor,
     k: torch.Tensor,

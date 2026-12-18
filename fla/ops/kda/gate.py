@@ -17,6 +17,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
 from fla.utils import IS_AMD, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 BT_LIST_AUTOTUNE = [32, 64, 128]
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [4, 8, 16, 32]
@@ -364,7 +365,97 @@ class KDAGateFunction(torch.autograd.Function):
         return dg, dA, dbias, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::fused_kda_gate_fwd", mutates_args=())
+def _fused_kda_gate_fwd_op(
+    g: torch.Tensor,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    lower_bound: float | None = None,
+    output_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    with custom_op_ctx(g):
+        return kda_gate_fwd(
+            g=g.contiguous(),
+            A_log=make_contiguous(A_log),
+            dt_bias=make_contiguous(dt_bias),
+            lower_bound=lower_bound,
+            output_dtype=output_dtype,
+        )
+
+
+@_fused_kda_gate_fwd_op.register_fake
+def _fused_kda_gate_fwd_fake(
+    g: torch.Tensor,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    lower_bound: float | None = None,
+    output_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    return torch.empty_like(g, dtype=output_dtype, memory_format=torch.contiguous_format)
+
+
+@torch.library.custom_op("fla::fused_kda_gate_bwd", mutates_args=())
+def _fused_kda_gate_bwd_op(
+    g: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    dyg: torch.Tensor,
+    lower_bound: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(g):
+        dg, dA, dbias = kda_gate_bwd(
+            g=g.contiguous(),
+            A_log=make_contiguous(A_log),
+            dt_bias=make_contiguous(dt_bias),
+            dyg=dyg.contiguous(),
+            lower_bound=lower_bound,
+        )
+    return (
+        dg,
+        dA if A_log is not None else empty_dummy(g),
+        dbias if dt_bias is not None else empty_dummy(g),
+    )
+
+
+@_fused_kda_gate_bwd_op.register_fake
+def _fused_kda_gate_bwd_fake(
+    g: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    dyg: torch.Tensor,
+    lower_bound: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dA = torch.empty_like(A_log, memory_format=torch.contiguous_format) if A_log is not None else empty_dummy(g)
+    dbias = torch.empty_like(dt_bias, memory_format=torch.contiguous_format) if dt_bias is not None else empty_dummy(g)
+    return torch.empty_like(g, memory_format=torch.contiguous_format), dA, dbias
+
+
+def _fused_kda_gate_setup_context(ctx, inputs, output):
+    g, A_log, dt_bias, lower_bound, _output_dtype = inputs
+    ctx.save_for_backward(g, A_log, dt_bias)
+    ctx.lower_bound = lower_bound
+    ctx.has_A_log = A_log is not None
+    ctx.has_bias = dt_bias is not None
+
+
+def _fused_kda_gate_backward(ctx, dyg: torch.Tensor):
+    g, A_log, dt_bias = ctx.saved_tensors
+    dg, dA, dbias = _fused_kda_gate_bwd_op(g, A_log, dt_bias, dyg, ctx.lower_bound)
+    return (
+        dg,
+        dA if ctx.has_A_log else None,
+        dbias if ctx.has_bias else None,
+        None,
+        None,
+    )
+
+
+_fused_kda_gate_fwd_op.register_autograd(
+    _fused_kda_gate_backward,
+    setup_context=_fused_kda_gate_setup_context,
+)
+
+
 @dispatch
 def fused_kda_gate(
     g: torch.Tensor,
@@ -392,4 +483,6 @@ def fused_kda_gate(
     Returns:
         Output tensor of shape `[..., H, K]`.
     """
-    return KDAGateFunction.apply(g, A_log, dt_bias, lower_bound, output_dtype)
+    if not torch.compiler.is_compiling():
+        return KDAGateFunction.apply(g, A_log, dt_bias, lower_bound, output_dtype)
+    return call_contiguous_op(_fused_kda_gate_fwd_op, g, A_log, dt_bias, lower_bound, output_dtype)

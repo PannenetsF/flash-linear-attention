@@ -19,6 +19,13 @@ from fla.utils import (
     check_shared_mem,
     input_guard,
 )
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    varlen_meta_token,
+)
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 
@@ -439,7 +446,99 @@ class ChunkGeneralizedIPLRDeltaRuleFunction(torch.autograd.Function):
         )
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_iplr_delta_rule_fwd", mutates_args=())
+def _chunk_iplr_delta_rule_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_size: int,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(
+        q,
+        meta_token=meta_token,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        save_for_bwd=False,
+    ):
+        q, k, v, a, b, initial_state, cu_seqlens = map(
+            make_contiguous,
+            (q, k, v, a, b, initial_state, cu_seqlens),
+        )
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        o, final_state = chunk_generalized_iplr_delta_rule_fwd(
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
+        final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
+        return o.to(q.dtype), final_state_out
+
+
+@_chunk_iplr_delta_rule_fwd_op.register_fake
+def _chunk_iplr_delta_rule_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_size: int,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, T, H, K = k.shape
+    V = v.shape[-1]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    o = q.new_empty(B, T, H, V)
+    final_state = (
+        q.new_empty(N, H, K, V, dtype=torch.float32)
+        if output_final_state
+        else empty_dummy(q, torch.float32)
+    )
+    return o, final_state
+
+
+def _chunk_iplr_delta_rule_setup_context(ctx, inputs, output):
+    if not inputs[7]:
+        ctx.mark_non_differentiable(output[1])
+
+
+def _chunk_iplr_delta_rule_backward(ctx, do, dht):
+    raise NotImplementedError(
+        "Backward pass for ChunkGeneralizedIPLRDeltaRuleFunction is not implemented yet. "
+        "Stay tuned!",
+    )
+
+
+_chunk_iplr_delta_rule_fwd_op.register_autograd(
+    _chunk_iplr_delta_rule_backward,
+    setup_context=_chunk_iplr_delta_rule_setup_context,
+)
+
+
 def chunk_iplr_delta_rule(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -505,7 +604,25 @@ def chunk_iplr_delta_rule(
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
     scale = k.shape[-1] ** -0.5 if scale is None else scale
-    o, final_state = ChunkGeneralizedIPLRDeltaRuleFunction.apply(
+    if not torch.compiler.is_compiling():
+        return ChunkGeneralizedIPLRDeltaRuleFunction.apply(
+            q,
+            k,
+            v,
+            a,
+            b,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            chunk_size,
+        )
+    if chunk_size is None:
+        chunk_size = 64
+    meta_token = varlen_meta_token(cu_seqlens, cu_seqlens_cpu)
+    o, final_state = call_contiguous_op(
+        _chunk_iplr_delta_rule_fwd_op,
         q,
         k,
         v,
@@ -517,5 +634,6 @@ def chunk_iplr_delta_rule(
         cu_seqlens,
         cu_seqlens_cpu,
         chunk_size,
+        meta_token,
     )
-    return o, final_state
+    return o, (final_state if output_final_state else None)

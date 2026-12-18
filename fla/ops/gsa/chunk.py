@@ -13,6 +13,17 @@ from fla.ops.gsa.gate import fused_additive_gate
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import input_guard
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    pad_varlen_h,
+    unpad_varlen_h,
+    varlen_meta_token,
+    varlen_nt_max,
+)
 
 
 class ChunkGSAFunction(torch.autograd.Function):
@@ -35,18 +46,17 @@ class ChunkGSAFunction(torch.autograd.Function):
         cu_seqlens: torch.LongTensor | None,
         cu_seqlens_cpu: torch.LongTensor | None,
         chunk_size: int | None = None,
+        chunk_indices: torch.LongTensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if chunk_size is None:
             chunk_size = 64
 
-        if cu_seqlens is not None:
+        if cu_seqlens is not None and chunk_indices is None:
             chunk_indices = prepare_chunk_indices(
                 cu_seqlens=cu_seqlens,
                 chunk_size=chunk_size,
                 cu_seqlens_cpu=cu_seqlens_cpu,
             )
-        else:
-            chunk_indices = None
 
         # pre-scale gates so both stages use exp2 with the same cumulative values.
         g_org = g
@@ -148,10 +158,398 @@ class ChunkGSAFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
         )
-        return dq, dk, dv, ds, dg, None, dhk0, dhv0, None, None, None, None, None, None
+        return dq, dk, dv, ds, dg, None, dhk0, dhv0, None, None, None, None, None, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_gsa_fwd", mutates_args=())
+def _chunk_gsa_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    g: torch.Tensor,
+    scale: float,
+    hk0: torch.Tensor | None,
+    hv0: torch.Tensor | None,
+    output_final_state: bool,
+    state_v_first: bool,
+    checkpoint_level: int,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    chunk_size: int,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
+        q, k, v, s, g, hk0, hv0, cu_seqlens, chunk_indices = map(
+            make_contiguous,
+            (q, k, v, s, g, hk0, hv0, cu_seqlens, chunk_indices),
+        )
+        chunk_indices_eff = (
+            prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
+        )
+        g_cumsum = chunk_local_cumsum(
+            g=g,
+            chunk_size=chunk_size,
+            scale=RCP_LN2,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices_eff,
+        )
+        h_nt = (
+            varlen_nt_max(q.shape[1], chunk_size, cu_seqlens)
+            if (save_for_bwd and checkpoint_level <= 1 and cu_seqlens is not None and chunk_indices is None)
+            else None
+        )
+        hk, hkt, ok, p, Av, hv, hvt, ov = chunk_gsa_fwd(
+            q=q,
+            k=k,
+            v=v,
+            s=s,
+            g=g_cumsum,
+            scale=scale,
+            initial_state=(hk0, hv0),
+            output_final_state=output_final_state,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices_eff,
+            h_nt=h_nt,
+        )
+        hkt_out = hkt if hkt is not None else empty_dummy(q, torch.float32)
+        hvt_out = hvt if hvt is not None else empty_dummy(q, torch.float32)
+        if save_for_bwd:
+            g_out = g_cumsum if checkpoint_level == 0 else empty_dummy(g, torch.float32)
+            ok_out = ok
+            p_out = p
+            Av_out = Av
+            if checkpoint_level <= 1:
+                hk_out = pad_varlen_h(hk, h_nt) if h_nt is not None else hk
+                hv_out = pad_varlen_h(hv, h_nt) if h_nt is not None else hv
+            else:
+                hk_out = empty_dummy(k)
+                hv_out = empty_dummy(s)
+        else:
+            g_out = empty_dummy(g, torch.float32)
+            ok_out = empty_dummy(s)
+            p_out = empty_dummy(s, torch.float32)
+            Av_out = empty_dummy(q, torch.float32)
+            hk_out = empty_dummy(k)
+            hv_out = empty_dummy(s)
+        return ov, hkt_out, hvt_out, g_out, ok_out, p_out, Av_out, hk_out, hv_out
+
+
+@_chunk_gsa_fwd_op.register_fake
+def _chunk_gsa_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    g: torch.Tensor,
+    scale: float,
+    hk0: torch.Tensor | None,
+    hv0: torch.Tensor | None,
+    output_final_state: bool,
+    state_v_first: bool,
+    checkpoint_level: int,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    chunk_size: int,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    M = s.shape[-1]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    ov = torch.empty_like(v, memory_format=torch.contiguous_format)
+    k_dims = (M, K) if state_v_first else (K, M)
+    v_dims = (V, M) if state_v_first else (M, V)
+    hkt = q.new_empty(N, H, *k_dims, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    hvt = q.new_empty(N, H, *v_dims, dtype=torch.float32) if output_final_state else empty_dummy(q, torch.float32)
+    if save_for_bwd:
+        g_out = torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format) if checkpoint_level == 0 else empty_dummy(g, torch.float32)
+        ok = torch.empty_like(s, memory_format=torch.contiguous_format)
+        p = torch.empty_like(s, dtype=torch.float32, memory_format=torch.contiguous_format)
+        Av = q.new_empty(B, T, H, chunk_size, dtype=torch.float32)
+        if checkpoint_level <= 1:
+            if cu_seqlens is None:
+                NT = (T + chunk_size - 1) // chunk_size
+            elif chunk_indices is not None:
+                NT = chunk_indices.shape[0]
+            else:
+                NT = varlen_nt_max(T, chunk_size, cu_seqlens)
+            hk = k.new_empty(B, NT, H, *k_dims)
+            hv = s.new_empty(B, NT, H, *v_dims)
+        else:
+            hk = empty_dummy(k)
+            hv = empty_dummy(s)
+    else:
+        g_out = empty_dummy(g, torch.float32)
+        ok = empty_dummy(s)
+        p = empty_dummy(s, torch.float32)
+        Av = empty_dummy(q, torch.float32)
+        hk = empty_dummy(k)
+        hv = empty_dummy(s)
+    return ov, hkt, hvt, g_out, ok, p, Av, hk, hv
+
+
+@torch.library.custom_op("fla::chunk_gsa_bwd", mutates_args=())
+def _chunk_gsa_bwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    g: torch.Tensor,
+    ok: torch.Tensor,
+    p: torch.Tensor,
+    Av: torch.Tensor,
+    hk0: torch.Tensor | None,
+    hv0: torch.Tensor | None,
+    hk: torch.Tensor | None,
+    hv: torch.Tensor | None,
+    dov: torch.Tensor,
+    dhkt: torch.Tensor | None,
+    dhvt: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    state_v_first: bool,
+    checkpoint_level: int,
+    chunk_size: int,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
+        q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, dov, dhkt, dhvt, cu_seqlens, chunk_indices = map(
+            make_contiguous,
+            (q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, dov, dhkt, dhvt, cu_seqlens, chunk_indices),
+        )
+        chunk_indices_eff = (
+            prepare_chunk_indices(cu_seqlens=cu_seqlens, chunk_size=chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
+        )
+        hk = unpad_varlen_h(hk, chunk_indices_eff)
+        hv = unpad_varlen_h(hv, chunk_indices_eff)
+        if checkpoint_level >= 1:
+            g = chunk_local_cumsum(
+                g=g,
+                chunk_size=chunk_size,
+                scale=RCP_LN2,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices_eff,
+            )
+        dq, dk, dv, ds, dg, dhk0, dhv0 = chunk_gsa_bwd(
+            q=q,
+            k=k,
+            v=v,
+            s=s,
+            g=g,
+            ok=ok,
+            p=p,
+            A=Av,
+            h=(hk, hv),
+            initial_state=(hk0, hv0),
+            scale=scale,
+            do=dov,
+            dht=(dhkt, dhvt),
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices_eff,
+        )
+        dhk0_out = dhk0 if dhk0 is not None else empty_dummy(q, torch.float32)
+        dhv0_out = dhv0 if dhv0 is not None else empty_dummy(q, torch.float32)
+        return dq, dk, dv, ds, dg, dhk0_out, dhv0_out
+
+
+@_chunk_gsa_bwd_op.register_fake
+def _chunk_gsa_bwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    g: torch.Tensor,
+    ok: torch.Tensor,
+    p: torch.Tensor,
+    Av: torch.Tensor,
+    hk0: torch.Tensor | None,
+    hv0: torch.Tensor | None,
+    hk: torch.Tensor | None,
+    hv: torch.Tensor | None,
+    dov: torch.Tensor,
+    dhkt: torch.Tensor | None,
+    dhvt: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    state_v_first: bool,
+    checkpoint_level: int,
+    chunk_size: int,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    dhk0 = torch.empty_like(hk0, dtype=torch.float32, memory_format=torch.contiguous_format) if hk0 is not None else empty_dummy(q, torch.float32)
+    dhv0 = torch.empty_like(hv0, dtype=torch.float32, memory_format=torch.contiguous_format) if hv0 is not None else empty_dummy(q, torch.float32)
+    return (
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(s, memory_format=torch.contiguous_format),
+        torch.empty_like(g, memory_format=torch.contiguous_format),
+        dhk0,
+        dhv0,
+    )
+
+
+def _chunk_gsa_setup_context(ctx, inputs, output):
+    (
+        q,
+        k,
+        v,
+        s,
+        g_org,
+        scale,
+        hk0,
+        hv0,
+        output_final_state,
+        state_v_first,
+        checkpoint_level,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+        chunk_size,
+        save_for_bwd,
+        meta_token,
+    ) = inputs
+    ov, hkt, hvt, g_cumsum, ok, p, Av, hk, hv = output
+    non_diff = [g_cumsum, ok, p, Av, hk, hv]
+    if not output_final_state:
+        non_diff.extend([hkt, hvt])
+    ctx.mark_non_differentiable(*non_diff)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        q,
+        k,
+        v,
+        s,
+        g_org if checkpoint_level >= 1 else g_cumsum,
+        ok,
+        p,
+        Av,
+        hk0,
+        hv0,
+        hk if checkpoint_level <= 1 else None,
+        hv if checkpoint_level <= 1 else None,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+        meta_token,
+    )
+    ctx.scale = scale
+    ctx.state_v_first = state_v_first
+    ctx.checkpoint_level = checkpoint_level
+    ctx.chunk_size = chunk_size
+    ctx.has_hk0 = hk0 is not None
+    ctx.has_hv0 = hv0 is not None
+
+
+def _chunk_gsa_backward(ctx, dov, dhkt, dhvt, *_unused):
+    q, k, v, s, g, ok, p, Av, hk0, hv0, hk, hv, cu_seqlens, cu_seqlens_cpu, chunk_indices, meta_token = ctx.saved_tensors
+    if dov is None:
+        dov = torch.zeros_like(v)
+    dq, dk, dv, ds, dg, dhk0, dhv0 = _chunk_gsa_bwd_op(
+        q,
+        k,
+        v,
+        s,
+        g,
+        ok,
+        p,
+        Av,
+        hk0,
+        hv0,
+        hk,
+        hv,
+        dov,
+        dhkt,
+        dhvt,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+        ctx.scale,
+        ctx.state_v_first,
+        ctx.checkpoint_level,
+        ctx.chunk_size,
+        meta_token,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        ds,
+        dg,
+        None,
+        dhk0 if ctx.has_hk0 else None,
+        dhv0 if ctx.has_hv0 else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_chunk_gsa_fwd_op.register_autograd(
+    _chunk_gsa_backward,
+    setup_context=_chunk_gsa_setup_context,
+)
+
+
 def chunk_gsa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -165,6 +563,7 @@ def chunk_gsa(
     checkpoint_level: int = 2,
     cu_seqlens: torch.LongTensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
@@ -286,7 +685,31 @@ def chunk_gsa(
     if NG > 1:
         k, v, s, g = (x.repeat_interleave(NG, dim=2) for x in (k, v, s, g))
         hk0, hv0 = (x.repeat_interleave(NG, dim=1) if x is not None else None for x in (hk0, hv0))
-    o, *final_state = ChunkGSAFunction.apply(
+    if not torch.compiler.is_compiling():
+        o, *final_state = ChunkGSAFunction.apply(
+            q,
+            k,
+            v,
+            s,
+            g,
+            scale,
+            hk0,
+            hv0,
+            output_final_state,
+            state_v_first,
+            checkpoint_level,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            chunk_size,
+            chunk_indices,
+        )
+        if NG > 1 and output_final_state:
+            final_state = [x[:, ::NG].contiguous() for x in final_state]
+        return o, final_state
+    if chunk_size is None:
+        chunk_size = 64
+    o, hkt, hvt, *_ = call_contiguous_op(
+        _chunk_gsa_fwd_op,
         q,
         k,
         v,
@@ -300,8 +723,12 @@ def chunk_gsa(
         checkpoint_level,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         chunk_size,
+        needs_backward(q, k, v, s, g, hk0, hv0),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
+    final_state = [hkt, hvt] if output_final_state else [None, None]
     if NG > 1 and output_final_state:
         final_state = [x[:, ::NG].contiguous() for x in final_state]
     return o, final_state

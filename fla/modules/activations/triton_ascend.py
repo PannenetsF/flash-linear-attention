@@ -34,6 +34,7 @@ from fla.modules.activations.ops import (
 from fla.ops.utils.op import exp, log
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM, compute_activation_block_size
+from fla.utils.custom_op import custom_op_ctx, empty_dummy
 
 # ascend launch limits: grid dim and per-core vector width.
 _MAX_CORE_DIM = 65535
@@ -335,9 +336,7 @@ def swiglu_fwdbwd_kernel(
         tl.store(z + z_off, z_val.to(z.dtype.element_ty), mask=mask)
 
 
-@register(sigmoid_fwd, backend=TritonAscendBackend)
-@torch.compiler.disable
-def sigmoid_fwd_npu(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+def _sigmoid_fwd_npu_impl(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     T, D = x.numel(), x.shape[-1]
     y = alloc_output(x=x, contiguous=output_contiguous)
@@ -346,9 +345,25 @@ def sigmoid_fwd_npu(x: torch.Tensor, output_contiguous: bool = False) -> torch.T
     return y
 
 
-@register(sigmoid_bwd, backend=TritonAscendBackend)
-@torch.compiler.disable
-def sigmoid_bwd_npu(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+@torch.library.custom_op("fla::sigmoid_fwd_npu", mutates_args=())
+def _sigmoid_fwd_npu_op(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    with custom_op_ctx(x):
+        return _sigmoid_fwd_npu_impl(x, output_contiguous)
+
+
+@_sigmoid_fwd_npu_op.register_fake
+def _sigmoid_fwd_npu_fake(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    return alloc_output(x=x, contiguous=output_contiguous)
+
+
+@register(sigmoid_fwd, backend=TritonAscendBackend)
+def sigmoid_fwd_npu(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _sigmoid_fwd_npu_impl(x, output_contiguous)
+    return _sigmoid_fwd_npu_op(x, bool(output_contiguous))
+
+
+def _sigmoid_bwd_npu_impl(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     dy, stride_dy_row = prepare_input(x=dy)
     T, D = x.numel(), x.shape[-1]
@@ -368,9 +383,25 @@ def sigmoid_bwd_npu(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool =
     return dx
 
 
-@register(logsigmoid_fwd, backend=TritonAscendBackend)
-@torch.compiler.disable
-def logsigmoid_fwd_npu(x: torch.Tensor, temperature: float = 1., output_contiguous: bool = False) -> torch.Tensor:
+@torch.library.custom_op("fla::sigmoid_bwd_npu", mutates_args=())
+def _sigmoid_bwd_npu_op(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    with custom_op_ctx(x):
+        return _sigmoid_bwd_npu_impl(x, dy, output_contiguous)
+
+
+@_sigmoid_bwd_npu_op.register_fake
+def _sigmoid_bwd_npu_fake(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    return alloc_output(x=x, contiguous=output_contiguous)
+
+
+@register(sigmoid_bwd, backend=TritonAscendBackend)
+def sigmoid_bwd_npu(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _sigmoid_bwd_npu_impl(x, dy, output_contiguous)
+    return _sigmoid_bwd_npu_op(x, dy, bool(output_contiguous))
+
+
+def _logsigmoid_fwd_npu_impl(x: torch.Tensor, temperature: float = 1., output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     T, D = x.numel(), x.shape[-1]
     y = alloc_output(x=x, contiguous=output_contiguous)
@@ -388,9 +419,25 @@ def logsigmoid_fwd_npu(x: torch.Tensor, temperature: float = 1., output_contiguo
     return y
 
 
-@register(logsigmoid_bwd, backend=TritonAscendBackend)
-@torch.compiler.disable
-def logsigmoid_bwd_npu(
+@torch.library.custom_op("fla::logsigmoid_fwd_npu", mutates_args=())
+def _logsigmoid_fwd_npu_op(x: torch.Tensor, temperature: float = 1., output_contiguous: bool = False) -> torch.Tensor:
+    with custom_op_ctx(x):
+        return _logsigmoid_fwd_npu_impl(x, temperature, output_contiguous)
+
+
+@_logsigmoid_fwd_npu_op.register_fake
+def _logsigmoid_fwd_npu_fake(x: torch.Tensor, temperature: float = 1., output_contiguous: bool = False) -> torch.Tensor:
+    return alloc_output(x=x, contiguous=output_contiguous)
+
+
+@register(logsigmoid_fwd, backend=TritonAscendBackend)
+def logsigmoid_fwd_npu(x: torch.Tensor, temperature: float = 1., output_contiguous: bool = False) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _logsigmoid_fwd_npu_impl(x, temperature, output_contiguous)
+    return _logsigmoid_fwd_npu_op(x, float(temperature), bool(output_contiguous))
+
+
+def _logsigmoid_bwd_npu_impl(
     x: torch.Tensor,
     dy: torch.Tensor,
     temperature: float = 1.,
@@ -416,9 +463,40 @@ def logsigmoid_bwd_npu(
     return dx
 
 
-@register(swish_fwd, backend=TritonAscendBackend)
-@torch.compiler.disable
-def swish_fwd_npu(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+@torch.library.custom_op("fla::logsigmoid_bwd_npu", mutates_args=())
+def _logsigmoid_bwd_npu_op(
+    x: torch.Tensor,
+    dy: torch.Tensor,
+    temperature: float = 1.,
+    output_contiguous: bool = False,
+) -> torch.Tensor:
+    with custom_op_ctx(x):
+        return _logsigmoid_bwd_npu_impl(x, dy, temperature, output_contiguous)
+
+
+@_logsigmoid_bwd_npu_op.register_fake
+def _logsigmoid_bwd_npu_fake(
+    x: torch.Tensor,
+    dy: torch.Tensor,
+    temperature: float = 1.,
+    output_contiguous: bool = False,
+) -> torch.Tensor:
+    return alloc_output(x=x, contiguous=output_contiguous)
+
+
+@register(logsigmoid_bwd, backend=TritonAscendBackend)
+def logsigmoid_bwd_npu(
+    x: torch.Tensor,
+    dy: torch.Tensor,
+    temperature: float = 1.,
+    output_contiguous: bool = False,
+) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _logsigmoid_bwd_npu_impl(x, dy, temperature, output_contiguous)
+    return _logsigmoid_bwd_npu_op(x, dy, float(temperature), bool(output_contiguous))
+
+
+def _swish_fwd_npu_impl(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     T, D = x.numel(), x.shape[-1]
     y = alloc_output(x=x, contiguous=output_contiguous)
@@ -427,9 +505,25 @@ def swish_fwd_npu(x: torch.Tensor, output_contiguous: bool = False) -> torch.Ten
     return y
 
 
-@register(swish_bwd, backend=TritonAscendBackend)
-@torch.compiler.disable
-def swish_bwd_npu(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+@torch.library.custom_op("fla::swish_fwd_npu", mutates_args=())
+def _swish_fwd_npu_op(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    with custom_op_ctx(x):
+        return _swish_fwd_npu_impl(x, output_contiguous)
+
+
+@_swish_fwd_npu_op.register_fake
+def _swish_fwd_npu_fake(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    return alloc_output(x=x, contiguous=output_contiguous)
+
+
+@register(swish_fwd, backend=TritonAscendBackend)
+def swish_fwd_npu(x: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _swish_fwd_npu_impl(x, output_contiguous)
+    return _swish_fwd_npu_op(x, bool(output_contiguous))
+
+
+def _swish_bwd_npu_impl(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     x, stride_x_row = prepare_input(x=x)
     dy, stride_dy_row = prepare_input(x=dy)
     T, D = x.numel(), x.shape[-1]
@@ -449,9 +543,25 @@ def swish_bwd_npu(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = F
     return dx
 
 
-@register(swiglu_fwd, backend=TritonAscendBackend)
-@torch.compiler.disable
-def swiglu_fwd_npu(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+@torch.library.custom_op("fla::swish_bwd_npu", mutates_args=())
+def _swish_bwd_npu_op(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    with custom_op_ctx(x):
+        return _swish_bwd_npu_impl(x, dy, output_contiguous)
+
+
+@_swish_bwd_npu_op.register_fake
+def _swish_bwd_npu_fake(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    return alloc_output(x=x, contiguous=output_contiguous)
+
+
+@register(swish_bwd, backend=TritonAscendBackend)
+def swish_bwd_npu(x: torch.Tensor, dy: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _swish_bwd_npu_impl(x, dy, output_contiguous)
+    return _swish_bwd_npu_op(x, dy, bool(output_contiguous))
+
+
+def _swiglu_fwd_npu_impl(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     assert x.shape == y.shape, f"swiglu_fwd: shape mismatch x={x.shape} y={y.shape}"
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
@@ -472,9 +582,26 @@ def swiglu_fwd_npu(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = F
     return z
 
 
-@register(swiglu_fwdbwd, backend=TritonAscendBackend)
-@torch.compiler.disable
-def swiglu_fwdbwd_npu(
+@torch.library.custom_op("fla::swiglu_fwd_npu", mutates_args=())
+def _swiglu_fwd_npu_op(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    with custom_op_ctx(x):
+        return _swiglu_fwd_npu_impl(x, y, output_contiguous)
+
+
+@_swiglu_fwd_npu_op.register_fake
+def _swiglu_fwd_npu_fake(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    assert x.shape == y.shape, f"swiglu_fwd: shape mismatch x={x.shape} y={y.shape}"
+    return alloc_output(x=x, contiguous=output_contiguous)
+
+
+@register(swiglu_fwd, backend=TritonAscendBackend)
+def swiglu_fwd_npu(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _swiglu_fwd_npu_impl(x, y, output_contiguous)
+    return _swiglu_fwd_npu_op(x, y, bool(output_contiguous))
+
+
+def _swiglu_fwdbwd_npu_impl(
     x: torch.Tensor,
     y: torch.Tensor,
     g: torch.Tensor,
@@ -510,6 +637,49 @@ def swiglu_fwdbwd_npu(
         stride_z_row=D if z is not None else 0,
         B=B,
     )
+    return dx, dy, z
+
+
+@torch.library.custom_op("fla::swiglu_fwdbwd_npu", mutates_args=())
+def _swiglu_fwdbwd_npu_op(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    g: torch.Tensor,
+    use_weight: bool = False,
+    output_contiguous: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x):
+        dx, dy, z = _swiglu_fwdbwd_npu_impl(x, y, g, use_weight, output_contiguous)
+        return dx, dy, z if z is not None else empty_dummy(x)
+
+
+@_swiglu_fwdbwd_npu_op.register_fake
+def _swiglu_fwdbwd_npu_fake(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    g: torch.Tensor,
+    use_weight: bool = False,
+    output_contiguous: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert x.shape == y.shape == g.shape, f"swiglu_fwdbwd: shape mismatch x={x.shape} y={y.shape} g={g.shape}"
+    dx = alloc_output(x=x, contiguous=output_contiguous)
+    dy = alloc_output(x=y, contiguous=output_contiguous)
+    z = alloc_output(x=x, contiguous=output_contiguous) if use_weight else empty_dummy(x)
+    return dx, dy, z
+
+
+@register(swiglu_fwdbwd, backend=TritonAscendBackend)
+def swiglu_fwdbwd_npu(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    g: torch.Tensor,
+    use_weight: bool = False,
+    output_contiguous: bool = False,
+):
+    if not torch.compiler.is_compiling():
+        dx, dy, z = _swiglu_fwdbwd_npu_impl(x, y, g, use_weight, output_contiguous)
+    else:
+        dx, dy, z = _swiglu_fwdbwd_npu_op(x, y, g, bool(use_weight), bool(output_contiguous))
     if use_weight:
         return dx, dy, z
     return dx, dy
@@ -656,9 +826,12 @@ _POWGLU_FWD_MEM_MULT = 8.0
 _POWGLU_BWD_MEM_MULT = 10.0
 
 
-@register(powglu_fwd, backend=TritonAscendBackend)
-@torch.compiler.disable
-def powglu_fwd_npu(x: torch.Tensor, y: torch.Tensor, power: float = 3.0, output_contiguous: bool = False) -> torch.Tensor:
+def _powglu_fwd_npu_impl(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    power: float = 3.0,
+    output_contiguous: bool = False,
+) -> torch.Tensor:
     assert x.shape == y.shape, f"powglu_fwd: shape mismatch x={x.shape} y={y.shape}"
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
@@ -680,9 +853,36 @@ def powglu_fwd_npu(x: torch.Tensor, y: torch.Tensor, power: float = 3.0, output_
     return z
 
 
-@register(powglu_fwdbwd, backend=TritonAscendBackend)
-@torch.compiler.disable
-def powglu_fwdbwd_npu(
+@torch.library.custom_op("fla::powglu_fwd_npu", mutates_args=())
+def _powglu_fwd_npu_op(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    power: float = 3.0,
+    output_contiguous: bool = False,
+) -> torch.Tensor:
+    with custom_op_ctx(x):
+        return _powglu_fwd_npu_impl(x, y, power, output_contiguous)
+
+
+@_powglu_fwd_npu_op.register_fake
+def _powglu_fwd_npu_fake(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    power: float = 3.0,
+    output_contiguous: bool = False,
+) -> torch.Tensor:
+    assert x.shape == y.shape, f"powglu_fwd: shape mismatch x={x.shape} y={y.shape}"
+    return alloc_output(x=x, contiguous=output_contiguous)
+
+
+@register(powglu_fwd, backend=TritonAscendBackend)
+def powglu_fwd_npu(x: torch.Tensor, y: torch.Tensor, power: float = 3.0, output_contiguous: bool = False) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _powglu_fwd_npu_impl(x, y, power, output_contiguous)
+    return _powglu_fwd_npu_op(x, y, float(power), bool(output_contiguous))
+
+
+def _powglu_fwdbwd_npu_impl(
     x: torch.Tensor,
     y: torch.Tensor,
     g: torch.Tensor,
@@ -720,6 +920,52 @@ def powglu_fwdbwd_npu(
         D=D,
         B=B,
     )
+    return dx, dy, z
+
+
+@torch.library.custom_op("fla::powglu_fwdbwd_npu", mutates_args=())
+def _powglu_fwdbwd_npu_op(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    g: torch.Tensor,
+    power: float = 3.0,
+    use_weight: bool = False,
+    output_contiguous: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x):
+        dx, dy, z = _powglu_fwdbwd_npu_impl(x, y, g, power, use_weight, output_contiguous)
+        return dx, dy, z if z is not None else empty_dummy(x)
+
+
+@_powglu_fwdbwd_npu_op.register_fake
+def _powglu_fwdbwd_npu_fake(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    g: torch.Tensor,
+    power: float = 3.0,
+    use_weight: bool = False,
+    output_contiguous: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert x.shape == y.shape == g.shape, f"powglu_fwdbwd: shape mismatch x={x.shape} y={y.shape} g={g.shape}"
+    dx = alloc_output(x=x, contiguous=output_contiguous)
+    dy = alloc_output(x=y, contiguous=output_contiguous)
+    z = alloc_output(x=x, contiguous=output_contiguous) if use_weight else empty_dummy(x)
+    return dx, dy, z
+
+
+@register(powglu_fwdbwd, backend=TritonAscendBackend)
+def powglu_fwdbwd_npu(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    g: torch.Tensor,
+    power: float = 3.0,
+    use_weight: bool = False,
+    output_contiguous: bool = False,
+):
+    if not torch.compiler.is_compiling():
+        dx, dy, z = _powglu_fwdbwd_npu_impl(x, y, g, power, use_weight, output_contiguous)
+    else:
+        dx, dy, z = _powglu_fwdbwd_npu_op(x, y, g, float(power), bool(use_weight), bool(output_contiguous))
     if use_weight:
         return dx, dy, z
     return dx, dy

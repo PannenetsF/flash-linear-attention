@@ -55,6 +55,7 @@ class IntraCardCPBackend(BaseBackend):
         cu_seqlens_cpu: torch.LongTensor | None = None,
         chunk_indices: torch.LongTensor | None = None,
         chunk_offsets: torch.LongTensor | None = None,
+        h_nt: int | None = None,
     ) -> tuple[bool, str | None]:
         """Check if intracard CP should handle this call."""
         if not torch.is_inference_mode_enabled():
@@ -86,6 +87,7 @@ class IntraCardCPBackend(BaseBackend):
         cu_seqlens_cpu: torch.LongTensor | None = None,
         chunk_indices: torch.LongTensor | None = None,
         chunk_offsets: torch.LongTensor | None = None,
+        h_nt: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Intra-card CP implementation of chunk_gated_delta_rule_fwd_h."""
         from fla.ops.common.intracard_cp import intracard_fwd_h

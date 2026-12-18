@@ -127,6 +127,7 @@ def chunk_dplr_fwd_h(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    h_nt: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *kg.shape, u.shape[-1]
     BT = chunk_size
@@ -157,7 +158,8 @@ def chunk_dplr_fwd_h(
     NV = triton.cdiv(V, BV)
     assert NK == 1, 'NK > 1 is not supported because it involves time-consuming synchronization'
 
-    h = kg.new_empty(B, NT, H, K, V)
+    NT_h = max(NT, h_nt) if h_nt is not None else NT
+    h = kg.new_empty(B, NT_h, H, K, V)
     final_state = kg.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else None
     v_new = torch.empty_like(u)
     grid = (NK * NV * N * H,)

@@ -47,6 +47,7 @@ def chunk_gdn2_fwd(
     return_intermediate_states: bool = False,
     state_v_first: bool = False,
     cp_context: FLACPContext | None = None,
+    h_nt: int | None = None,
 ):
     """Top-level GDN-2 forward pipeline.
 
@@ -114,6 +115,7 @@ def chunk_gdn2_fwd(
         cu_seqlens_cpu=cu_seqlens_cpu,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
+        **({"h_nt": h_nt} if h_nt is not None else {}),
     )
 
     if cp_context is not None:

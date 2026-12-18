@@ -212,6 +212,7 @@ def chunk_gsa_fwd_k(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    h_nt: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
@@ -236,6 +237,7 @@ def chunk_gsa_fwd_k(
         chunk_size=BT,
         states_in_fp32=False,
         chunk_indices=chunk_indices,
+        **({"h_nt": h_nt} if h_nt is not None else {}),
     )
     o = v.new_empty(B, T, H, V)
     A = q.new_empty(B, T, H, BT)
@@ -292,6 +294,7 @@ def chunk_gsa_fwd(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    h_nt: int | None = None,
 ):
     hk0, hv0 = None, None
     if initial_state is not None:
@@ -308,6 +311,7 @@ def chunk_gsa_fwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
+        h_nt=h_nt,
     )
 
     # p is kept in fp32 for safe softmax backward
@@ -327,5 +331,6 @@ def chunk_gsa_fwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
+        h_nt=h_nt,
     )
     return hk, hkt, ok, p, Av, hv, hvt, ov

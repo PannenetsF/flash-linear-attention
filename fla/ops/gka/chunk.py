@@ -14,6 +14,246 @@ from fla.ops.simple_gla import chunk_simple_gla
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
+
+
+@torch.library.custom_op("fla::chunk_gka_solve_fwd", mutates_args=())
+def _chunk_gka_solve_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    gk: torch.Tensor | None,
+    ridge_ratio: float,
+    num_iter: int,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
+        q, k, gk, initial_state, cu_seqlens = make_contiguous(q, k, gk, initial_state, cu_seqlens)
+        chunk_size = 64
+        chunk_indices = None
+        if cu_seqlens is not None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        gk_cs = None
+        if gk is not None:
+            gk_cs = chunk_local_cumsum(
+                gk,
+                chunk_size=chunk_size,
+                scale=RCP_LN2,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+            )
+        h, ht = chunk_fwd_h(
+            k=k,
+            v=k,
+            g=gk_cs,
+            h0=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
+        x, fro = chunk_gka_solve_fwd(
+            q=q,
+            k=k,
+            h=h,
+            gk=gk_cs,
+            ridge_ratio=ridge_ratio,
+            num_iter=num_iter,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
+        return (
+            x,
+            ht if ht is not None else empty_dummy(q, dtype=torch.float32),
+            fro if save_for_bwd else empty_dummy(q, dtype=torch.float32),
+            gk_cs if (gk_cs is not None and save_for_bwd) else empty_dummy(q, dtype=torch.float32),
+        )
+
+
+@_chunk_gka_solve_fwd_op.register_fake
+def _chunk_gka_solve_fwd_fake(
+    q, k, gk, ridge_ratio, num_iter, initial_state,
+    output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd,
+    meta_token=None,
+):
+    B, T, H, K = q.shape
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    x = torch.empty_like(q, memory_format=torch.contiguous_format)
+    ht = q.new_empty(N, H, K, K, dtype=torch.float32) if output_final_state else empty_dummy(q, dtype=torch.float32)
+    fro = q.new_empty(B, T, H, dtype=torch.float32) if save_for_bwd else empty_dummy(q, dtype=torch.float32)
+    gk_cs = gk.new_empty(gk.shape, dtype=torch.float32) if (gk is not None and save_for_bwd) else empty_dummy(q, dtype=torch.float32)
+    return x, ht, fro, gk_cs
+
+
+@torch.library.custom_op("fla::chunk_gka_solve_bwd", mutates_args=())
+def _chunk_gka_solve_bwd_op(
+    k: torch.Tensor,
+    x: torch.Tensor,
+    fro: torch.Tensor,
+    gk_cs: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    dx: torch.Tensor,
+    dht: torch.Tensor | None,
+    ridge_ratio: float,
+    num_iter: int,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(k, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
+        k, x, fro, gk_cs, initial_state, dx, dht, cu_seqlens = make_contiguous(
+            k, x, fro, gk_cs, initial_state, dx, dht, cu_seqlens,
+        )
+        chunk_size = 64
+        chunk_indices = None
+        if cu_seqlens is not None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        h, _ = chunk_fwd_h(
+            k=k,
+            v=k,
+            g=gk_cs,
+            h0=initial_state,
+            output_final_state=False,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
+        dq, _ = chunk_gka_solve_fwd(
+            q=dx,
+            k=k,
+            h=h,
+            gk=gk_cs,
+            fro=fro,
+            ridge_ratio=ridge_ratio,
+            num_iter=num_iter,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
+        dh, dh0 = chunk_bwd_dh(
+            q=dq,
+            k=k,
+            v=k,
+            do=x,
+            h0=initial_state,
+            dht=-dht if dht is not None else None,
+            scale=1.,
+            g=gk_cs,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
+        dk, dg, dh0_lamb = chunk_gka_solve_bwd(
+            k=k,
+            x=x,
+            dq=dq,
+            h=h,
+            dh=dh,
+            fro=fro,
+            gk=gk_cs,
+            ridge_ratio=ridge_ratio,
+            output_dh0=initial_state is not None,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )
+        dgk = None
+        if dg is not None:
+            dgk = chunk_local_cumsum(
+                dg,
+                chunk_size=chunk_size,
+                reverse=True,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+            )
+        if dh0 is not None:
+            dh0 = -dh0 + dh0_lamb
+        return (
+            dq,
+            dk,
+            dgk if dgk is not None else empty_dummy(k, dtype=torch.float32),
+            dh0 if dh0 is not None else empty_dummy(k, dtype=torch.float32),
+        )
+
+
+@_chunk_gka_solve_bwd_op.register_fake
+def _chunk_gka_solve_bwd_fake(
+    k, x, fro, gk_cs, initial_state, dx, dht,
+    ridge_ratio, num_iter, cu_seqlens, cu_seqlens_cpu,
+    meta_token=None,
+):
+    return (
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(gk_cs, dtype=torch.float32, memory_format=torch.contiguous_format) if gk_cs is not None else empty_dummy(k, dtype=torch.float32),
+        torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(k, dtype=torch.float32),
+    )
+
+
+def _chunk_gka_solve_setup_context(ctx, inputs, output):
+    (
+        q, k, gk, ridge_ratio, num_iter, initial_state,
+        output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd,
+        meta_token,
+    ) = inputs
+    x, ht, fro, gk_cs = output
+    ctx.set_materialize_grads(False)
+    non_diff = [fro, gk_cs]
+    if not output_final_state:
+        non_diff.append(ht)
+    ctx.mark_non_differentiable(*non_diff)
+    ctx.save_for_backward(
+        k, x, fro,
+        gk_cs if gk is not None else None,
+        initial_state, cu_seqlens, cu_seqlens_cpu,
+        meta_token,
+    )
+    ctx.gk_dtype = gk.dtype if gk is not None else None
+    ctx.ridge_ratio = ridge_ratio
+    ctx.num_iter = num_iter
+    ctx.output_final_state = output_final_state
+    ctx.has_initial_state = initial_state is not None
+
+
+def _chunk_gka_solve_backward(ctx, dx, dht, *_unused):
+    k, x, fro, gk_cs, initial_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
+    if dx is None:
+        dx = torch.zeros_like(x)
+    if not ctx.output_final_state:
+        dht = None
+    dq, dk, dgk, dh0 = _chunk_gka_solve_bwd_op(
+        k, x, fro, gk_cs, initial_state, dx, dht,
+        ctx.ridge_ratio, ctx.num_iter, cu_seqlens, cu_seqlens_cpu,
+        meta_token,
+    )
+    return (
+        dq,
+        dk,
+        dgk.to(ctx.gk_dtype) if ctx.gk_dtype is not None else None,
+        None,
+        None,
+        dh0 if ctx.has_initial_state else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_chunk_gka_solve_fwd_op.register_autograd(
+    _chunk_gka_solve_backward,
+    setup_context=_chunk_gka_solve_setup_context,
+)
 
 
 class ChunkGKASolveFunction(torch.autograd.Function):
@@ -216,7 +456,6 @@ def check_gka_inputs(
     return h_kk0, h_kv0, scale
 
 
-@torch.compiler.disable
 def chunk_gka(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -284,18 +523,35 @@ def chunk_gka(
         `chunk_simple_gla` kernels it relies on hit illegal memory accesses, so a `RuntimeError` is raised instead.
     """
     h_kk0, h_kv0, scale = check_gka_inputs(q, k, v, g, gk, alpha, scale, num_iter, initial_state, cu_seqlens)
-
-    x, h_kk = ChunkGKASolveFunction.apply(
-        q,
-        k,
-        gk,
-        ridge_ratio,
-        num_iter,
-        h_kk0,
-        output_final_state,
-        cu_seqlens,
-        cu_seqlens_cpu,
-    )
+    if not torch.compiler.is_compiling():
+        x, h_kk = ChunkGKASolveFunction.apply(
+            q,
+            k,
+            gk,
+            ridge_ratio,
+            num_iter,
+            h_kk0,
+            output_final_state,
+            cu_seqlens,
+            cu_seqlens_cpu,
+        )
+    else:
+        save_for_bwd = needs_backward(q, k, gk, h_kk0)
+        x, h_kk_out, *_ = call_contiguous_op(
+            _chunk_gka_solve_fwd_op,
+            q,
+            k,
+            gk,
+            float(ridge_ratio),
+            int(num_iter),
+            h_kk0,
+            bool(output_final_state),
+            cu_seqlens,
+            cu_seqlens_cpu,
+            save_for_bwd,
+            varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
+        )
+        h_kk = h_kk_out if output_final_state else None
     q_mix = x if alpha is None else (q + alpha[..., None] * (x - q)).to(q.dtype)
     o, h_kv = chunk_simple_gla(
         q=q_mix,

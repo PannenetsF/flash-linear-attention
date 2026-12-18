@@ -23,6 +23,7 @@ from triton.language.extra import libdevice
 from fla.backends import dispatch
 from fla.ops.utils.op import exp, log
 from fla.utils import IS_AMD, IS_INTEL, IS_NPU, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy
 
 
 def _activation_autotune_configs():
@@ -786,8 +787,7 @@ def sigmoidglu_fwdbwd_kernel(
         tl.store(z + row * stride_z_row + col, b_z.to(z.dtype.element_ty), mask=mask)
 
 
-@torch.compiler.disable
-def sigmoidglu_fwd(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+def _sigmoidglu_fwd_impl(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
     assert x.shape == y.shape, f"sigmoidglu_fwd: shape mismatch x={x.shape} y={y.shape}"
     x, stride_x_row = prepare_input(x=x)
     y, stride_y_row = prepare_input(x=y)
@@ -806,8 +806,25 @@ def sigmoidglu_fwd(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = F
     return z
 
 
-@torch.compiler.disable
-def sigmoidglu_fwdbwd(
+@torch.library.custom_op("fla::sigmoidglu_fwd", mutates_args=())
+def _sigmoidglu_fwd_op(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    with custom_op_ctx(x):
+        return _sigmoidglu_fwd_impl(x, y, output_contiguous)
+
+
+@_sigmoidglu_fwd_op.register_fake
+def _sigmoidglu_fwd_fake(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    assert x.shape == y.shape, f"sigmoidglu_fwd: shape mismatch x={x.shape} y={y.shape}"
+    return alloc_output(x=x, contiguous=output_contiguous)
+
+
+def sigmoidglu_fwd(x: torch.Tensor, y: torch.Tensor, output_contiguous: bool = False) -> torch.Tensor:
+    if not torch.compiler.is_compiling():
+        return _sigmoidglu_fwd_impl(x, y, output_contiguous)
+    return _sigmoidglu_fwd_op(x, y, bool(output_contiguous))
+
+
+def _sigmoidglu_fwdbwd_impl(
     x: torch.Tensor,
     y: torch.Tensor,
     g: torch.Tensor,
@@ -841,6 +858,48 @@ def sigmoidglu_fwdbwd(
         T=T,
         D=D,
     )
+    return dx, dy, z
+
+
+@torch.library.custom_op("fla::sigmoidglu_fwdbwd", mutates_args=())
+def _sigmoidglu_fwdbwd_op(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    g: torch.Tensor,
+    use_weight: bool = False,
+    output_contiguous: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x):
+        dx, dy, z = _sigmoidglu_fwdbwd_impl(x, y, g, use_weight, output_contiguous)
+        return dx, dy, z if z is not None else empty_dummy(x)
+
+
+@_sigmoidglu_fwdbwd_op.register_fake
+def _sigmoidglu_fwdbwd_fake(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    g: torch.Tensor,
+    use_weight: bool = False,
+    output_contiguous: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert x.shape == y.shape == g.shape, f"sigmoidglu_fwdbwd: shape mismatch x={x.shape} y={y.shape} g={g.shape}"
+    dx = alloc_output(x=x, contiguous=output_contiguous)
+    dy = alloc_output(x=y, contiguous=output_contiguous)
+    z = alloc_output(x=x, contiguous=output_contiguous) if use_weight else empty_dummy(x)
+    return dx, dy, z
+
+
+def sigmoidglu_fwdbwd(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    g: torch.Tensor,
+    use_weight: bool = False,
+    output_contiguous: bool = False,
+):
+    if not torch.compiler.is_compiling():
+        dx, dy, z = _sigmoidglu_fwdbwd_impl(x, y, g, use_weight, output_contiguous)
+    else:
+        dx, dy, z = _sigmoidglu_fwdbwd_op(x, y, g, bool(use_weight), bool(output_contiguous))
     if use_weight:
         return dx, dy, z
     return dx, dy

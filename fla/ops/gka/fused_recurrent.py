@@ -14,6 +14,7 @@ from fla.ops.gka.chunk import check_gka_inputs
 from fla.ops.simple_gla import fused_recurrent_simple_gla
 from fla.ops.utils.op import exp
 from fla.utils import assert_inference_only, input_guard
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 
 @triton.heuristics({
@@ -156,6 +157,80 @@ def fused_recurrent_gka_fwd(
     return o, h_kk, h_kv
 
 
+@torch.library.custom_op("fla::fused_recurrent_gka_fwd", mutates_args=())
+def _fused_recurrent_gka_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor | None,
+    gk: torch.Tensor | None,
+    alpha: torch.Tensor | None,
+    scale: float,
+    ridge_ratio: float,
+    num_iter: int,
+    h_kk0: torch.Tensor | None,
+    h_kv0: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        q, k, v, g, gk, alpha, h_kk0, h_kv0, cu_seqlens = make_contiguous(
+            q, k, v, g, gk, alpha, h_kk0, h_kv0, cu_seqlens,
+        )
+        o, h_kk, h_kv = fused_recurrent_gka_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            gk=gk,
+            alpha=alpha,
+            scale=scale,
+            ridge_ratio=ridge_ratio,
+            num_iter=num_iter,
+            h_kk0=h_kk0,
+            h_kv0=h_kv0,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+        )
+        return (
+            o,
+            h_kk if h_kk is not None else empty_dummy(q, dtype=torch.float32),
+            h_kv if h_kv is not None else empty_dummy(q, dtype=torch.float32),
+        )
+
+
+@_fused_recurrent_gka_fwd_op.register_fake
+def _fused_recurrent_gka_fwd_fake(
+    q, k, v, g, gk, alpha, scale, ridge_ratio, num_iter,
+    h_kk0, h_kv0, output_final_state, cu_seqlens,
+):
+    B, _T, H, K = q.shape
+    V = v.shape[-1]
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    o = v.new_empty(v.shape, dtype=q.dtype)
+    if output_final_state:
+        h_kk = q.new_empty(N, H, K, K, dtype=torch.float32)
+        h_kv = q.new_empty(N, H, K, V, dtype=torch.float32)
+    else:
+        h_kk = empty_dummy(q, dtype=torch.float32)
+        h_kv = empty_dummy(q, dtype=torch.float32)
+    return o, h_kk, h_kv
+
+
+def _fused_recurrent_gka_setup_context(ctx, inputs, output):
+    ctx.set_materialize_grads(False)
+
+
+def _fused_recurrent_gka_backward(ctx, do, dht_kk, dht_kv):
+    raise NotImplementedError("`fused_recurrent_gka` is inference-only; use `chunk_gka` for training.")
+
+
+_fused_recurrent_gka_fwd_op.register_autograd(
+    _fused_recurrent_gka_backward,
+    setup_context=_fused_recurrent_gka_setup_context,
+)
+
+
 class FusedRecurrentGKAFunction(torch.autograd.Function):
 
     @staticmethod
@@ -197,7 +272,6 @@ class FusedRecurrentGKAFunction(torch.autograd.Function):
         raise NotImplementedError("`fused_recurrent_gka` is inference-only; use `chunk_gka` for training.")
 
 
-@torch.compiler.disable
 @dispatch
 def fused_recurrent_gka(
     q: torch.Tensor,
@@ -256,19 +330,38 @@ def fused_recurrent_gka(
             `output_final_state=True`, else `None`.
     """
     h_kk0, h_kv0, scale = check_gka_inputs(q, k, v, g, gk, alpha, scale, num_iter, initial_state, cu_seqlens)
-    o, h_kk, h_kv = FusedRecurrentGKAFunction.apply(
+    if not torch.compiler.is_compiling():
+        o, h_kk, h_kv = FusedRecurrentGKAFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            gk,
+            alpha,
+            scale,
+            ridge_ratio,
+            num_iter,
+            h_kk0,
+            h_kv0,
+            output_final_state,
+            cu_seqlens,
+        )
+        final_state = (h_kk, h_kv) if output_final_state else None
+        return o, final_state
+    o, h_kk, h_kv = call_contiguous_op(
+        _fused_recurrent_gka_fwd_op,
         q,
         k,
         v,
         g,
         gk,
         alpha,
-        scale,
-        ridge_ratio,
-        num_iter,
+        float(scale),
+        float(ridge_ratio),
+        int(num_iter),
         h_kk0,
         h_kv0,
-        output_final_state,
+        bool(output_final_state),
         cu_seqlens,
     )
     final_state = (h_kk, h_kv) if output_final_state else None

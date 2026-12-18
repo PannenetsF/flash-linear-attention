@@ -224,6 +224,7 @@ def chunk_gated_delta_product_fwd_h(
     cu_seqlens: torch.LongTensor | None = None,
     num_householder: int = 1,
     chunk_indices: torch.LongTensor | None = None,
+    chunk_offsets: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     B, T, H, K, V = *k.shape, u.shape[-1]
     assert T % num_householder == 0, 'T must be divisible by num_householder'
@@ -235,8 +236,9 @@ def chunk_gated_delta_product_fwd_h(
     if cu_seqlens is None:
         N, NT, chunk_offsets = B, triton.cdiv(T_true, BT), None
     else:
-        N, NT, chunk_offsets = len(cu_seqlens) - \
-            1, len(chunk_indices), prepare_chunk_offsets(cu_seqlens // num_householder, BT)
+        N, NT = len(cu_seqlens) - 1, len(chunk_indices)
+        if chunk_offsets is None:
+            chunk_offsets = prepare_chunk_offsets(cu_seqlens // num_householder, BT)
     assert K <= 256, 'current kernel does not support head dimension larger than 256.'
     h = k.new_empty(B, NT, H, K, V)
     final_state = k.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else None

@@ -11,6 +11,7 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp
 from fla.utils import autotune_cache_kwargs, input_guard
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 
 @triton.heuristics({
@@ -258,7 +259,104 @@ class FusedRecurrentHGRNFunction(torch.autograd.Function):
         return dx, dg, dh0, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::fused_recurrent_hgrn_fwd", mutates_args=())
+def _fused_recurrent_hgrn_fwd_op(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x):
+        o, ht = fused_recurrent_hgrn_fwd(
+            x=x.contiguous(),
+            g=g.contiguous(),
+            initial_state=make_contiguous(initial_state),
+            output_final_state=output_final_state,
+            cu_seqlens=make_contiguous(cu_seqlens),
+        )
+    return o, ht if ht is not None else empty_dummy(x)
+
+
+@_fused_recurrent_hgrn_fwd_op.register_fake
+def _fused_recurrent_hgrn_fwd_fake(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, _T, D = x.shape
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    ht = x.new_empty(N, D) if output_final_state else empty_dummy(x)
+    return torch.empty_like(x, memory_format=torch.contiguous_format), ht
+
+
+@torch.library.custom_op("fla::fused_recurrent_hgrn_bwd", mutates_args=())
+def _fused_recurrent_hgrn_bwd_op(
+    g: torch.Tensor,
+    o: torch.Tensor,
+    do: torch.Tensor,
+    dht: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(g):
+        dx, dg, dh0 = fused_recurrent_hgrn_bwd(
+            g=g.contiguous(),
+            o=o.contiguous(),
+            do=do.contiguous(),
+            dht=make_contiguous(dht),
+            initial_state=make_contiguous(initial_state),
+            cu_seqlens=make_contiguous(cu_seqlens),
+        )
+    return dx, dg, dh0 if dh0 is not None else empty_dummy(g, dtype=torch.float32)
+
+
+@_fused_recurrent_hgrn_bwd_op.register_fake
+def _fused_recurrent_hgrn_bwd_fake(
+    g: torch.Tensor,
+    o: torch.Tensor,
+    do: torch.Tensor,
+    dht: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(
+        g, dtype=torch.float32
+    )
+    return torch.empty_like(o, dtype=torch.float32, memory_format=torch.contiguous_format), torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format), dh0
+
+
+def _fused_recurrent_hgrn_setup_context(ctx, inputs, output):
+    _x, g, initial_state, output_final_state, cu_seqlens = inputs
+    o, ht = output
+    if not output_final_state:
+        ctx.mark_non_differentiable(ht)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(g, o, initial_state, cu_seqlens)
+    ctx.has_initial_state = initial_state is not None
+
+
+def _fused_recurrent_hgrn_backward(ctx, do, dht):
+    g, o, initial_state, cu_seqlens = ctx.saved_tensors
+    dx, dg, dh0 = _fused_recurrent_hgrn_bwd_op(
+        g,
+        o,
+        do if do is not None else torch.zeros_like(o),
+        dht,
+        initial_state,
+        cu_seqlens,
+    )
+    return dx, dg, dh0 if ctx.has_initial_state else None, None, None
+
+
+_fused_recurrent_hgrn_fwd_op.register_autograd(
+    _fused_recurrent_hgrn_backward,
+    setup_context=_fused_recurrent_hgrn_setup_context,
+)
+
+
 def fused_recurrent_hgrn(
     x: torch.Tensor,
     g: torch.Tensor,
@@ -318,10 +416,20 @@ def fused_recurrent_hgrn(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
-    return FusedRecurrentHGRNFunction.apply(
+    if not torch.compiler.is_compiling():
+        return FusedRecurrentHGRNFunction.apply(
+            x,
+            g,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+        )
+    o, final_state = call_contiguous_op(
+        _fused_recurrent_hgrn_fwd_op,
         x,
         g,
         initial_state,
         output_final_state,
         cu_seqlens,
     )
+    return o, final_state if output_final_state else None

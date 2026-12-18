@@ -145,19 +145,26 @@ class BackendRegistry:
     def __init__(self, operation_name: str):
         self.operation_name = operation_name
         self._backends: dict[str, BaseBackend] = {}
+        self._sorted_backends: tuple[BaseBackend, ...] = ()
         self._logged: set[str] = set()
 
     def register(self, backend: BaseBackend) -> None:
         """Register or replace a backend by its type."""
+        # Warm static package/nvcc probes outside torch.compile so Dynamo hits the plain caches.
+        if backend.package_name is not None and not torch.compiler.is_compiling():
+            spec = find_spec_cached(backend.package_name)
+            if spec is not None and isinstance(backend, TileLangBackend):
+                has_usable_nvcc()
         self._backends[backend.backend_type] = backend
+        self._sorted_backends = tuple(sorted(self._backends.values(), key=lambda b: b.priority))
 
     def _get_sorted_backends(self) -> list[BaseBackend]:
         """Lower priorities come first; ties retain registration order."""
-        return sorted(self._backends.values(), key=lambda backend: backend.priority)
+        return list(self._sorted_backends)
 
     def get_active(self) -> BaseBackend | None:
         """Return the first available and enabled backend, before call verification."""
-        for backend in self._get_sorted_backends():
+        for backend in self._sorted_backends:
             if backend.is_available() and backend.is_enabled():
                 return backend
         return None
@@ -170,20 +177,22 @@ class BackendRegistry:
 
         @wraps(default_function)
         def wrapper(*args, **kwargs) -> Any:
-            for backend in self._get_sorted_backends():
+            compiling = torch.compiler.is_compiling()
+            for backend in self._sorted_backends:
                 # avoid backend.can_use(): its @cache wrapper breaks torch.compile tracing.
                 if not (backend.is_available() and backend.is_enabled()):
                     continue
 
                 accepted, reason = backend.verify(function_name, *args, **kwargs)
                 if not accepted:
-                    rejection_key = f"{self.operation_name}:{function_name}:{backend.backend_type}:fail"
-                    if rejection_key not in self._logged:
-                        self._logged.add(rejection_key)
-                        logger.info(
-                            f"[FLA Backend] {self.operation_name}.{function_name} -> {backend.backend_type} "
-                            f"rejected: {reason}"
-                        )
+                    if not compiling:
+                        rejection_key = f"{self.operation_name}:{function_name}:{backend.backend_type}:fail"
+                        if rejection_key not in self._logged:
+                            self._logged.add(rejection_key)
+                            logger.info(
+                                f"[FLA Backend] {self.operation_name}.{function_name} -> {backend.backend_type} "
+                                f"rejected: {reason}"
+                            )
                     continue
 
                 implementation = backend.get_implementation(function_name)
@@ -192,17 +201,17 @@ class BackendRegistry:
 
                 result = implementation(*args, **kwargs)
 
-                log_key = f"{self.operation_name}:{function_name}:{backend.backend_type}"
-                if log_key not in self._logged:
-                    self._logged.add(log_key)
-                    logger.info(f"[FLA Backend] {self.operation_name}.{function_name} -> {backend.backend_type}")
+                if not compiling:
+                    log_key = f"{self.operation_name}:{function_name}:{backend.backend_type}"
+                    if log_key not in self._logged:
+                        self._logged.add(log_key)
+                        logger.info(f"[FLA Backend] {self.operation_name}.{function_name} -> {backend.backend_type}")
 
                 return result
 
             return default_function(*args, **kwargs)
 
-        # runtime backend selection must stay outside torch.compile graphs.
-        return torch.compiler.disable(wrapper)
+        return wrapper
 
 
 _operation_registries: dict[str, BackendRegistry] = {}

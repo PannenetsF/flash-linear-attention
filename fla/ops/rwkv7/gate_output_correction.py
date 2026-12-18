@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx
 
 
 @triton.autotune(
@@ -234,7 +235,98 @@ class GateOutputCorrectionFunction(torch.autograd.Function):
         return gate_output_correction_bwd(o=o, r=r, k=k, r_k=r_k, v=v, g=g, dy=dy)
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::gate_output_correction_fwd", mutates_args=())
+def _gate_output_correction_fwd_op(
+    o: torch.Tensor,
+    r: torch.Tensor,
+    k: torch.Tensor,
+    r_k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+) -> torch.Tensor:
+    assert r_k.dim() == 2 and r_k.shape[0] == r.shape[-2] and r_k.shape[1] == r.shape[-1]
+    with custom_op_ctx(o):
+        return gate_output_correction_fwd(
+            o=o.contiguous(),
+            r=r.contiguous(),
+            k=k.contiguous(),
+            r_k=r_k.contiguous(),
+            v=v.contiguous(),
+            g=g.contiguous(),
+        )
+
+
+@_gate_output_correction_fwd_op.register_fake
+def _gate_output_correction_fwd_fake(
+    o: torch.Tensor,
+    r: torch.Tensor,
+    k: torch.Tensor,
+    r_k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+) -> torch.Tensor:
+    assert r_k.dim() == 2 and r_k.shape[0] == r.shape[-2] and r_k.shape[1] == r.shape[-1]
+    return torch.empty_like(o, memory_format=torch.contiguous_format)
+
+
+@torch.library.custom_op("fla::gate_output_correction_bwd", mutates_args=())
+def _gate_output_correction_bwd_op(
+    o: torch.Tensor,
+    r: torch.Tensor,
+    k: torch.Tensor,
+    r_k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    dy: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(o):
+        return gate_output_correction_bwd(
+            o=o.contiguous(),
+            r=r.contiguous(),
+            k=k.contiguous(),
+            r_k=r_k.contiguous(),
+            v=v.contiguous(),
+            g=g.contiguous(),
+            dy=dy.contiguous(),
+        )
+
+
+@_gate_output_correction_bwd_op.register_fake
+def _gate_output_correction_bwd_fake(
+    o: torch.Tensor,
+    r: torch.Tensor,
+    k: torch.Tensor,
+    r_k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    dy: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(o, memory_format=torch.contiguous_format),
+        torch.empty_like(r, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(r_k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(g, memory_format=torch.contiguous_format),
+    )
+
+
+def _gate_output_correction_setup_context(ctx, inputs, output):
+    o, r, k, r_k, v, g = inputs
+    ctx.save_for_backward(o, r, k, r_k, v, g)
+
+
+def _gate_output_correction_backward(ctx, dy: torch.Tensor):
+    o, r, k, r_k, v, g = ctx.saved_tensors
+    return _gate_output_correction_bwd_op(o, r, k, r_k, v, g, dy)
+
+
+_gate_output_correction_fwd_op.register_autograd(
+    _gate_output_correction_backward,
+    setup_context=_gate_output_correction_setup_context,
+)
+
+
 def gate_output_correction(
     o: torch.Tensor,
     r: torch.Tensor,
@@ -267,4 +359,6 @@ def gate_output_correction(
         y (torch.Tensor):
             Corrected and gated output tensor with the same shape as `o`.
     """
-    return GateOutputCorrectionFunction.apply(o, r, k, r_k, v, g)
+    if not torch.compiler.is_compiling():
+        return GateOutputCorrectionFunction.apply(o, r, k, r_k, v, g)
+    return call_contiguous_op(_gate_output_correction_fwd_op, o, r, k, r_k, v, g)

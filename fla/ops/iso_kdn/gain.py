@@ -12,6 +12,14 @@ import triton.language as tl
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.op import exp
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    varlen_meta_token,
+)
 
 
 @triton.jit(do_not_specialize=['NR'])
@@ -583,7 +591,193 @@ class IsoKDNGainFunction(torch.autograd.Function):
         return dg, domega, dr, None, dh0, None, None, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::iso_kdn_gain_fwd", mutates_args=())
+def _iso_kdn_gain_fwd_op(
+    g: torch.Tensor,
+    omega: torch.Tensor,
+    r: torch.Tensor,
+    s: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(g, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
+        g, omega, r, initial_state, cu_seqlens = map(
+            make_contiguous,
+            (g, omega, r, initial_state, cu_seqlens),
+        )
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        a = iso_kdn_decay_fwd(g)
+        beta, final_state, p = iso_kdn_gain_fwd(
+            a=a,
+            omega=omega,
+            r=r,
+            s=s,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            store_covariance=save_for_bwd,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        final_state_out = final_state if final_state is not None else empty_dummy(g, torch.float32)
+        if save_for_bwd:
+            a_out = a
+            p_out = p
+        else:
+            a_out = empty_dummy(g, torch.float32)
+            p_out = empty_dummy(g, torch.float32)
+        return beta, final_state_out, a_out, p_out
+
+
+@_iso_kdn_gain_fwd_op.register_fake
+def _iso_kdn_gain_fwd_fake(
+    g: torch.Tensor,
+    omega: torch.Tensor,
+    r: torch.Tensor,
+    s: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, H, _ = g.shape
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    beta = g.new_empty(B, T, H, dtype=torch.float32)
+    final_state = g.new_empty(N, H, dtype=torch.float32) if output_final_state else empty_dummy(g, torch.float32)
+    if save_for_bwd:
+        a = g.new_empty(B, T, H, dtype=torch.float32)
+        p = g.new_empty(B, T, H, dtype=torch.float32)
+    else:
+        a = empty_dummy(g, torch.float32)
+        p = empty_dummy(g, torch.float32)
+    return beta, final_state, a, p
+
+
+@torch.library.custom_op("fla::iso_kdn_gain_bwd", mutates_args=())
+def _iso_kdn_gain_bwd_op(
+    g: torch.Tensor,
+    a: torch.Tensor,
+    omega: torch.Tensor,
+    r: torch.Tensor,
+    p: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    final_state: torch.Tensor | None,
+    dbeta: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    s: float,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(g, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
+        g, a, omega, r, p, initial_state, final_state, dbeta, dht, cu_seqlens = map(
+            make_contiguous,
+            (g, a, omega, r, p, initial_state, final_state, dbeta, dht, cu_seqlens),
+        )
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu)
+            if cu_seqlens is not None
+            else None
+        )
+        da, domega, dr, dh0 = iso_kdn_gain_bwd(
+            a=a,
+            omega=omega,
+            r=r,
+            p=p,
+            s=s,
+            dbeta=dbeta,
+            initial_state=initial_state,
+            final_state=final_state,
+            dht=dht,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        dg = iso_kdn_decay_bwd(g, da)
+        dh0_out = dh0 if dh0 is not None else empty_dummy(g, torch.float32)
+        return dg, domega, dr, dh0_out
+
+
+@_iso_kdn_gain_bwd_op.register_fake
+def _iso_kdn_gain_bwd_fake(
+    g: torch.Tensor,
+    a: torch.Tensor,
+    omega: torch.Tensor,
+    r: torch.Tensor,
+    p: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    final_state: torch.Tensor | None,
+    dbeta: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    s: float,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dh0 = torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(g, torch.float32)
+    return torch.empty_like(g, memory_format=torch.contiguous_format), torch.empty_like(omega, memory_format=torch.contiguous_format), torch.empty_like(r, memory_format=torch.contiguous_format), dh0
+
+
+def _iso_kdn_gain_setup_context(ctx, inputs, output):
+    g, omega, r, s, initial_state, output_final_state, cu_seqlens, cu_seqlens_cpu, save_for_bwd, meta_token = inputs
+    beta, final_state, a, p = output
+    non_diff = [a, p]
+    if not output_final_state:
+        non_diff.append(final_state)
+    ctx.mark_non_differentiable(*non_diff)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        g,
+        a,
+        omega,
+        r,
+        p,
+        initial_state,
+        final_state if output_final_state else None,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        meta_token,
+    )
+    ctx.s = s
+    ctx.has_initial_state = initial_state is not None
+
+
+def _iso_kdn_gain_backward(ctx, dbeta, dht, *_unused):
+    g, a, omega, r, p, initial_state, final_state, cu_seqlens, cu_seqlens_cpu, meta_token = ctx.saved_tensors
+    if dbeta is None:
+        dbeta = torch.zeros_like(a)
+    dg, domega, dr, dh0 = _iso_kdn_gain_bwd_op(
+        g,
+        a,
+        omega,
+        r,
+        p,
+        initial_state,
+        final_state,
+        dbeta,
+        dht,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        ctx.s,
+        meta_token,
+    )
+    return dg, domega, dr, None, (dh0 if ctx.has_initial_state else None), None, None, None, None, None
+
+
+_iso_kdn_gain_fwd_op.register_autograd(
+    _iso_kdn_gain_backward,
+    setup_context=_iso_kdn_gain_setup_context,
+)
+
+
 def iso_kdn_gain(
     g: torch.Tensor,
     omega: torch.Tensor,
@@ -655,8 +849,20 @@ def iso_kdn_gain(
         info_scale = K
     if not info_scale > 0:
         raise ValueError(f"`info_scale` must be positive, got {info_scale}.")
-    chunk_indices = prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu) if cu_seqlens is not None else None
-    return IsoKDNGainFunction.apply(
+    if not torch.compiler.is_compiling():
+        chunk_indices = prepare_chunk_indices(cu_seqlens, 64, cu_seqlens_cpu=cu_seqlens_cpu) if cu_seqlens is not None else None
+        return IsoKDNGainFunction.apply(
+            g,
+            omega,
+            r,
+            info_scale / K,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            chunk_indices,
+        )
+    beta, final_state, *_ = call_contiguous_op(
+        _iso_kdn_gain_fwd_op,
         g,
         omega,
         r,
@@ -664,5 +870,8 @@ def iso_kdn_gain(
         initial_state,
         output_final_state,
         cu_seqlens,
-        chunk_indices,
+        cu_seqlens_cpu,
+        needs_backward(g, omega, r, initial_state),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
+    return beta, (final_state if output_final_state else None)

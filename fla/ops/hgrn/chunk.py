@@ -29,6 +29,7 @@ import triton.language as tl
 
 from fla.ops.utils.op import exp, unflatten_program_id
 from fla.utils import autotune_cache_kwargs, input_guard
+from fla.utils.custom_op import call_contiguous_op, custom_op_ctx, empty_dummy, make_contiguous
 
 
 @triton.autotune(
@@ -294,11 +295,144 @@ class ChunkHGRNFunction(torch.autograd.Function):
         return dx.to(o.dtype), dg, dh0, None
 
 
-@torch.compiler.disable
+@torch.library.custom_op("fla::chunk_hgrn_fwd", mutates_args=())
+def _chunk_hgrn_fwd_op(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x):
+        x = x.contiguous()
+        g = g.contiguous()
+        initial_state = make_contiguous(initial_state)
+        B, T, D = x.shape
+        BT, BD = 128, min(64, triton.next_power_of_2(D))
+        num_warps = 8 if BD == 64 else 4
+
+        gc = torch.empty_like(g, dtype=torch.float)
+        o = torch.empty_like(x, dtype=torch.float)
+        def grid_h(meta): return (triton.cdiv(D, meta['BD']) * triton.cdiv(T, meta['BT']), B)
+        chunk_hgrn_fwd_kernel_h[grid_h](x, g, gc, o, initial_state, T=T, D=D, BT=BT, USE_INITIAL_STATE=initial_state is not None)
+        def grid_o(meta): return (triton.cdiv(D, meta['BD']), B)
+        chunk_hgrn_fwd_kernel_o[grid_o](
+            gc, o,
+            o.stride(-3), o.stride(-2), o.stride(-1),
+            T=T,
+            D=D,
+            BT=BT,
+            BD=BD,
+            num_warps=num_warps,
+        )
+        final_state = o[:, -1].clone() if output_final_state else empty_dummy(x, dtype=torch.float32)
+        o = o.to(x.dtype)
+    return o, final_state
+
+
+@_chunk_hgrn_fwd_op.register_fake
+def _chunk_hgrn_fwd_fake(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, _T, D = x.shape
+    final_state = x.new_empty(B, D, dtype=torch.float32) if output_final_state else empty_dummy(x, dtype=torch.float32)
+    return torch.empty_like(x, memory_format=torch.contiguous_format), final_state
+
+
+@torch.library.custom_op("fla::chunk_hgrn_bwd", mutates_args=())
+def _chunk_hgrn_bwd_op(
+    g: torch.Tensor,
+    o: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(g):
+        g = g.contiguous()
+        o = o.contiguous()
+        initial_state = make_contiguous(initial_state)
+        do = do.contiguous()
+        dht = make_contiguous(dht)
+        B, T, D = do.shape
+        BT, BD = 128, min(64, triton.next_power_of_2(D))
+        num_warps = 8 if BD == 64 else 4
+        if dht is not None:
+            do = do.to(torch.float, copy=True)
+            do[:, -1] += dht
+
+        gc = torch.empty_like(g, dtype=torch.float)
+        dx = torch.empty_like(o, dtype=torch.float)
+        def grid_h(meta): return (triton.cdiv(D, meta['BD']) * triton.cdiv(T, meta['BT']), B)
+        chunk_hgrn_bwd_kernel_h[grid_h](g, gc, dx, do, T=T, D=D, BT=BT)
+
+        dg = torch.empty_like(g, dtype=torch.float)
+        def grid_o(meta): return (triton.cdiv(D, meta['BD']), B)
+        chunk_hgrn_bwd_kernel_o[grid_o](
+            g, gc, o, dx, dg,
+            o.stride(-3), o.stride(-2), o.stride(-1),
+            T=T,
+            D=D,
+            BT=BT,
+            BD=BD,
+            num_warps=num_warps,
+        )
+        if initial_state is not None:
+            dg[:, 0] = (initial_state * dx[:, 0] * g[:, 0].float().exp()).to(dg.dtype)
+            dh0 = (dx[:, 0] * g[:, 0].float().exp()).to(initial_state.dtype)
+        else:
+            dh0 = empty_dummy(o)
+    return dx.to(o.dtype), dg, dh0
+
+
+@_chunk_hgrn_bwd_op.register_fake
+def _chunk_hgrn_bwd_fake(
+    g: torch.Tensor,
+    o: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dh0 = torch.empty_like(initial_state, memory_format=torch.contiguous_format) if initial_state is not None else empty_dummy(o)
+    return torch.empty_like(o, memory_format=torch.contiguous_format), torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format), dh0
+
+
+def _chunk_hgrn_setup_context(ctx, inputs, output):
+    _x, g, initial_state, output_final_state = inputs
+    o, final_state = output
+    if not output_final_state:
+        ctx.mark_non_differentiable(final_state)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(g, o, initial_state)
+    ctx.has_initial_state = initial_state is not None
+
+
+def _chunk_hgrn_backward(ctx, do, dht):
+    g, o, initial_state = ctx.saved_tensors
+    dx, dg, dh0 = _chunk_hgrn_bwd_op(
+        g,
+        o,
+        initial_state,
+        do if do is not None else torch.zeros_like(o),
+        dht,
+    )
+    return dx, dg, dh0 if ctx.has_initial_state else None, None
+
+
+_chunk_hgrn_fwd_op.register_autograd(
+    _chunk_hgrn_backward,
+    setup_context=_chunk_hgrn_setup_context,
+)
+
+
 def chunk_hgrn(
     x: torch.Tensor,
     g: torch.Tensor,
     initial_state: torch.Tensor = None,
     output_final_state: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return ChunkHGRNFunction.apply(x, g, initial_state, output_final_state)
+    if not torch.compiler.is_compiling():
+        return ChunkHGRNFunction.apply(x, g, initial_state, output_final_state)
+    o, final_state = call_contiguous_op(_chunk_hgrn_fwd_op, x, g, initial_state, output_final_state)
+    return o, final_state if output_final_state else None

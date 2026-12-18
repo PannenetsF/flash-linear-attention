@@ -26,6 +26,7 @@ GDN-2-specific Triton kernels live in ``chunk_fwd_intra.py``,
 from __future__ import annotations
 
 import warnings
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -35,6 +36,21 @@ from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd
 from fla.ops.gdn2.chunk_fwd import chunk_gdn2_fwd
 from fla.ops.utils import prepare_chunk_indices
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    cp_h0_batch_size,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    pack_cp_context,
+    pad_varlen_h,
+    register_effectful_op,
+    unpack_cp_context,
+    unpad_varlen_h,
+    varlen_meta_token,
+    varlen_nt_max,
+)
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -70,16 +86,15 @@ class ChunkGDN2Function(torch.autograd.Function):
         return_intermediate_states: bool,
         state_v_first: bool,
         cp_context: FLACPContext | None = None,
+        chunk_indices: torch.LongTensor | None = None,
     ):
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
             q, q_rstd = l2norm_fwd(q)
             k, k_rstd = l2norm_fwd(k)
 
-        chunk_indices = (
-            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-            if cu_seqlens is not None else None
-        )
+        if cu_seqlens is not None and chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
 
         g_input = g
 
@@ -197,10 +212,1016 @@ class ChunkGDN2Function(torch.autograd.Function):
             None,                    # return_intermediate_states
             None,                    # state_v_first
             None,                    # cp_context
+            None,                    # chunk_indices
         )
 
 
-@torch.compiler.disable
+def _chunk_gdn2_fwd_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    b: torch.Tensor,
+    w: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    return_intermediate_states: bool,
+    state_v_first: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q, meta_token=meta_token, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, save_for_bwd=save_for_bwd):
+        if return_intermediate_states:
+            assert torch.is_inference_mode_enabled(), 'return_intermediate_states is only allowed in inference mode'
+        q, k, v, g, b, w, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices = map(
+            make_contiguous,
+            (q, k, v, g, b, w, A_log, dt_bias, initial_state, cu_seqlens, chunk_indices),
+        )
+        cp_context = unpack_cp_context(
+            cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        )
+        q_rstd, k_rstd = None, None
+        if use_qk_l2norm_in_kernel:
+            q_norm, q_rstd = l2norm_fwd(q)
+            k_norm, k_rstd = l2norm_fwd(k)
+        else:
+            q_norm, k_norm = q, k
+
+        chunk_indices_eff = (
+            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
+        )
+        h_nt = (
+            varlen_nt_max(q.shape[1], chunk_size, cu_seqlens)
+            if (not return_intermediate_states and disable_recompute and save_for_bwd and cu_seqlens is not None and chunk_indices is None)
+            else None
+        )
+        (
+            o,
+            final_state,
+            g_cumsum,
+            Aqk,
+            Akk,
+            w_wy,
+            u_wy,
+            qg,
+            kg,
+            v_new,
+            h,
+            cp_h0,
+        ) = chunk_gdn2_fwd(
+            q=q_norm,
+            k=k_norm,
+            v=v,
+            g=g,
+            b=b,
+            w_gate=w,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            chunk_indices=chunk_indices_eff,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            use_gate_in_kernel=use_gate_in_kernel,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            disable_recompute=disable_recompute,
+            return_intermediate_states=return_intermediate_states,
+            state_v_first=state_v_first,
+            cp_context=cp_context,
+            h_nt=h_nt,
+        )
+        o = o.type_as(q)
+        final_state_out = final_state if final_state is not None else empty_dummy(q, torch.float32)
+        if return_intermediate_states:
+            h_out = h.type_as(k)
+        elif disable_recompute and save_for_bwd and h is not None:
+            h_out = pad_varlen_h(h, h_nt) if h_nt is not None else h
+        else:
+            h_out = empty_dummy(k)
+        if save_for_bwd and not return_intermediate_states:
+            g_cumsum_out = g_cumsum if g_cumsum is not None else empty_dummy(g, torch.float32)
+            Aqk_out = Aqk
+            Akk_out = Akk
+            q_norm_out = q_norm if use_qk_l2norm_in_kernel else empty_dummy(q)
+            q_rstd_out = q_rstd if q_rstd is not None else empty_dummy(q, torch.float32)
+            k_norm_out = k_norm if use_qk_l2norm_in_kernel else empty_dummy(k)
+            k_rstd_out = k_rstd if k_rstd is not None else empty_dummy(k, torch.float32)
+            cp_h0_out = cp_h0 if (cp_h0_batch_size(cp_group_name, cp_meta) > 0 and cp_h0 is not None) else empty_dummy(q, torch.float32)
+            w_wy_out = w_wy if (disable_recompute and w_wy is not None) else empty_dummy(k)
+            u_wy_out = u_wy if (disable_recompute and u_wy is not None) else empty_dummy(v)
+            qg_out = qg if (disable_recompute and qg is not None) else empty_dummy(q)
+            kg_out = kg if (disable_recompute and kg is not None) else empty_dummy(k)
+            v_new_out = v_new if (disable_recompute and v_new is not None) else empty_dummy(v)
+        else:
+            g_cumsum_out = empty_dummy(g, torch.float32)
+            Aqk_out = empty_dummy(k)
+            Akk_out = empty_dummy(k)
+            q_norm_out = empty_dummy(q)
+            q_rstd_out = empty_dummy(q, torch.float32)
+            k_norm_out = empty_dummy(k)
+            k_rstd_out = empty_dummy(k, torch.float32)
+            cp_h0_out = empty_dummy(q, torch.float32)
+            w_wy_out = empty_dummy(k)
+            u_wy_out = empty_dummy(v)
+            qg_out = empty_dummy(q)
+            kg_out = empty_dummy(k)
+            v_new_out = empty_dummy(v)
+        return (
+            o,
+            final_state_out,
+            h_out,
+            g_cumsum_out,
+            Aqk_out,
+            Akk_out,
+            q_norm_out,
+            q_rstd_out,
+            k_norm_out,
+            k_rstd_out,
+            cp_h0_out,
+            w_wy_out,
+            u_wy_out,
+            qg_out,
+            kg_out,
+            v_new_out,
+        )
+
+
+def _chunk_gdn2_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    b: torch.Tensor,
+    w: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    return_intermediate_states: bool,
+    state_v_first: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    o = q.new_empty(B, T, H, V)
+    state_dims = (V, K) if state_v_first else (K, V)
+    final_state = (
+        q.new_empty(N, H, *state_dims, dtype=torch.float32)
+        if output_final_state
+        else empty_dummy(q, torch.float32)
+    )
+    need_h = return_intermediate_states or (disable_recompute and save_for_bwd)
+    if need_h:
+        if cu_seqlens is None:
+            NT = (T + chunk_size - 1) // chunk_size
+        elif chunk_indices is not None:
+            NT = chunk_indices.shape[0]
+        elif not return_intermediate_states:
+            NT = varlen_nt_max(T, chunk_size, cu_seqlens)
+        else:
+            NT = torch.library.get_ctx().new_dynamic_size()
+        h = k.new_empty(B, NT, H, *state_dims)
+    else:
+        h = empty_dummy(k)
+    if save_for_bwd and not return_intermediate_states:
+        g_cumsum = (
+            torch.empty_like(g, dtype=torch.float32, memory_format=torch.contiguous_format)
+            if (disable_recompute or not use_gate_in_kernel)
+            else empty_dummy(g, torch.float32)
+        )
+        Aqk = k.new_empty(B, T, H, chunk_size)
+        Akk = k.new_empty(B, T, H, chunk_size)
+        q_norm = torch.empty_like(q, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(q)
+        q_rstd = q.new_empty(q.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(q, torch.float32)
+        k_norm = torch.empty_like(k, memory_format=torch.contiguous_format) if use_qk_l2norm_in_kernel else empty_dummy(k)
+        k_rstd = k.new_empty(k.shape[:-1], dtype=torch.float32) if use_qk_l2norm_in_kernel else empty_dummy(k, torch.float32)
+        cp_n = cp_h0_batch_size(cp_group_name, cp_meta)
+        if cp_n > 0:
+            cp_h0 = q.new_empty(cp_n, H, *state_dims, dtype=torch.float32)
+        else:
+            cp_h0 = empty_dummy(q, torch.float32)
+        w_wy = torch.empty_like(k, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(k)
+        u_wy = torch.empty_like(v, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(v)
+        qg = torch.empty_like(q, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(q)
+        kg = torch.empty_like(k, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(k)
+        v_new = torch.empty_like(v, memory_format=torch.contiguous_format) if disable_recompute else empty_dummy(v)
+    else:
+        g_cumsum = empty_dummy(g, torch.float32)
+        Aqk = empty_dummy(k)
+        Akk = empty_dummy(k)
+        q_norm = empty_dummy(q)
+        q_rstd = empty_dummy(q, torch.float32)
+        k_norm = empty_dummy(k)
+        k_rstd = empty_dummy(k, torch.float32)
+        cp_h0 = empty_dummy(q, torch.float32)
+        w_wy = empty_dummy(k)
+        u_wy = empty_dummy(v)
+        qg = empty_dummy(q)
+        kg = empty_dummy(k)
+        v_new = empty_dummy(v)
+    return (
+        o,
+        final_state,
+        h,
+        g_cumsum,
+        Aqk,
+        Akk,
+        q_norm,
+        q_rstd,
+        k_norm,
+        k_rstd,
+        cp_h0,
+        w_wy,
+        u_wy,
+        qg,
+        kg,
+        v_new,
+    )
+
+
+@torch.library.custom_op("fla::chunk_gdn2_fwd", mutates_args=())
+def _chunk_gdn2_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    b: torch.Tensor,
+    w: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    return_intermediate_states: bool,
+    state_v_first: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_gdn2_fwd_impl(
+        q, k, v, g, b, w, A_log, dt_bias, scale, initial_state, output_final_state,
+        use_qk_l2norm_in_kernel, use_gate_in_kernel, cu_seqlens, cu_seqlens_cpu, chunk_indices,
+        safe_gate, lower_bound, chunk_size, disable_recompute, return_intermediate_states,
+        state_v_first, cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        save_for_bwd, meta_token,
+    )
+
+
+_chunk_gdn2_fwd_op.register_fake(_chunk_gdn2_fwd_fake)
+
+
+@torch.library.custom_op("fla::chunk_gdn2_cp_fwd", mutates_args=())
+def _chunk_gdn2_cp_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    b: torch.Tensor,
+    w: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    return_intermediate_states: bool,
+    state_v_first: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    save_for_bwd: bool,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_gdn2_fwd_impl(
+        q, k, v, g, b, w, A_log, dt_bias, scale, initial_state, output_final_state,
+        use_qk_l2norm_in_kernel, use_gate_in_kernel, cu_seqlens, cu_seqlens_cpu, chunk_indices,
+        safe_gate, lower_bound, chunk_size, disable_recompute, return_intermediate_states,
+        state_v_first, cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        save_for_bwd, meta_token,
+    )
+
+
+_chunk_gdn2_cp_fwd_op.register_fake(_chunk_gdn2_fwd_fake)
+register_effectful_op(torch.ops.fla.chunk_gdn2_cp_fwd.default)
+
+
+def _chunk_gdn2_bwd_impl(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g_cumsum: torch.Tensor | None,
+    g_input: torch.Tensor,
+    b: torch.Tensor,
+    w: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    Aqk: torch.Tensor,
+    Akk: torch.Tensor,
+    w_wy: torch.Tensor | None,
+    u_wy: torch.Tensor | None,
+    qg: torch.Tensor | None,
+    kg: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    h: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    state_v_first: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    with custom_op_ctx(q, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, for_backward=True, meta_token=meta_token):
+        (
+            q,
+            q_rstd,
+            k,
+            k_rstd,
+            v,
+            g_cumsum,
+            g_input,
+            b,
+            w,
+            A_log,
+            dt_bias,
+            Aqk,
+            Akk,
+            w_wy,
+            u_wy,
+            qg,
+            kg,
+            v_new,
+            h,
+            initial_state,
+            do,
+            dht,
+            cu_seqlens,
+            chunk_indices,
+        ) = map(
+            make_contiguous,
+            (
+                q,
+                q_rstd,
+                k,
+                k_rstd,
+                v,
+                g_cumsum,
+                g_input,
+                b,
+                w,
+                A_log,
+                dt_bias,
+                Aqk,
+                Akk,
+                w_wy,
+                u_wy,
+                qg,
+                kg,
+                v_new,
+                h,
+                initial_state,
+                do,
+                dht,
+                cu_seqlens,
+                chunk_indices,
+            ),
+        )
+        cp_context = unpack_cp_context(
+            cp_group_name, cp_meta, cu_seqlens, cu_seqlens_cpu, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        )
+        chunk_indices_eff = (
+            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+            if (cu_seqlens is not None and chunk_indices is None)
+            else chunk_indices
+        )
+        h = unpad_varlen_h(h, chunk_indices_eff)
+        dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad = chunk_gdn2_bwd(
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            w_gate=w,
+            Aqk=Aqk,
+            Akk=Akk,
+            scale=scale,
+            initial_state=initial_state,
+            do=do,
+            dht=dht,
+            g=g_cumsum,
+            g_org=g_input if use_gate_in_kernel else None,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices_eff,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            use_gate_in_kernel=use_gate_in_kernel,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            state_v_first=state_v_first,
+            w_wy=w_wy,
+            u_wy=u_wy,
+            qg=qg,
+            kg=kg,
+            v_new=v_new,
+            h=h,
+            disable_recompute=disable_recompute,
+            cp_context=cp_context,
+        )
+        if use_qk_l2norm_in_kernel:
+            dq = l2norm_bwd(q, q_rstd, dq)
+            dk = l2norm_bwd(k, k_rstd, dk)
+        dh0_out = dh0 if dh0 is not None else empty_dummy(q, torch.float32)
+        dA_log_out = dA_log if dA_log is not None else empty_dummy(q, torch.float32)
+        dt_bias_out = dt_bias_grad if dt_bias_grad is not None else empty_dummy(q, torch.float32)
+        return (
+            dq.to(q.dtype),
+            dk.to(k.dtype),
+            dv.to(v.dtype),
+            dg.to(g_input.dtype),
+            db.to(b.dtype),
+            dw.to(w.dtype),
+            dA_log_out,
+            dt_bias_out,
+            dh0_out,
+        )
+
+
+def _chunk_gdn2_bwd_fake(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g_cumsum: torch.Tensor | None,
+    g_input: torch.Tensor,
+    b: torch.Tensor,
+    w: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    Aqk: torch.Tensor,
+    Akk: torch.Tensor,
+    w_wy: torch.Tensor | None,
+    u_wy: torch.Tensor | None,
+    qg: torch.Tensor | None,
+    kg: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    h: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    state_v_first: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    dh0 = (
+        torch.empty_like(initial_state, dtype=torch.float32, memory_format=torch.contiguous_format)
+        if (initial_state is not None and cp_meta is None)
+        else empty_dummy(q, torch.float32)
+    )
+    dA_log = torch.empty_like(A_log, memory_format=torch.contiguous_format) if (use_gate_in_kernel and A_log is not None) else empty_dummy(q, torch.float32)
+    dt_bias_grad = torch.empty_like(dt_bias, memory_format=torch.contiguous_format) if (use_gate_in_kernel and dt_bias is not None) else empty_dummy(q, torch.float32)
+    return (
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty_like(g_input, memory_format=torch.contiguous_format),
+        torch.empty_like(b, memory_format=torch.contiguous_format),
+        torch.empty_like(w, memory_format=torch.contiguous_format),
+        dA_log,
+        dt_bias_grad,
+        dh0,
+    )
+
+
+@torch.library.custom_op("fla::chunk_gdn2_bwd", mutates_args=())
+def _chunk_gdn2_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g_cumsum: torch.Tensor | None,
+    g_input: torch.Tensor,
+    b: torch.Tensor,
+    w: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    Aqk: torch.Tensor,
+    Akk: torch.Tensor,
+    w_wy: torch.Tensor | None,
+    u_wy: torch.Tensor | None,
+    qg: torch.Tensor | None,
+    kg: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    h: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    state_v_first: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_gdn2_bwd_impl(
+        q, q_rstd, k, k_rstd, v, g_cumsum, g_input, b, w, A_log, dt_bias,
+        Aqk, Akk, w_wy, u_wy, qg, kg, v_new, h, initial_state, do, dht,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, scale, use_qk_l2norm_in_kernel,
+        use_gate_in_kernel, safe_gate, lower_bound, chunk_size, disable_recompute,
+        state_v_first, cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        meta_token,
+    )
+
+
+_chunk_gdn2_bwd_op.register_fake(_chunk_gdn2_bwd_fake)
+
+
+@torch.library.custom_op("fla::chunk_gdn2_cp_bwd", mutates_args=())
+def _chunk_gdn2_cp_bwd_op(
+    q: torch.Tensor,
+    q_rstd: torch.Tensor | None,
+    k: torch.Tensor,
+    k_rstd: torch.Tensor | None,
+    v: torch.Tensor,
+    g_cumsum: torch.Tensor | None,
+    g_input: torch.Tensor,
+    b: torch.Tensor,
+    w: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    Aqk: torch.Tensor,
+    Akk: torch.Tensor,
+    w_wy: torch.Tensor | None,
+    u_wy: torch.Tensor | None,
+    qg: torch.Tensor | None,
+    kg: torch.Tensor | None,
+    v_new: torch.Tensor | None,
+    h: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    do: torch.Tensor,
+    dht: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    scale: float,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    safe_gate: bool,
+    lower_bound: float | None,
+    chunk_size: int,
+    disable_recompute: bool,
+    state_v_first: bool,
+    cp_group_name: str | None,
+    cp_meta: Sequence[int] | None,
+    cp_pre_num_ranks_dev: torch.Tensor | None,
+    cp_post_num_ranks_dev: torch.Tensor | None,
+    meta_token: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _chunk_gdn2_bwd_impl(
+        q, q_rstd, k, k_rstd, v, g_cumsum, g_input, b, w, A_log, dt_bias,
+        Aqk, Akk, w_wy, u_wy, qg, kg, v_new, h, initial_state, do, dht,
+        cu_seqlens, cu_seqlens_cpu, chunk_indices, scale, use_qk_l2norm_in_kernel,
+        use_gate_in_kernel, safe_gate, lower_bound, chunk_size, disable_recompute,
+        state_v_first, cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev,
+        meta_token,
+    )
+
+
+_chunk_gdn2_cp_bwd_op.register_fake(_chunk_gdn2_bwd_fake)
+register_effectful_op(torch.ops.fla.chunk_gdn2_cp_bwd.default)
+
+
+def _chunk_gdn2_setup_context(ctx, inputs, output):
+    (
+        q,
+        k,
+        v,
+        g_input,
+        b,
+        w,
+        A_log,
+        dt_bias,
+        scale,
+        initial_state,
+        output_final_state,
+        use_qk_l2norm_in_kernel,
+        use_gate_in_kernel,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+        safe_gate,
+        lower_bound,
+        chunk_size,
+        disable_recompute,
+        return_intermediate_states,
+        state_v_first,
+        cp_group_name,
+        cp_meta,
+        cp_pre_num_ranks_dev,
+        cp_post_num_ranks_dev,
+        save_for_bwd,
+        meta_token,
+    ) = inputs
+    (
+        o,
+        final_state,
+        h,
+        g_cumsum,
+        Aqk,
+        Akk,
+        q_norm,
+        q_rstd,
+        k_norm,
+        k_rstd,
+        cp_h0,
+        w_wy,
+        u_wy,
+        qg,
+        kg,
+        v_new,
+    ) = output
+    non_diff = [
+        h,
+        g_cumsum,
+        Aqk,
+        Akk,
+        q_norm,
+        q_rstd,
+        k_norm,
+        k_rstd,
+        cp_h0,
+        w_wy,
+        u_wy,
+        qg,
+        kg,
+        v_new,
+    ]
+    if not output_final_state:
+        non_diff.append(final_state)
+    ctx.mark_non_differentiable(*non_diff)
+    ctx.set_materialize_grads(False)
+    has_g_cumsum = disable_recompute or not use_gate_in_kernel
+    ctx.save_for_backward(
+        q_norm if use_qk_l2norm_in_kernel else q,
+        q_rstd if use_qk_l2norm_in_kernel else None,
+        k_norm if use_qk_l2norm_in_kernel else k,
+        k_rstd if use_qk_l2norm_in_kernel else None,
+        v,
+        g_cumsum if has_g_cumsum else None,
+        g_input,
+        b,
+        w,
+        A_log,
+        dt_bias,
+        Aqk,
+        Akk,
+        w_wy if disable_recompute else None,
+        u_wy if disable_recompute else None,
+        qg if disable_recompute else None,
+        kg if disable_recompute else None,
+        v_new if disable_recompute else None,
+        h if disable_recompute else None,
+        cp_h0 if cp_h0_batch_size(cp_group_name, cp_meta) > 0 else initial_state,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+        cp_pre_num_ranks_dev,
+        cp_post_num_ranks_dev,
+        meta_token,
+    )
+    ctx.scale = scale
+    ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
+    ctx.use_gate_in_kernel = use_gate_in_kernel
+    ctx.safe_gate = safe_gate
+    ctx.lower_bound = lower_bound
+    ctx.chunk_size = chunk_size
+    ctx.disable_recompute = disable_recompute
+    ctx.state_v_first = state_v_first
+    ctx.cp_group_name = cp_group_name
+    ctx.cp_meta = cp_meta
+    ctx.has_initial_state = initial_state is not None
+    ctx.has_A_log = use_gate_in_kernel and A_log is not None
+    ctx.has_dt_bias = use_gate_in_kernel and dt_bias is not None
+
+
+def _chunk_gdn2_backward(ctx, do, dht, *_unused):
+    (
+        q,
+        q_rstd,
+        k,
+        k_rstd,
+        v,
+        g_cumsum,
+        g_input,
+        b,
+        w,
+        A_log,
+        dt_bias,
+        Aqk,
+        Akk,
+        w_wy,
+        u_wy,
+        qg,
+        kg,
+        v_new,
+        h,
+        initial_state,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+        cp_pre_num_ranks_dev,
+        cp_post_num_ranks_dev,
+        meta_token,
+    ) = ctx.saved_tensors
+    if do is None:
+        do = torch.zeros_like(v, dtype=q.dtype)
+    bwd_op = _chunk_gdn2_cp_bwd_op if ctx.cp_meta is not None else _chunk_gdn2_bwd_op
+    dq, dk, dv, dg, db, dw, dA_log, dt_bias_grad, dh0 = bwd_op(
+        q,
+        q_rstd,
+        k,
+        k_rstd,
+        v,
+        g_cumsum,
+        g_input,
+        b,
+        w,
+        A_log,
+        dt_bias,
+        Aqk,
+        Akk,
+        w_wy,
+        u_wy,
+        qg,
+        kg,
+        v_new,
+        h,
+        initial_state,
+        do,
+        dht,
+        cu_seqlens,
+        cu_seqlens_cpu,
+        chunk_indices,
+        ctx.scale,
+        ctx.use_qk_l2norm_in_kernel,
+        ctx.use_gate_in_kernel,
+        ctx.safe_gate,
+        ctx.lower_bound,
+        ctx.chunk_size,
+        ctx.disable_recompute,
+        ctx.state_v_first,
+        ctx.cp_group_name,
+        ctx.cp_meta,
+        cp_pre_num_ranks_dev,
+        cp_post_num_ranks_dev,
+        meta_token,
+    )
+    return (
+        dq,
+        dk,
+        dv,
+        dg,
+        db,
+        dw,
+        dA_log if ctx.has_A_log else None,
+        dt_bias_grad if ctx.has_dt_bias else None,
+        None,
+        dh0 if ctx.has_initial_state else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_chunk_gdn2_fwd_op.register_autograd(
+    _chunk_gdn2_backward,
+    setup_context=_chunk_gdn2_setup_context,
+)
+_chunk_gdn2_cp_fwd_op.register_autograd(
+    _chunk_gdn2_backward,
+    setup_context=_chunk_gdn2_setup_context,
+)
+
+
 def chunk_gdn2(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -221,6 +1242,7 @@ def chunk_gdn2(
     return_intermediate_states: bool = False,
     state_v_first: bool = False,
     cp_context: FLACPContext | None = None,
+    chunk_indices: torch.LongTensor | None = None,
     **kwargs,
 ):
     r"""
@@ -369,13 +1391,45 @@ def chunk_gdn2(
     )
 
     if return_intermediate_states:
-        assert torch.is_inference_mode_enabled(), 'return_intermediate_states is only allowed in inference mode'
+        assert not torch.is_grad_enabled(), 'return_intermediate_states is only allowed in inference mode'
+        if not torch.compiler.is_compiling():
+            assert torch.is_inference_mode_enabled(), 'return_intermediate_states is only allowed in inference mode'
         assert disable_recompute is False, 'return_intermediate_states must be used with disable_recompute=False'
 
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    return ChunkGDN2Function.apply(
+    if not torch.compiler.is_compiling():
+        return ChunkGDN2Function.apply(
+            q,
+            k,
+            v,
+            g,
+            b,
+            w,
+            A_log,
+            dt_bias,
+            scale,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+            use_gate_in_kernel,
+            cu_seqlens,
+            cu_seqlens_cpu,
+            safe_gate,
+            lower_bound,
+            chunk_size,
+            disable_recompute,
+            return_intermediate_states,
+            state_v_first,
+            cp_context,
+            chunk_indices,
+        )
+
+    cp_group_name, cp_meta, cp_pre_num_ranks_dev, cp_post_num_ranks_dev = pack_cp_context(cp_context)
+    fwd_op = _chunk_gdn2_cp_fwd_op if cp_meta is not None else _chunk_gdn2_fwd_op
+    o, final_state, h, *_ = call_contiguous_op(
+        fwd_op,
         q,
         k,
         v,
@@ -391,11 +1445,21 @@ def chunk_gdn2(
         use_gate_in_kernel,
         cu_seqlens,
         cu_seqlens_cpu,
+        chunk_indices,
         safe_gate,
         lower_bound,
         chunk_size,
         disable_recompute,
         return_intermediate_states,
         state_v_first,
-        cp_context,
+        cp_group_name,
+        cp_meta,
+        cp_pre_num_ranks_dev,
+        cp_post_num_ranks_dev,
+        needs_backward(q, k, v, g, b, w, A_log, dt_bias, initial_state),
+        varlen_meta_token(cu_seqlens, cu_seqlens_cpu),
     )
+    final_state_out = final_state if output_final_state else None
+    if return_intermediate_states:
+        return o, final_state_out, h
+    return o, final_state_out

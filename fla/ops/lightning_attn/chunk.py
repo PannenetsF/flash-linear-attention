@@ -10,7 +10,6 @@ import torch
 from fla.ops.simple_gla.chunk import chunk_simple_gla
 
 
-@torch.compiler.disable
 def chunk_lightning_attn(
     q: torch.Tensor,
     k: torch.Tensor,

@@ -9,6 +9,7 @@ import contextlib
 import functools
 import inspect
 import sys
+import threading
 import warnings
 from collections import deque
 from collections.abc import Callable
@@ -17,10 +18,322 @@ from typing import Any
 
 import torch
 from packaging import version as package_version
+from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
+from torch.multiprocessing.reductions import StorageWeakRef as _StorageWeakRef
 
 from fla import __version__
 from fla.utils.env import FLA_DISABLE_TENSOR_CACHE, FLA_TENSOR_CACHE_SIZE
 from fla.utils.hardware import custom_device_ctx
+
+_OP_CACHE_LOCK = threading.Lock()
+_ACTIVE_OP_CACHE_DEPTH = 0
+_OP_CACHE_LOCAL = threading.local()
+_CPU_SNAPSHOT_MAX_NUMEL = 65536
+
+
+class _OpCache(dict):
+    """Dict subclass tracking storage-keyed entries for fast expired-entry pruning."""
+
+    __slots__ = ("_storage_keys",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._storage_keys: set[Any] = set()
+
+
+def _prune_expired_op_cache(op_cache: dict[Any, Any]) -> None:
+    """Remove any storage-keyed entries whose backing C++ `StorageImpl` has expired."""
+    if isinstance(op_cache, _OpCache):
+        storage_keys = op_cache._storage_keys
+        if not storage_keys:
+            return
+        for key in tuple(storage_keys):
+            entry = op_cache.get(key)
+            if entry is None:
+                storage_keys.discard(key)
+                continue
+            swrs = entry[0]
+            if not swrs or any(swr.expired() for swr in swrs):
+                op_cache.pop(key, None)
+                storage_keys.discard(key)
+        return
+    for key, entry in list(op_cache.items()):
+        swrs = entry[0]
+        if swrs and any(swr.expired() for swr in swrs):
+            op_cache.pop(key, None)
+
+
+def _tensor_version_or_none(t: torch.Tensor | None) -> int | None:
+    if t is None or t.is_inference() or _is_fake_tensor(t):
+        return None
+    return t._version
+
+
+def _matches_verified(
+    arg: torch.Tensor,
+    target: torch.Tensor | None,
+    expected_ver: int | None,
+) -> bool:
+    if target is None or arg is not target:
+        return False
+    return expected_ver is None or (not arg.is_inference() and arg._version == expected_ver)
+
+
+@contextlib.contextmanager
+def _enter_op_cache(
+    op_cache: dict[Any, Any],
+    *,
+    verified_cu: torch.Tensor | None = None,
+    verified_cu_cpu: torch.Tensor | None = None,
+):
+    """Bind an invocation-scoped metadata cache for `@tensor_cache` on the current thread."""
+    global _ACTIVE_OP_CACHE_DEPTH
+    prev_cache = getattr(_OP_CACHE_LOCAL, 'cache', None)
+    prev_cu = getattr(_OP_CACHE_LOCAL, 'verified_cu', None)
+    prev_cu_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_ver', None)
+    prev_cu_contig = getattr(_OP_CACHE_LOCAL, 'verified_cu_contig', None)
+    prev_cu_contig_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_contig_ver', None)
+    prev_cu_cpu = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu', None)
+    prev_cu_cpu_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_ver', None)
+    prev_cu_cpu_contig = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_contig', None)
+    prev_cu_cpu_contig_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_contig_ver', None)
+    _OP_CACHE_LOCAL.cache = op_cache
+    _OP_CACHE_LOCAL.verified_cu = verified_cu
+    _OP_CACHE_LOCAL.verified_cu_ver = _tensor_version_or_none(verified_cu)
+    _OP_CACHE_LOCAL.verified_cu_contig = None
+    _OP_CACHE_LOCAL.verified_cu_contig_ver = None
+    _OP_CACHE_LOCAL.verified_cu_cpu = verified_cu_cpu
+    _OP_CACHE_LOCAL.verified_cu_cpu_ver = _tensor_version_or_none(verified_cu_cpu)
+    _OP_CACHE_LOCAL.verified_cu_cpu_contig = None
+    _OP_CACHE_LOCAL.verified_cu_cpu_contig_ver = None
+    with _OP_CACHE_LOCK:
+        _ACTIVE_OP_CACHE_DEPTH += 1
+    try:
+        yield op_cache
+    finally:
+        _OP_CACHE_LOCAL.cache = prev_cache
+        _OP_CACHE_LOCAL.verified_cu = prev_cu
+        _OP_CACHE_LOCAL.verified_cu_ver = prev_cu_ver
+        _OP_CACHE_LOCAL.verified_cu_contig = prev_cu_contig
+        _OP_CACHE_LOCAL.verified_cu_contig_ver = prev_cu_contig_ver
+        _OP_CACHE_LOCAL.verified_cu_cpu = prev_cu_cpu
+        _OP_CACHE_LOCAL.verified_cu_cpu_ver = prev_cu_cpu_ver
+        _OP_CACHE_LOCAL.verified_cu_cpu_contig = prev_cu_cpu_contig
+        _OP_CACHE_LOCAL.verified_cu_cpu_contig_ver = prev_cu_cpu_contig_ver
+        with _OP_CACHE_LOCK:
+            _ACTIVE_OP_CACHE_DEPTH -= 1
+
+
+def _note_verified_cu_contig(src: torch.Tensor, contig: torch.Tensor) -> None:
+    """Propagate verified `cu_seqlens` / `cu_seqlens_cpu` identity across an internal `.contiguous()` copy."""
+    if contig is src:
+        return
+    if getattr(_OP_CACHE_LOCAL, 'verified_cu', None) is src:
+        _OP_CACHE_LOCAL.verified_cu_contig = contig
+        _OP_CACHE_LOCAL.verified_cu_contig_ver = _tensor_version_or_none(contig)
+    if getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu', None) is src:
+        _OP_CACHE_LOCAL.verified_cu_cpu_contig = contig
+        _OP_CACHE_LOCAL.verified_cu_cpu_contig_ver = _tensor_version_or_none(contig)
+
+
+def _cpu_int_tensor_snapshot(t: torch.Tensor) -> tuple[int, ...] | bytes | None:
+    """Return an immutable content snapshot for small strided CPU non-float tensors.
+
+    Zero device sync: only inspects CPU tensors. Returns `None` for non-CPU,
+    floating-point, complex, fake, or oversized tensors.
+    """
+    if (
+        t.device.type != 'cpu'
+        or t.is_floating_point()
+        or t.is_complex()
+        or _is_fake_tensor(t)
+        or t.layout != torch.strided
+        or t.numel() > _CPU_SNAPSHOT_MAX_NUMEL
+    ):
+        return None
+    if t.numel() <= 32:
+        return tuple(t.detach().reshape(-1).tolist())
+    try:
+        # Clone before `.numpy()` so we never mark the caller's CPU storage non-resizable.
+        return t.detach().clone(memory_format=torch.contiguous_format).reshape(-1).view(torch.uint8).numpy().tobytes()
+    except (ImportError, RuntimeError):
+        return tuple(t.detach().reshape(-1).tolist())
+
+
+class _SelfResultRef:
+    __slots__ = ("index",)
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+
+
+def _aliases_any_storage(value: Any, storage_cdatas: set[int]) -> bool:
+    if isinstance(value, torch.Tensor):
+        if _is_fake_tensor(value) or value.layout != torch.strided:
+            return False
+        try:
+            return value.untyped_storage()._cdata in storage_cdatas
+        except (RuntimeError, NotImplementedError):
+            return False
+    if isinstance(value, (tuple, list)):
+        return any(_aliases_any_storage(item, storage_cdatas) for item in value)
+    return False
+
+
+def _op_cache_call(
+    op_cache: dict[Any, Any],
+    fn: Callable[..., Any],
+    sig: inspect.Signature,
+    has_var_args: bool,
+    param_names: tuple[str, ...],
+    param_defaults: dict[str, Any],
+    n_params: int,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Lookup/populate a per-custom_op invocation metadata cache.
+
+    Keyed by `(fn, canonicalized_args)` with storage identity, view geometry,
+    and mutation versions so AOTAutograd-reconstructed view wrappers in backward
+    hit the paired forward invocation's metadata without sharing entries across
+    separate custom_op calls (preventing Inductor buffer-reuse aliasing).
+    """
+    utils_module = sys.modules.get('fla.utils')
+    if getattr(utils_module, 'FLA_TENSOR_CACHE_SIZE', FLA_TENSOR_CACHE_SIZE) <= 0:
+        return fn(*args, **kwargs)
+    if torch.compiler.is_compiling():
+        return fn(*args, **kwargs)
+
+    if not has_var_args:
+        if not kwargs and len(args) == n_params:
+            bound = args
+        else:
+            n_pos = len(args)
+            if n_pos > n_params:
+                return fn(*args, **kwargs)
+            bound_list = list(args)
+            matched_kw = 0
+            for name in param_names[n_pos:]:
+                if name in kwargs:
+                    bound_list.append(kwargs[name])
+                    matched_kw += 1
+                elif name in param_defaults:
+                    bound_list.append(param_defaults[name])
+                else:
+                    return fn(*args, **kwargs)
+            if matched_kw != len(kwargs):
+                return fn(*args, **kwargs)
+            bound = tuple(bound_list)
+    else:
+        try:
+            bound_obj = sig.bind(*args, **kwargs)
+        except TypeError:
+            return fn(*args, **kwargs)
+        bound_obj.apply_defaults()
+        bound = tuple(bound_obj.arguments.values())
+
+    verified_cu = getattr(_OP_CACHE_LOCAL, 'verified_cu', None)
+    verified_cu_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_ver', None)
+    verified_cu_contig = getattr(_OP_CACHE_LOCAL, 'verified_cu_contig', None)
+    verified_cu_contig_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_contig_ver', None)
+    verified_cu_cpu = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu', None)
+    verified_cu_cpu_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_ver', None)
+    verified_cu_cpu_contig = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_contig', None)
+    verified_cu_cpu_contig_ver = getattr(_OP_CACHE_LOCAL, 'verified_cu_cpu_contig_ver', None)
+    all_tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
+    storage_tensors: list[tuple[int, torch.Tensor, torch.UntypedStorage]] = []
+    key_parts: list[Any] = [fn]
+    for idx, arg in enumerate(bound):
+        if isinstance(arg, torch.Tensor):
+            if (
+                _is_fake_tensor(arg)
+                or arg.layout != torch.strided
+                or arg.device.type == 'meta'
+            ):
+                return fn(*args, **kwargs)
+            try:
+                storage = arg.untyped_storage()
+            except (RuntimeError, NotImplementedError):
+                return fn(*args, **kwargs)
+            all_tensors.append((idx, arg, storage))
+            if _matches_verified(arg, verified_cu, verified_cu_ver) or _matches_verified(
+                arg, verified_cu_contig, verified_cu_contig_ver
+            ):
+                key_parts.append(("CU", arg.device, arg.dtype, tuple(arg.shape)))
+            elif _matches_verified(arg, verified_cu_cpu, verified_cu_cpu_ver) or _matches_verified(
+                arg, verified_cu_cpu_contig, verified_cu_cpu_contig_ver
+            ):
+                key_parts.append(("CU_CPU", arg.device, arg.dtype, tuple(arg.shape)))
+            else:
+                cpu_snap = _cpu_int_tensor_snapshot(arg)
+                if cpu_snap is not None:
+                    key_parts.append(("C", arg.dtype, tuple(arg.shape), cpu_snap))
+                else:
+                    if arg.is_inference():
+                        return fn(*args, **kwargs)
+                    storage_tensors.append((idx, arg, storage))
+                    key_parts.append((
+                        "T",
+                        storage._cdata,
+                        storage.data_ptr(),
+                        arg.device,
+                        arg.dtype,
+                        tuple(arg.shape),
+                        tuple(arg.stride()),
+                        arg.storage_offset(),
+                    ))
+        else:
+            try:
+                hash(arg)
+            except TypeError:
+                return fn(*args, **kwargs)
+            key_parts.append(("V", type(arg), arg))
+
+    if not all_tensors:
+        return fn(*args, **kwargs)
+
+    key = tuple(key_parts)
+    versions = tuple(t._version for _, t, _ in storage_tensors)
+
+    entry = op_cache.get(key)
+    if entry is not None:
+        swrs, cached_versions, cached_result = entry
+        if cached_versions == versions and not any(swr.expired() for swr in swrs):
+            if isinstance(cached_result, _SelfResultRef):
+                return bound[cached_result.index]
+            return cached_result
+        if swrs and any(swr.expired() for swr in swrs):
+            op_cache.pop(key, None)
+            if isinstance(op_cache, _OpCache):
+                op_cache._storage_keys.discard(key)
+
+    result = fn(*args, **kwargs)
+
+    all_storage_cdatas = {s._cdata for _, _, s in all_tensors}
+    stored_result: Any = result
+    for idx, t, _ in all_tensors:
+        if result is t:
+            stored_result = _SelfResultRef(idx)
+            break
+    else:
+        if _aliases_any_storage(stored_result, all_storage_cdatas):
+            return result
+
+    if storage_tensors:
+        _prune_expired_op_cache(op_cache)
+        unique_storages: dict[int, torch.UntypedStorage] = {}
+        for _, _, s in storage_tensors:
+            unique_storages.setdefault(s._cdata, s)
+        try:
+            swrs = tuple(_StorageWeakRef(s) for s in unique_storages.values())
+        except (RuntimeError, NotImplementedError, TypeError):
+            return result
+        op_cache[key] = (swrs, versions, stored_result)
+        if isinstance(op_cache, _OpCache):
+            op_cache._storage_keys.add(key)
+    else:
+        op_cache[key] = ((), versions, stored_result)
+    return result
 
 
 class Action(Enum):
@@ -42,6 +355,27 @@ def tensor_cache(
     On a hit the cached result is returned; on a miss ``fn`` is invoked and a new entry is appended,
     evicting the oldest when the queue is full.
 
+    Inside a ``custom_op_ctx`` invocation, lookups are scoped to a stream-local varlen metadata cache
+    rather than sharing the global queue, avoiding Inductor buffer-reuse aliasing and cross-stream hazards.
+    For CPU ``cu_seqlens`` (``numel <= 65536``) or accelerator ``cu_seqlens`` paired with ``cu_seqlens_cpu``,
+    metadata is shared across stacked forward layers via a ``FLA_TENSOR_CACHE_SIZE``-bounded LRU; in-flight
+    training forwards (``save_for_bwd=True``) additionally retain entries in the content-verified live cache
+    (globally bounded across all storages to ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)``) and retire them
+    immediately upon backward completion so completed training iterations stay bounded to
+    ``FLA_TENSOR_CACHE_SIZE``, while forward-only inference (``save_for_bwd=False``, ``no_grad``,
+    ``inference_mode``) stays strictly bounded by ``FLA_TENSOR_CACHE_SIZE`` with zero live-storage retention.
+    For device-only or oversized ``cu_seqlens``, each compiled graph's metadata is
+    strictly scoped to its saved device-local ``meta_token`` (merged across stacked
+    layers via FX CSE and preserved across checkpoint rematerialization and
+    backward, with non-empty token payloads globally capped in
+    ``_OP_CACHE_PAYLOAD_LRU`` to ``max(1024, FLA_TENSOR_CACHE_SIZE * 256)``
+    across both forward and retained-backward rebuilds;
+    direct non-token callers fall back to ``_BWD_CU_CACHE`` with the same global
+    cap; exceeding that many simultaneously in-flight graphs evicts the oldest
+    payload and safely rebuilds metadata in backward, which on device-only inputs
+    can incur a host synchronization unless ``cu_seqlens_cpu`` or precomputed
+    ``chunk_indices`` is passed).
+
     Calls with inference tensor inputs bypass the cache because those tensors have no mutation counter.
     Dynamic metadata in captured graphs must use graph-compatible preparation, such as ``prepare_chunk_indices_static``.
 
@@ -57,7 +391,20 @@ def tensor_cache(
         Callable[..., torch.Tensor]:
             A wrapped version of ``fn`` backed by a mutation-aware bounded cache.
     """
-    cached: deque = deque(maxlen=FLA_TENSOR_CACHE_SIZE)
+    cached: deque = deque(maxlen=max(0, FLA_TENSOR_CACHE_SIZE))
+    sig = inspect.signature(fn)
+    params = list(sig.parameters.values())
+    has_var_args = any(
+        p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for p in params
+    )
+    param_names = tuple(p.name for p in params)
+    param_defaults = {
+        p.name: p.default
+        for p in params
+        if p.default is not inspect.Parameter.empty
+    }
+    n_params = len(param_names)
 
     def cache_disabled() -> bool:
         utils_module = sys.modules.get('fla.utils')
@@ -67,6 +414,13 @@ def tensor_cache(
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         if cache_disabled():
             return fn(*args, **kwargs)
+
+        if _ACTIVE_OP_CACHE_DEPTH:
+            op_cache = getattr(_OP_CACHE_LOCAL, 'cache', None)
+            if op_cache is not None:
+                return _op_cache_call(
+                    op_cache, fn, sig, has_var_args, param_names, param_defaults, n_params, args, kwargs,
+                )
 
         versions = {}
         for arg in (*args, *kwargs.values()):
@@ -154,7 +508,7 @@ def input_guard(
                         tensor = value
                         break
 
-            if tensor is not None:
+            if tensor is not None and not torch.compiler.is_compiling():
                 ctx = custom_device_ctx(tensor.device.index)
             else:
                 ctx = contextlib.nullcontext()

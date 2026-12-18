@@ -18,7 +18,6 @@ if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
 
 
-@torch.compiler.disable
 def token_shift_cp(
     x: torch.Tensor,
     cp_context: FLACPContext,

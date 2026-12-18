@@ -377,6 +377,7 @@ def chunk_fwd_h_npu(
     split_size: int | None = None,
     states_in_fp32: bool = False,
     chunk_indices: torch.LongTensor | None = None,
+    h_nt: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
@@ -394,9 +395,10 @@ def chunk_fwd_h_npu(
     if cu_seqlens is not None:
         assert B == 1, "NPU varlen chunk_h expects packed batch B=1"
         N, NS, segments = _packed_varlen_split_segments(cu_seqlens, BS)
+        NS_h = max(NS, h_nt) if h_nt is not None else NS
         state_shape = (V, K) if state_v_first else (K, V)
         # zero-init: kernels may only partially store each tile
-        h = k.new_zeros(B, NS, H, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
+        h = k.new_zeros(B, NS_h, H, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
         ht = k.new_zeros(N, H, *state_shape, dtype=torch.float) if output_final_state else None
         for i_n, (bos, eos, boh, n_i) in enumerate(segments):
             if eos <= bos or n_i <= 0:
@@ -424,9 +426,10 @@ def chunk_fwd_h_npu(
         return h, ht
 
     N, NS = B, triton.cdiv(T, BS)
+    NS_h = max(NS, h_nt) if h_nt is not None else NS
     state_shape = (V, K) if state_v_first else (K, V)
     # zero-init: kernels may only partially store each tile
-    h = k.new_zeros(B, NS, H, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
+    h = k.new_zeros(B, NS_h, H, *state_shape, dtype=torch.float if states_in_fp32 else in_dtype)
     ht = k.new_zeros(N, H, *state_shape, dtype=torch.float) if output_final_state else None
 
     use_portable_lowering = _use_portable_lowering()

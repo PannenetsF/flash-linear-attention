@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,16 @@ from fla.backends import dispatch
 from fla.modules.fused_cross_entropy.ops import cross_entropy_bwd, cross_entropy_fwd
 from fla.ops.utils.op import exp, log, tanh
 from fla.utils import IS_AMD, input_guard
+from fla.utils.custom_op import (
+    call_contiguous_op,
+    custom_op_ctx,
+    empty_dummy,
+    make_contiguous,
+    needs_backward,
+    pack_process_group,
+    register_effectful_op,
+    unpack_process_group,
+)
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -307,6 +318,189 @@ class FusedLinearCrossEntropyFunction(torch.autograd.Function):
         return dx, None, dw, db, None, None, None, None, None, None, None, None, None, None
 
 
+def _fused_linear_cross_entropy_fwd_impl(
+    x: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    ignore_index: int,
+    label_smoothing: float,
+    logit_scale: float,
+    logit_softcapping: float | None,
+    num_chunks: int,
+    reduction: str,
+    use_l2warp: bool,
+    l2_penalty_factor: float,
+    accumulate_grad_in_fp32: bool,
+    process_group_name: str | None,
+    save_for_bwd: bool,
+    amp_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(x, disable_autocast=(amp_dtype is None)):
+        amp_ctx = (
+            torch.amp.autocast(device_type=x.device.type, dtype=amp_dtype, enabled=True)
+            if amp_dtype is not None and x.device.type != "meta"
+            else contextlib.nullcontext()
+        )
+        with amp_ctx:
+            x, target, weight, bias = make_contiguous(x, target, weight, bias)
+            process_group = unpack_process_group(process_group_name)
+            loss, dx, dw, db = fused_linear_cross_entropy_fwd(
+                x=x,
+                target=target,
+                weight=weight,
+                bias=bias,
+                ignore_index=ignore_index,
+                label_smoothing=label_smoothing,
+                logit_scale=logit_scale,
+                logit_softcapping=logit_softcapping,
+                num_chunks=num_chunks,
+                reduction=reduction,
+                use_l2warp=use_l2warp,
+                l2_penalty_factor=l2_penalty_factor,
+                accumulate_grad_in_fp32=accumulate_grad_in_fp32,
+                process_group=process_group,
+            )
+            return (
+                loss,
+                dx if save_for_bwd else empty_dummy(x),
+                dw if (dw is not None and save_for_bwd) else empty_dummy(weight),
+                db if (db is not None and save_for_bwd) else empty_dummy(x),
+            )
+
+
+@torch.library.custom_op("fla::fused_linear_cross_entropy_fwd", mutates_args=())
+def _fused_linear_cross_entropy_fwd_op(
+    x: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    ignore_index: int,
+    label_smoothing: float,
+    logit_scale: float,
+    logit_softcapping: float | None,
+    num_chunks: int,
+    reduction: str,
+    use_l2warp: bool,
+    l2_penalty_factor: float,
+    accumulate_grad_in_fp32: bool,
+    process_group_name: str | None,
+    save_for_bwd: bool,
+    amp_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _fused_linear_cross_entropy_fwd_impl(
+        x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
+        logit_softcapping, num_chunks, reduction, use_l2warp, l2_penalty_factor,
+        accumulate_grad_in_fp32, process_group_name, save_for_bwd, amp_dtype,
+    )
+
+
+@torch.library.custom_op("fla::fused_linear_cross_entropy_dist_fwd", mutates_args=())
+def _fused_linear_cross_entropy_dist_fwd_op(
+    x: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    ignore_index: int,
+    label_smoothing: float,
+    logit_scale: float,
+    logit_softcapping: float | None,
+    num_chunks: int,
+    reduction: str,
+    use_l2warp: bool,
+    l2_penalty_factor: float,
+    accumulate_grad_in_fp32: bool,
+    process_group_name: str | None,
+    save_for_bwd: bool,
+    amp_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _fused_linear_cross_entropy_fwd_impl(
+        x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
+        logit_softcapping, num_chunks, reduction, use_l2warp, l2_penalty_factor,
+        accumulate_grad_in_fp32, process_group_name, save_for_bwd, amp_dtype,
+    )
+
+
+def _fused_linear_cross_entropy_fwd_fake(
+    x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
+    logit_softcapping, num_chunks, reduction, use_l2warp, l2_penalty_factor,
+    accumulate_grad_in_fp32, process_group_name, save_for_bwd, amp_dtype,
+):
+    loss = x.new_empty((), dtype=torch.float32)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format) if save_for_bwd else empty_dummy(x)
+    dw = torch.empty_like(weight, memory_format=torch.contiguous_format) if save_for_bwd else empty_dummy(weight)
+    db = torch.empty_like(bias, memory_format=torch.contiguous_format) if (bias is not None and save_for_bwd) else empty_dummy(x)
+    return loss, dx, dw, db
+
+
+_fused_linear_cross_entropy_fwd_op.register_fake(_fused_linear_cross_entropy_fwd_fake)
+_fused_linear_cross_entropy_dist_fwd_op.register_fake(_fused_linear_cross_entropy_fwd_fake)
+register_effectful_op(torch.ops.fla.fused_linear_cross_entropy_dist_fwd.default)
+
+
+def _fused_linear_cross_entropy_setup_context(ctx, inputs, output):
+    (
+        x, target, weight, bias, ignore_index, label_smoothing, logit_scale,
+        logit_softcapping, num_chunks, reduction, use_l2warp, l2_penalty_factor,
+        accumulate_grad_in_fp32, has_process_group, save_for_bwd, amp_dtype,
+    ) = inputs
+    _loss, dx, dw, db = output
+    ctx.set_materialize_grads(False)
+    ctx.mark_non_differentiable(dx, dw, db)
+    ctx.save_for_backward(dx, dw, db if bias is not None else None)
+    ctx.has_bias = bias is not None
+
+
+def _scale_ce_grad(grad: torch.Tensor, do_fp32: torch.Tensor) -> torch.Tensor:
+    # Multiply in FP32 before casting back so FP16 GradScaler scales (e.g. 65536.0)
+    # cannot overflow to inf before multiplying small precomputed gradients.
+    if grad.dtype == torch.float32:
+        return grad * do_fp32
+    return (grad.float() * do_fp32).to(grad.dtype)
+
+
+def _fused_linear_cross_entropy_backward(ctx, do, *_unused):
+    # Pure ATen scaling lets Inductor reuse saved `dx`/`dw`/`db` storage in-place
+    # via AOTAutograd's standard `donated_buffer` path during normal training
+    # (`retain_graph=False`), while keeping repeated `retain_graph=True` backward
+    # passes mathematically non-mutating. Because these saved tensors are consumed
+    # by ATen ops, compiled FLCE follows PyTorch's native `donated_buffer` /
+    # `AOTAutogradCache` lifecycle (identical to `torch.compile(F.cross_entropy(F.linear(...)))`).
+    dx, dw, db = ctx.saved_tensors
+    do_fp32 = dx.new_zeros((), dtype=torch.float32) if do is None else do.float()
+    dx_out = _scale_ce_grad(dx, do_fp32)
+    dw_out = _scale_ce_grad(dw, do_fp32)
+    db_out = _scale_ce_grad(db, do_fp32) if ctx.has_bias else None
+    return (
+        dx_out,
+        None,
+        dw_out,
+        db_out,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_fused_linear_cross_entropy_fwd_op.register_autograd(
+    _fused_linear_cross_entropy_backward,
+    setup_context=_fused_linear_cross_entropy_setup_context,
+)
+_fused_linear_cross_entropy_dist_fwd_op.register_autograd(
+    _fused_linear_cross_entropy_backward,
+    setup_context=_fused_linear_cross_entropy_setup_context,
+)
+
+
 def fused_linear_cross_entropy_loss(
     x: torch.Tensor,
     target: torch.LongTensor,
@@ -368,23 +562,90 @@ def fused_linear_cross_entropy_loss(
     Returns:
         torch.Tensor:
             Scalar loss in fp32.
+
+    Note:
+        Under `torch.compile`, this function compiles fullgraph and participates in
+        PyTorch's standard AOTAutograd `donated_buffer` optimization so default
+        training (`retain_graph=False`, `create_graph=False`) reuses precomputed
+        `dx`/`dw`/`db` storage in-place with zero extra gradient allocation.
+        Consequently, compiled FLCE follows PyTorch's native donated-buffer and
+        persistent cache (`AOTAutogradCache`/`FxGraphCache`) contract (matching
+        `torch.compile(F.cross_entropy(F.linear(...)))`). Switching backward modes
+        on a compiled graph may raise a donated-buffer `RuntimeError`, and sharing
+        persistent caches (`TORCHINDUCTOR_CACHE_DIR`) across processes mixing
+        `retain_graph=False` and `retain_graph=True` (or mixing `donated_buffer`
+        settings) is unsafe: an `FxGraphCache` hit combined with an
+        `AOTAutogradCache` miss (for example when forward-only arguments differ or
+        `TORCHINDUCTOR_AUTOGRAD_CACHE=0`) can silently reuse an in-place donated
+        backward and corrupt retained gradients, even when `donated_buffer` is
+        never toggled.
+
+        Workloads that require `retain_graph=True` (or switching
+        `retain_graph=False <-> True`) under `torch.compile` must set
+        `torch._functorch.config.donated_buffer = False` **before the first
+        compilation or execution** of the workload and keep it fixed for the
+        lifetime of the compiled graphs, using a fresh process with an isolated
+        `TORCHINDUCTOR_CACHE_DIR` (or `TORCHINDUCTOR_FX_GRAPH_CACHE=0` set before
+        compilation). Do **not** toggle `donated_buffer` on existing compiled
+        functions: merely re-calling `torch.compile()` or disabling disk caches
+        does not invalidate already-compiled in-process graphs, and flipping
+        `donated_buffer` from `True` to `False` after compiling a donated backward
+        can bypass PyTorch's runtime guard while still executing in-place
+        donated-buffer code, causing silent gradient corruption on
+        `retain_graph=True`. Note also that `donated_buffer = False` is a
+        process-wide PyTorch setting that disables donated-buffer reuse (adding
+        gradient storage allocation for `dx`/`dw`/`db` and affecting non-FLA ops).
     """
-    return FusedLinearCrossEntropyFunction.apply(
+    if not torch.compiler.is_compiling():
+        return FusedLinearCrossEntropyFunction.apply(
+            x,
+            target,
+            weight,
+            bias,
+            ignore_index,
+            label_smoothing,
+            logit_scale,
+            logit_softcapping,
+            num_chunks,
+            reduction,
+            use_l2warp,
+            l2_penalty_factor,
+            accumulate_grad_in_fp32,
+            process_group,
+        )
+    process_group_name = pack_process_group(process_group)
+    save_for_bwd = needs_backward(x, weight, bias)
+    dev_type = x.device.type
+    amp_dtype = (
+        torch.get_autocast_dtype(dev_type)
+        if dev_type != "meta" and torch.is_autocast_enabled(dev_type)
+        else None
+    )
+    fwd_op = (
+        _fused_linear_cross_entropy_dist_fwd_op
+        if process_group_name is not None
+        else _fused_linear_cross_entropy_fwd_op
+    )
+    loss, _, _, _ = call_contiguous_op(
+        fwd_op,
         x,
         target,
         weight,
         bias,
-        ignore_index,
-        label_smoothing,
-        logit_scale,
-        logit_softcapping,
-        num_chunks,
+        int(ignore_index),
+        float(label_smoothing),
+        float(logit_scale),
+        float(logit_softcapping) if logit_softcapping is not None else None,
+        int(num_chunks),
         reduction,
-        use_l2warp,
-        l2_penalty_factor,
-        accumulate_grad_in_fp32,
-        process_group,
+        bool(use_l2warp),
+        float(l2_penalty_factor),
+        bool(accumulate_grad_in_fp32),
+        process_group_name,
+        save_for_bwd,
+        amp_dtype,
     )
+    return loss
 
 
 class FusedLinearCrossEntropyLoss(nn.Module):
@@ -435,6 +696,14 @@ class FusedLinearCrossEntropyLoss(nn.Module):
                 Group with equal contiguous vocabulary shards of weight and bias, and replicated inputs and targets.
                 Loss and input gradients are replicated; weight and bias gradients remain sharded. Default: `None`.
                 Multi-rank groups are not supported by the Ascend backend.
+        Note:
+            Under `torch.compile`, gradient buffer donation and persistent cache
+            behavior follow PyTorch's native `donated_buffer` contract. If using
+            `retain_graph=True` under `torch.compile`, set
+            `torch._functorch.config.donated_buffer = False` before first
+            compilation in a fresh process with an isolated
+            `TORCHINDUCTOR_CACHE_DIR` (do not toggle it on already-compiled
+            graphs); see :func:`fused_linear_cross_entropy_loss` for details.
         """
         super().__init__()
 
@@ -451,7 +720,6 @@ class FusedLinearCrossEntropyLoss(nn.Module):
         self.accumulate_grad_in_fp32 = accumulate_grad_in_fp32
         self.process_group = process_group
 
-    @torch.compiler.disable
     def forward(self, x: torch.Tensor, target: torch.LongTensor, weight: torch.Tensor, bias: torch.Tensor | None = None):
         """
         Args:

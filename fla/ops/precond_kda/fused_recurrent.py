@@ -16,6 +16,7 @@ import triton.language as tl
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
 from fla.utils import input_guard
+from fla.utils.custom_op import custom_op_ctx, empty_dummy, make_contiguous
 
 
 @triton.heuristics(
@@ -292,8 +293,7 @@ def fused_recurrent_precond_kda_fwd_kernel(
                 tl.store(p_at, b_a.to(p_at.dtype.element_ty), mask=mask_k)
 
 
-@torch.compiler.disable
-def fused_recurrent_precond_kda_fwd(
+def _launch_fused_recurrent_precond_kda_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -301,29 +301,26 @@ def fused_recurrent_precond_kda_fwd(
     g_atk: torch.Tensor,
     beta_atk: torch.Tensor,
     beta: torch.Tensor,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    initial_state: torch.Tensor | None = None,
-    initial_A_state: torch.Tensor | None = None,
-    scale: float | None = None,
-    output_final_state: bool = False,
-    inplace_final_state: bool = True,
-    cu_seqlens: torch.LongTensor | None = None,
-    ssm_state_indices: torch.Tensor | None = None,
-    num_accepted_tokens: torch.Tensor | None = None,
-    use_qk_l2norm_in_kernel: bool = False,
-    use_gate_in_kernel: bool = False,
-    lower_bound: float | None = None,
-    out: torch.Tensor | None = None,
-    transpose_state_layout: bool = False,
-    x: float = 1.5,
-    eps: float = 1e-6,
-    log_atk_scale: torch.Tensor = None,
-    **kwargs,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    if scale is None:
-        scale = k.shape[-1] ** -0.5
-
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    out: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    final_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    final_A_state: torch.Tensor | None,
+    scale: float,
+    inplace_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    ssm_state_indices: torch.Tensor | None,
+    num_accepted_tokens: torch.Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    lower_bound: float | None,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    log_atk_scale: torch.Tensor | None,
+) -> None:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -333,26 +330,7 @@ def fused_recurrent_precond_kda_fwd(
     if log_atk_scale is None:
         log_atk_scale = torch.full((HV,), -0.2, device=k.device, dtype=torch.float32)
     log_atk_scale = log_atk_scale.contiguous()
-
     logx = math.log(x) if x > 0 else 0.0
-
-    if out is None:
-        out = torch.zeros_like(v)
-    else:
-        assert out.shape == v.shape
-    if inplace_final_state:
-        assert initial_state is not None
-        final_state = initial_state
-        final_A_state = initial_A_state
-    elif output_final_state:
-        if transpose_state_layout:
-            final_state = q.new_empty(N, HV, V, K, dtype=torch.float32)
-        else:
-            final_state = q.new_empty(N, HV, K, V, dtype=torch.float32)
-        final_A_state = q.new_empty(N, HV, K, dtype=torch.float32)
-    else:
-        final_state = None
-        final_A_state = None
 
     stride_init_state_token = initial_state.stride(0) if initial_state is not None else 1
     stride_final_state_token = final_state.stride(0) if final_state is not None else 1
@@ -364,8 +342,9 @@ def fused_recurrent_precond_kda_fwd(
     else:
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
+    out_buf = out if out.is_contiguous() else out.contiguous()
     NK = triton.cdiv(K, BK)
-    grid = (triton.cdiv(V, BV) * NK * N * HV, )
+    grid = (triton.cdiv(V, BV) * NK * N * HV,)
     fused_recurrent_precond_kda_fwd_kernel[grid](
         q=q,
         k=k,
@@ -376,7 +355,7 @@ def fused_recurrent_precond_kda_fwd(
         beta=beta,
         A_log=A_log,
         dt_bias=dt_bias,
-        o=out,
+        o=out_buf,
         h0=initial_state,
         ht=final_state,
         a0=initial_A_state,
@@ -409,7 +388,485 @@ def fused_recurrent_precond_kda_fwd(
         num_warps=4,
         num_stages=2,
     )
+    if out_buf is not out:
+        out.copy_(out_buf)
 
+
+@torch.library.custom_op("fla::fused_recurrent_precond_kda_fwd", mutates_args=())
+def _fused_recurrent_precond_kda_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    g_atk: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    scale: float,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    ssm_state_indices: torch.Tensor | None,
+    num_accepted_tokens: torch.Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    lower_bound: float | None,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    log_atk_scale: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with custom_op_ctx(q):
+        (
+            q,
+            k,
+            v,
+            g,
+            g_atk,
+            beta_atk,
+            beta,
+            A_log,
+            dt_bias,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            log_atk_scale,
+        ) = map(
+            make_contiguous,
+            (
+                q,
+                k,
+                v,
+                g,
+                g_atk,
+                beta_atk,
+                beta,
+                A_log,
+                dt_bias,
+                cu_seqlens,
+                ssm_state_indices,
+                num_accepted_tokens,
+                log_atk_scale,
+            ),
+        )
+        B, _, _, K = k.shape
+        HV, V = v.shape[2], v.shape[3]
+        N = B if cu_seqlens is None else len(cu_seqlens) - 1
+        out = torch.zeros_like(v, memory_format=torch.contiguous_format)
+        if output_final_state:
+            if transpose_state_layout:
+                final_state = q.new_empty(N, HV, V, K, dtype=torch.float32)
+            else:
+                final_state = q.new_empty(N, HV, K, V, dtype=torch.float32)
+            final_A_state = q.new_empty(N, HV, K, dtype=torch.float32)
+        else:
+            final_state = None
+            final_A_state = None
+        _launch_fused_recurrent_precond_kda_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            g_atk=g_atk,
+            beta_atk=beta_atk,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            out=out,
+            initial_state=initial_state,
+            final_state=final_state,
+            initial_A_state=initial_A_state,
+            final_A_state=final_A_state,
+            scale=scale,
+            inplace_final_state=False,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=ssm_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=use_gate_in_kernel,
+            lower_bound=lower_bound,
+            transpose_state_layout=transpose_state_layout,
+            x=x,
+            eps=eps,
+            log_atk_scale=log_atk_scale,
+        )
+        return (
+            out,
+            final_state if final_state is not None else empty_dummy(q, torch.float32),
+            final_A_state if final_A_state is not None else empty_dummy(q, torch.float32),
+        )
+
+
+@_fused_recurrent_precond_kda_fwd_op.register_fake
+def _fused_recurrent_precond_kda_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    g_atk: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    scale: float,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    ssm_state_indices: torch.Tensor | None,
+    num_accepted_tokens: torch.Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    lower_bound: float | None,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    log_atk_scale: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, _, _, K = k.shape
+    HV, V = v.shape[2], v.shape[3]
+    N = B if cu_seqlens is None else cu_seqlens.shape[0] - 1
+    out = torch.empty_like(v, memory_format=torch.contiguous_format)
+    if output_final_state:
+        state_dims = (V, K) if transpose_state_layout else (K, V)
+        final_state = q.new_empty(N, HV, *state_dims, dtype=torch.float32)
+        final_A_state = q.new_empty(N, HV, K, dtype=torch.float32)
+    else:
+        final_state = empty_dummy(q, torch.float32)
+        final_A_state = empty_dummy(q, torch.float32)
+    return out, final_state, final_A_state
+
+
+@torch.library.custom_op(
+    "fla::fused_recurrent_precond_kda_fwd_inplace",
+    mutates_args=("out", "final_state", "final_A_state"),
+)
+def _fused_recurrent_precond_kda_fwd_inplace_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    g_atk: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    out: torch.Tensor,
+    final_state: torch.Tensor | None,
+    final_A_state: torch.Tensor | None,
+    scale: float,
+    inplace_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    ssm_state_indices: torch.Tensor | None,
+    num_accepted_tokens: torch.Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    lower_bound: float | None,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    log_atk_scale: torch.Tensor | None,
+) -> None:
+    with custom_op_ctx(q):
+        (
+            q,
+            k,
+            v,
+            g,
+            g_atk,
+            beta_atk,
+            beta,
+            A_log,
+            dt_bias,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            log_atk_scale,
+        ) = map(
+            make_contiguous,
+            (
+                q,
+                k,
+                v,
+                g,
+                g_atk,
+                beta_atk,
+                beta,
+                A_log,
+                dt_bias,
+                cu_seqlens,
+                ssm_state_indices,
+                num_accepted_tokens,
+                log_atk_scale,
+            ),
+        )
+        h0 = final_state if inplace_final_state else initial_state
+        a0 = final_A_state if inplace_final_state else initial_A_state
+        _launch_fused_recurrent_precond_kda_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            g_atk=g_atk,
+            beta_atk=beta_atk,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            out=out,
+            initial_state=h0,
+            final_state=final_state,
+            initial_A_state=a0,
+            final_A_state=final_A_state,
+            scale=scale,
+            inplace_final_state=inplace_final_state,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=ssm_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=use_gate_in_kernel,
+            lower_bound=lower_bound,
+            transpose_state_layout=transpose_state_layout,
+            x=x,
+            eps=eps,
+            log_atk_scale=log_atk_scale,
+        )
+
+
+@_fused_recurrent_precond_kda_fwd_inplace_op.register_fake
+def _fused_recurrent_precond_kda_fwd_inplace_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    g_atk: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    initial_A_state: torch.Tensor | None,
+    out: torch.Tensor,
+    final_state: torch.Tensor | None,
+    final_A_state: torch.Tensor | None,
+    scale: float,
+    inplace_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    ssm_state_indices: torch.Tensor | None,
+    num_accepted_tokens: torch.Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+    use_gate_in_kernel: bool,
+    lower_bound: float | None,
+    transpose_state_layout: bool,
+    x: float,
+    eps: float,
+    log_atk_scale: torch.Tensor | None,
+) -> None:
+    return None
+
+
+def fused_recurrent_precond_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    g_atk: torch.Tensor,
+    beta_atk: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    initial_A_state: torch.Tensor | None = None,
+    scale: float | None = None,
+    output_final_state: bool = False,
+    inplace_final_state: bool = True,
+    cu_seqlens: torch.LongTensor | None = None,
+    ssm_state_indices: torch.Tensor | None = None,
+    num_accepted_tokens: torch.Tensor | None = None,
+    use_qk_l2norm_in_kernel: bool = False,
+    use_gate_in_kernel: bool = False,
+    lower_bound: float | None = None,
+    out: torch.Tensor | None = None,
+    transpose_state_layout: bool = False,
+    x: float = 1.5,
+    eps: float = 1e-6,
+    log_atk_scale: torch.Tensor = None,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    if scale is None:
+        scale = k.shape[-1] ** -0.5
+
+    if not torch.compiler.is_compiling():
+        (
+            q,
+            k,
+            v,
+            g,
+            g_atk,
+            beta_atk,
+            beta,
+            A_log,
+            dt_bias,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            log_atk_scale,
+        ) = map(
+            make_contiguous,
+            (
+                q,
+                k,
+                v,
+                g,
+                g_atk,
+                beta_atk,
+                beta,
+                A_log,
+                dt_bias,
+                cu_seqlens,
+                ssm_state_indices,
+                num_accepted_tokens,
+                log_atk_scale,
+            ),
+        )
+        B, _, _, K = k.shape
+        HV, V = v.shape[2], v.shape[3]
+        N = B if cu_seqlens is None else len(cu_seqlens) - 1
+        if out is None:
+            out = torch.zeros_like(v, memory_format=torch.contiguous_format)
+        else:
+            assert out.shape == v.shape
+        if inplace_final_state:
+            assert initial_state is not None
+            final_state = initial_state
+            final_A_state = initial_A_state
+        elif output_final_state:
+            if transpose_state_layout:
+                final_state = q.new_empty(N, HV, V, K, dtype=torch.float32)
+            else:
+                final_state = q.new_empty(N, HV, K, V, dtype=torch.float32)
+            final_A_state = q.new_empty(N, HV, K, dtype=torch.float32)
+        else:
+            final_state = None
+            final_A_state = None
+        _launch_fused_recurrent_precond_kda_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            g_atk=g_atk,
+            beta_atk=beta_atk,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            out=out,
+            initial_state=initial_state,
+            final_state=final_state,
+            initial_A_state=initial_A_state,
+            final_A_state=final_A_state,
+            scale=scale,
+            inplace_final_state=inplace_final_state,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=ssm_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=use_gate_in_kernel,
+            lower_bound=lower_bound,
+            transpose_state_layout=transpose_state_layout,
+            x=x,
+            eps=eps,
+            log_atk_scale=log_atk_scale,
+        )
+        return out, final_state, final_A_state
+
+    if out is None and not inplace_final_state:
+        out, final_state, final_A_state = _fused_recurrent_precond_kda_fwd_op(
+            q,
+            k,
+            v,
+            g,
+            g_atk,
+            beta_atk,
+            beta,
+            A_log,
+            dt_bias,
+            initial_state,
+            initial_A_state,
+            scale,
+            output_final_state,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            use_qk_l2norm_in_kernel,
+            use_gate_in_kernel,
+            lower_bound,
+            transpose_state_layout,
+            x,
+            eps,
+            log_atk_scale,
+        )
+        if not output_final_state:
+            return out, None, None
+        return out, final_state, final_A_state
+
+    B, _, _, K = k.shape
+    HV, V = v.shape[2], v.shape[3]
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    if out is None:
+        out = torch.zeros_like(v, memory_format=torch.contiguous_format)
+    else:
+        assert out.shape == v.shape
+    if inplace_final_state:
+        assert initial_state is not None
+        final_state = initial_state
+        final_A_state = initial_A_state
+        h0_arg = None
+        a0_arg = None
+    elif output_final_state:
+        if transpose_state_layout:
+            final_state = q.new_empty(N, HV, V, K, dtype=torch.float32)
+        else:
+            final_state = q.new_empty(N, HV, K, V, dtype=torch.float32)
+        final_A_state = q.new_empty(N, HV, K, dtype=torch.float32)
+        h0_arg = initial_state
+        a0_arg = initial_A_state
+    else:
+        final_state = None
+        final_A_state = None
+        h0_arg = initial_state
+        a0_arg = initial_A_state
+
+    _fused_recurrent_precond_kda_fwd_inplace_op(
+        q,
+        k,
+        v,
+        g,
+        g_atk,
+        beta_atk,
+        beta,
+        A_log,
+        dt_bias,
+        h0_arg,
+        a0_arg,
+        out,
+        final_state,
+        final_A_state,
+        scale,
+        inplace_final_state,
+        cu_seqlens,
+        ssm_state_indices,
+        num_accepted_tokens,
+        use_qk_l2norm_in_kernel,
+        use_gate_in_kernel,
+        lower_bound,
+        transpose_state_layout,
+        x,
+        eps,
+        log_atk_scale,
+    )
     return out, final_state, final_A_state
 
 
