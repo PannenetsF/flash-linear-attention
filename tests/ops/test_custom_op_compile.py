@@ -5696,11 +5696,41 @@ def test_gdn_kda_retain_graph_toggle_preserves_non_fla_donated_buffers(monkeypat
             torch.tensor([0, 64, 128], dtype=torch.long),
         )
 
+    def _make_gdn_packed_noncontig_inputs():
+        packed = torch.randn(1, 128, 3, 1, 16, dtype=torch.float16) * 0.1
+        q, k, v = [t.detach().requires_grad_() for t in packed.unbind(2)]
+        assert not q.is_contiguous() and not k.is_contiguous() and not v.is_contiguous()
+        return (
+            q,
+            k,
+            v,
+            -torch.rand(1, 128, 1, dtype=torch.float32, requires_grad=True),
+            torch.sigmoid(torch.randn(1, 128, 1, dtype=torch.float16)).detach().requires_grad_(True),
+            torch.tensor([0, 64, 128], dtype=torch.long),
+        )
+
+    def _make_kda_packed_noncontig_inputs():
+        packed = torch.randn(1, 128, 3, 1, 16, dtype=torch.float16) * 0.1
+        q, k, v = [t.detach().requires_grad_() for t in packed.unbind(2)]
+        assert not q.is_contiguous() and not k.is_contiguous() and not v.is_contiguous()
+        return (
+            q,
+            k,
+            v,
+            -torch.rand(1, 128, 1, 16, dtype=torch.float32, requires_grad=True),
+            torch.sigmoid(torch.randn(1, 128, 1, dtype=torch.float16)).detach().requires_grad_(True),
+            torch.tensor([0, 64, 128], dtype=torch.long),
+        )
+
     for fn, mk in (
         (lambda q, k, v, g, b, cu: gdn_mod.chunk_gated_delta_rule(q, k, v, g, b, cu_seqlens=cu)[0], _make_gdn_varlen_inputs),
         (lambda q, k, v, g, b: gdn_mod.chunk_gated_delta_rule(q, k, v, g, b)[0], lambda: _make_gdn_varlen_inputs()[:-1]),
+        (lambda q, k, v, g, b, cu: gdn_mod.chunk_gated_delta_rule(q, k, v, g, b, cu_seqlens=cu)[0], _make_gdn_packed_noncontig_inputs),
+        (lambda q, k, v, g, b: gdn_mod.chunk_gated_delta_rule(q, k, v, g, b)[0], lambda: _make_gdn_packed_noncontig_inputs()[:-1]),
         (lambda q, k, v, g, b, cu: kda_mod.chunk_kda(q, k, v, g, b, cu_seqlens=cu)[0], _make_kda_varlen_inputs),
         (lambda q, k, v, g, b: kda_mod.chunk_kda(q, k, v, g, b)[0], lambda: _make_kda_varlen_inputs()[:-1]),
+        (lambda q, k, v, g, b, cu: kda_mod.chunk_kda(q, k, v, g, b, cu_seqlens=cu)[0], _make_kda_packed_noncontig_inputs),
+        (lambda q, k, v, g, b: kda_mod.chunk_kda(q, k, v, g, b)[0], lambda: _make_kda_packed_noncontig_inputs()[:-1]),
     ):
         torch._dynamo.reset()
         compiled = torch.compile(fn, backend="inductor", dynamic=True)
@@ -5712,19 +5742,288 @@ def test_gdn_kda_retain_graph_toggle_preserves_non_fla_donated_buffers(monkeypat
         out.sum().backward()
         assert inp2[0].grad is not None
 
-    # Non-FLA pure-PyTorch graphs must still retain PyTorch's donated-buffer optimization.
+    # Non-FLA pure-PyTorch graphs (including `aten.clone` via `.contiguous()`) must still retain donated buffers.
     torch._dynamo.reset()
 
     def _pure_fn(x, w1, w2):
-        return torch.matmul(torch.matmul(x, w1).relu(), w2)
+        c = x.contiguous()
+        return torch.matmul(torch.matmul(c, w1).relu(), w2)
 
     compiled_pure = torch.compile(_pure_fn, backend="aot_eager")
     w1 = torch.randn(16, 16, requires_grad=True)
     w2 = torch.randn(16, 16, requires_grad=True)
-    compiled_pure(torch.randn(16, 16, requires_grad=True), w1, w2).sum().backward(retain_graph=False)
-    out_pure = compiled_pure(torch.randn(16, 16, requires_grad=True), w1, w2)
+    compiled_pure(torch.randn(16, 16).t().detach().requires_grad_(), w1, w2).sum().backward(retain_graph=False)
+    out_pure = compiled_pure(torch.randn(16, 16).t().detach().requires_grad_(), w1, w2)
     with pytest.raises(RuntimeError, match="donated buffer"):
         out_pure.sum().backward(retain_graph=True)
+
+
+def test_flce_default_compiled_backward_reuses_gradient_storage(monkeypatch):
+    """[Round 20 P1] Default `torch.compile(fused_linear_cross_entropy_loss)` backward must keep
+    AOTAutograd/Inductor buffer donation enabled on precomputed `dx`/`dw`/`db` (zero large extra
+    allocation), while retained backward (`retain_graph=True`) must not mutate saved gradients."""
+    from torch.profiler import ProfilerActivity, profile
+
+    import fla.modules.fused_linear_cross_entropy.ops as flce_ops
+
+    def _stub_flce_fwd_impl(x, target, weight, bias, *rest):
+        loss = (x.float().mean() + weight.float().mean())
+        if bias is not None:
+            loss = loss + bias.float().mean()
+        dx = torch.ones_like(x) * 0.25
+        dw = torch.ones_like(weight) * 0.5
+        db = torch.ones_like(bias) * 0.75 if bias is not None else flce_ops.empty_dummy(x)
+        return loss, dx, dw, db
+
+    for dtype in (torch.bfloat16, torch.float32):
+        for with_bias in (False, True):
+            torch._dynamo.reset()
+            saved_ptrs: dict[str, int] = {}
+
+            def _spy_impl(*args, _with_bias=with_bias, **kwargs):
+                loss, dx, dw, db = _stub_flce_fwd_impl(*args, **kwargs)
+                saved_ptrs["dx"] = dx.data_ptr()
+                saved_ptrs["dw"] = dw.data_ptr()
+                if _with_bias:
+                    saved_ptrs["db"] = db.data_ptr()
+                return loss, dx, dw, db
+
+            monkeypatch.setattr(flce_ops, "_fused_linear_cross_entropy_fwd_impl", _spy_impl)
+            t = torch.arange(16, dtype=torch.long)
+            compiled = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
+            # Warmup compile
+            x1 = torch.randn(16, 1024, dtype=dtype, requires_grad=True)
+            w1 = torch.randn(8192, 1024, dtype=dtype, requires_grad=True)
+            b1 = torch.randn(8192, dtype=dtype, requires_grad=True) if with_bias else None
+            compiled(x1, t, w1, b1).backward()
+
+            # Measure steady-state default backward storage reuse and allocations
+            x2 = torch.randn(16, 1024, dtype=dtype, requires_grad=True)
+            w2 = torch.randn(8192, 1024, dtype=dtype, requires_grad=True)
+            b2 = torch.randn(8192, dtype=dtype, requires_grad=True) if with_bias else None
+            saved_ptrs.clear()
+            loss2 = compiled(x2, t, w2, b2)
+            with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+                loss2.backward()
+
+            assert x2.grad.data_ptr() == saved_ptrs["dx"]
+            assert w2.grad.data_ptr() == saved_ptrs["dw"]
+            if with_bias:
+                assert b2.grad.data_ptr() == saved_ptrs["db"]
+            large_allocs = [
+                (e.key, e.cpu_memory_usage)
+                for e in prof.key_averages()
+                if e.cpu_memory_usage >= 1024 * 1024
+            ]
+            assert not large_allocs, f"Unexpected large backward allocations: {large_allocs}"
+
+    # Retained backward must scale functionally without mutating saved precomputed gradients.
+    torch._dynamo.reset()
+    monkeypatch.setattr(flce_ops, "_fused_linear_cross_entropy_fwd_impl", _stub_flce_fwd_impl)
+    x_r = torch.randn(8, 64, dtype=torch.float32, requires_grad=True)
+    w_r = torch.randn(128, 64, dtype=torch.float32, requires_grad=True)
+    b_r = torch.randn(128, dtype=torch.float32, requires_grad=True)
+    t_r = torch.arange(8, dtype=torch.long)
+    compiled_r = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
+    loss_r = compiled_r(x_r, t_r, w_r, b_r)
+    (loss_r * 2.0).backward(retain_graph=True)
+    g1 = (x_r.grad.clone(), w_r.grad.clone(), b_r.grad.clone())
+    x_r.grad = w_r.grad = b_r.grad = None
+    (loss_r * 3.0).backward()
+    g2 = (x_r.grad.clone(), w_r.grad.clone(), b_r.grad.clone())
+    for a, b_ in zip(g1, g2):
+        assert torch.allclose(a * 1.5, b_, rtol=1e-5, atol=1e-5)
+
+
+def test_compile_compat_shim_cold_start_order_independent():
+    """[Round 20 P2-2] `_install_varlen_token_compile_compat()` must be active deterministically
+    from the very first compile in a cold subprocess, regardless of whether optional outputs or
+    varlen tokens are empty."""
+    import os
+    import subprocess
+    import sys
+
+    env = os.environ.copy()
+    env.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "0")
+
+    cold_gdn_script = (
+        "import torch\n"
+        "from fla.ops.gated_delta_rule import chunk as gdn\n"
+        "gdn.chunk_gated_delta_rule_fwd = lambda q, k, v, g, beta, scale, initial_state, output_final_state, **kw: (\n"
+        "    g.float().clone(), (q.float() * v.float()).to(v.dtype),\n"
+        "    torch.zeros((q.shape[0], q.shape[1], q.shape[2], 64), dtype=q.dtype),\n"
+        "    torch.zeros((q.shape[0], q.shape[2], q.shape[3], v.shape[3]), dtype=torch.float32),\n"
+        "    None, g, None, None, None,\n"
+        ")\n"
+        "gdn.chunk_gated_delta_rule_bwd = lambda q, k, v, g, beta, A, scale, initial_state, do, dht, **kw: (\n"
+        "    do.to(q.dtype).clone(), do.to(k.dtype).clone(), do.to(v.dtype).clone(),\n"
+        "    torch.ones_like(beta), torch.ones_like(g), torch.zeros_like(initial_state), None, None,\n"
+        ")\n"
+        "def fn(q, k, v, g, beta, h0):\n"
+        "    o, ht = gdn.chunk_gated_delta_rule(q, k, v, g, beta, initial_state=h0, output_final_state=True)\n"
+        "    return o.sum() + ht.sum()\n"
+        "compiled = torch.compile(fn, backend='inductor', fullgraph=True)\n"
+        "def mk():\n"
+        "    packed = torch.randn(1, 64, 3, 1, 16, dtype=torch.float16) * 0.1\n"
+        "    q, k, v = [t.detach().requires_grad_() for t in packed.unbind(2)]\n"
+        "    g = (-torch.rand(1, 64, 1, dtype=torch.float32) * 0.5).requires_grad_()\n"
+        "    beta = (torch.rand(1, 64, 1, dtype=torch.float16) * 0.5).requires_grad_()\n"
+        "    h0 = torch.randn(1, 1, 16, 16, dtype=torch.float32, requires_grad=True)\n"
+        "    return q, k, v, g, beta, h0\n"
+        "compiled(*mk()).backward(retain_graph=False)\n"
+        "out = compiled(*mk())\n"
+        "out.backward(retain_graph=True)\n"
+        "out.backward()\n"
+        "print('COLD_GDN_OK')\n"
+    )
+    res_gdn = subprocess.run([sys.executable, "-c", cold_gdn_script], capture_output=True, text=True, env=env)
+    assert res_gdn.returncode == 0 and "COLD_GDN_OK" in res_gdn.stdout, res_gdn.stdout + res_gdn.stderr
+
+    cold_flce_script = (
+        "import torch\n"
+        "from fla.modules.fused_linear_cross_entropy import ops as flce_ops\n"
+        "for with_bias in (True, False):\n"
+        "    torch._dynamo.reset()\n"
+        "    saved = {}\n"
+        "    def spy(x, target, weight, bias, *rest, _wb=with_bias):\n"
+        "        loss = x.float().mean() + weight.float().mean()\n"
+        "        dx = torch.ones_like(x)\n"
+        "        dw = torch.ones_like(weight)\n"
+        "        db = torch.ones_like(bias) if bias is not None else flce_ops.empty_dummy(x)\n"
+        "        saved['dx'], saved['dw'] = dx.data_ptr(), dw.data_ptr()\n"
+        "        if _wb:\n"
+        "            saved['db'] = db.data_ptr()\n"
+        "        return loss, dx, dw, db\n"
+        "    flce_ops._fused_linear_cross_entropy_fwd_impl = spy\n"
+        "    c = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend='inductor')\n"
+        "    t = torch.arange(8, dtype=torch.long)\n"
+        "    x = torch.randn(8, 64, dtype=torch.bfloat16, requires_grad=True)\n"
+        "    w = torch.randn(128, 64, dtype=torch.bfloat16, requires_grad=True)\n"
+        "    b = torch.randn(128, dtype=torch.bfloat16, requires_grad=True) if with_bias else None\n"
+        "    c(x, t, w, b).backward()\n"
+        "    assert x.grad.data_ptr() == saved['dx'] and w.grad.data_ptr() == saved['dw']\n"
+        "    if with_bias:\n"
+        "        assert b.grad.data_ptr() == saved['db']\n"
+        "print('COLD_FLCE_OK')\n"
+    )
+    res_flce = subprocess.run([sys.executable, "-c", cold_flce_script], capture_output=True, text=True, env=env)
+    assert res_flce.returncode == 0 and "COLD_FLCE_OK" in res_flce.stdout, res_flce.stdout + res_flce.stderr
+
+
+def test_stateful_normalize_varlen_z_init_zero_host_sync(monkeypatch):
+    """[Round 20 P2 Risk] `normalize_with_z_state` varlen + `z_init` forward and backward must pass
+    explicit `output_size` to `repeat_interleave` so neither path performs implicit `aten::item` /
+    `aten::_local_scalar_dense` host synchronization."""
+    from torch.profiler import ProfilerActivity, profile
+
+    import fla.ops.linear_attn.utils as la_utils
+
+    def _ref_global_cumsum(x, reverse=False, cu_seqlens=None, output_dtype=None):
+        dt = output_dtype if output_dtype is not None else x.dtype
+        out = torch.zeros_like(x, dtype=dt)
+        if cu_seqlens is None:
+            return x.to(dt).flip(1).cumsum(1).flip(1) if reverse else x.to(dt).cumsum(1)
+        for i in range(cu_seqlens.shape[0] - 1):
+            bos, eos = int(cu_seqlens[i].item()), int(cu_seqlens[i + 1].item())
+            if eos > bos:
+                seg = x[:, bos:eos].to(dt)
+                out[:, bos:eos] = seg.flip(1).cumsum(1).flip(1) if reverse else seg.cumsum(1)
+        return out
+
+    # Use a pure-tensor reference cumsum without `.item()` so profiler counts only `normalize_with_z_state` syncs.
+    def _nosync_global_cumsum(x, reverse=False, cu_seqlens=None, output_dtype=None):
+        dt = output_dtype if output_dtype is not None else x.dtype
+        return x.to(dt).flip(1).cumsum(1).flip(1) if reverse else x.to(dt).cumsum(1)
+
+    for cu_list in ([0, 2, 2, 4], [0, 0, 0]):
+        cu = torch.tensor(cu_list, dtype=torch.long)
+        T = cu_list[-1]
+        N = len(cu_list) - 1
+        o = torch.randn(1, T, 2, 8, dtype=torch.float32, requires_grad=True)
+        q = torch.randn(1, T, 2, 8, dtype=torch.float32, requires_grad=True)
+        k = torch.randn(1, T, 2, 8, dtype=torch.float32, requires_grad=True)
+        z = torch.randn(N, 1, 2, 8, dtype=torch.float32, requires_grad=True)
+
+        # 1) Numerical parity with eager `StatefulNormalizeFunction` using real per-segment cumsum.
+        monkeypatch.setattr(la_utils, "chunk_global_cumsum", _ref_global_cumsum)
+        torch._dynamo.reset()
+        compiled_ref = torch.compile(la_utils.normalize_with_z_state, backend="inductor", fullgraph=True)
+        out_c, z_c = compiled_ref(o, q, k, 0.5, z, False, cu)
+        (out_c.sum() + z_c.sum()).backward()
+        grads_c = tuple(t.grad.clone() for t in (o, q, k, z))
+        for t in (o, q, k, z):
+            t.grad = None
+        out_e, z_e = la_utils.StatefulNormalizeFunction.apply(o, q, k, 0.5, z, False, cu)
+        (out_e.sum() + z_e.sum()).backward()
+        assert torch.allclose(out_c, out_e, rtol=1e-5, atol=1e-5)
+        assert torch.allclose(z_c, z_e, rtol=1e-5, atol=1e-5)
+        for gc_, ge_ in zip(grads_c, (o.grad, q.grad, k.grad, z.grad)):
+            assert torch.allclose(gc_, ge_, rtol=1e-5, atol=1e-5)
+
+        # 2) Zero `aten::item` / `aten::_local_scalar_dense` in steady-state forward + backward.
+        monkeypatch.setattr(la_utils, "chunk_global_cumsum", _nosync_global_cumsum)
+        torch._dynamo.reset()
+        compiled_ns = torch.compile(la_utils.normalize_with_z_state, backend="inductor", fullgraph=True)
+        out_w, z_w = compiled_ns(o, q, k, 0.5, z, False, cu)
+        (out_w.sum() + z_w.sum()).backward()
+        for t in (o, q, k, z):
+            t.grad = None
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            out_p, z_p = compiled_ns(o, q, k, 0.5, z, False, cu)
+            (out_p.sum() + z_p.sum()).backward()
+        sync_ops = {
+            e.key: e.count
+            for e in prof.key_averages()
+            if e.key in ("aten::item", "aten::_local_scalar_dense")
+        }
+        assert not sync_ops, f"Unexpected host syncs for cu={cu_list}: {sync_ops}"
+
+
+def test_gdp_derived_cu_seqlens_deduplicates_cpu_snapshots():
+    """[Round 20 P3] `_prepare_dp_chunk_indices` must derive chunk counts from `prepare_lens(src)`
+    on the verified `cu_seqlens` instead of caching duplicate internal CPU `bytes` snapshots for
+    `cu_seqlens * num_householder`."""
+    from fla.ops.gated_delta_product.chunk import _prepare_dp_chunk_indices
+    from fla.ops.utils.index import prepare_chunk_indices
+    from fla.utils import custom_op as cop
+
+    cu_small = torch.tensor([0, 30, 30, 95, 200], dtype=torch.int32)
+    assert torch.equal(
+        _prepare_dp_chunk_indices(cu_small, num_householder=3, chunk_size=64),
+        prepare_chunk_indices(cu_small * 3, chunk_size=64),
+    )
+
+    cop._CPU_VARLEN_CACHE.clear()
+    cop._CPU_VARLEN_LIVE.clear()
+    cu_big = torch.arange(65536, dtype=torch.int32)
+    with cop.custom_op_ctx(cu_big, cu_seqlens=cu_big, save_for_bwd=False):
+        _prepare_dp_chunk_indices(cu_big, num_householder=2, chunk_size=64)
+        prepare_chunk_indices(cu_big, chunk_size=64)
+
+    byte_objs: dict[int, int] = {}
+    seen: set[int] = set()
+
+    def _walk(obj):
+        oid = id(obj)
+        if oid in seen:
+            return
+        seen.add(oid)
+        if isinstance(obj, bytes):
+            byte_objs[oid] = len(obj)
+        elif isinstance(obj, dict):
+            for k, v in list(obj.items()):
+                _walk(k)
+                _walk(v)
+        elif isinstance(obj, (list, tuple, set)):
+            for x in obj:
+                _walk(x)
+        elif hasattr(obj, "__dict__"):
+            _walk(obj.__dict__)
+
+    _walk(cop._CPU_VARLEN_CACHE)
+    _walk(cop._CPU_VARLEN_LIVE)
+    big_snaps = {k: v for k, v in byte_objs.items() if v >= 65536}
+    assert len(big_snaps) == 1 and list(big_snaps.values()) == [65536 * 4], f"Unexpected GDP snapshots: {big_snaps}"
 
 
 def test_segmented_arange_rejects_cuda_graph_capture(monkeypatch):

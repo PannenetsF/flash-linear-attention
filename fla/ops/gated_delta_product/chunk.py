@@ -13,7 +13,7 @@ from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.cp import FLACPContext
 from fla.ops.gated_delta_product.chunk_bwd import chunk_gated_delta_product_bwd
 from fla.ops.gated_delta_product.chunk_fwd import chunk_gated_delta_product_fwd
-from fla.ops.utils.index import prepare_chunk_indices
+from fla.ops.utils.index import _prepare_chunk_indices_from_lens, prepare_chunk_indices, prepare_lens
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, tensor_cache
 from fla.utils.custom_op import (
     call_contiguous_op,
@@ -36,11 +36,11 @@ def _prepare_dp_chunk_indices(
     chunk_size: int = 64,
     cu_seqlens_cpu: torch.LongTensor | None = None,
 ) -> torch.LongTensor:
-    cu_seqlens_cpu_dp = cu_seqlens_cpu * num_householder if cu_seqlens_cpu is not None else None
-    return prepare_chunk_indices(
-        cu_seqlens=cu_seqlens * num_householder,
-        chunk_size=chunk_size,
-        cu_seqlens_cpu=cu_seqlens_cpu_dp,
+    src = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens
+    return _prepare_chunk_indices_from_lens(
+        prepare_lens(src) * num_householder,
+        chunk_size,
+        cu_seqlens,
     )
 
 

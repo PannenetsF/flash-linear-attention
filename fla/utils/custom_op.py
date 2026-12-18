@@ -1498,11 +1498,13 @@ _VARLEN_TOKEN_DONATED_COMPAT_INSTALLED = False
 
 
 def _install_varlen_token_compile_compat() -> None:
-    """Lazily install compile-time-only PyTorch compatibility shims for `fla::varlen_meta_token`.
+    """Install compile-time-only PyTorch compatibility shims for FLA custom ops.
 
-    Called only from `_varlen_meta_token_fake` during `torch.compile` tracing
-    (never at `import fla` time, avoiding private AOTAutograd import cycles on
-    newer PyTorch versions and imposing zero runtime overhead on unrelated models):
+    Installed deterministically at `fla.utils.custom_op` module import time when
+    AOTAutograd is already loaded in `sys.modules` (standard on PyTorch 2.7+
+    once `torch` is imported, avoiding private AOTAutograd import cycles), with
+    a lightweight lazy retry from `_varlen_meta_token_fake` / `empty_dummy` if
+    a future PyTorch version defers loading AOTAutograd until `torch.compile`:
 
     1. Ensures `torch._functorch.partitioners.cleanup_recompute_tags` marks
        forward `fla::varlen_meta_token` nodes (1-byte host on CPU, 0-element
@@ -1510,13 +1512,16 @@ def _install_varlen_token_compile_compat() -> None:
        activation checkpointing reuses the exact saved forward token across
        rematerialization and backward.
     2. Wraps `collect_bw_donated_buffer_idxs` (on `jit_compile_runtime_wrappers`
-       for PyTorch 2.7 and `graph_compile` for PyTorch 2.15+) to exclude saved
-       outputs produced by `torch.ops.fla.*` custom ops (including
-       `fla::varlen_meta_token` and internal saved activations like GDN/KDA
-       `g_cumsum`/`A`/`Aqk`/`Akk`) from AOTAutograd's `bw_donated_idxs`,
-       preserving PyTorch's donated-buffer optimization for all non-FLA ops
-       while maintaining `main`-parity `backward(retain_graph=False -> True)`
-       compatibility across FLA ops.
+       for PyTorch 2.7 and `graph_compile` for PyTorch 2.15+) to exclude ONLY
+       saved backward placeholders whose sole consumers in `bw_module` are
+       opaque `torch.ops.fla.*` custom ops (including `fla::varlen_meta_token`,
+       GDN/KDA `g_cumsum`/`A`/`Aqk`/`Akk`, and `call_contiguous_op`'s
+       `aten.clone` inputs consumed exclusively by `fla::*_bwd`). Opaque custom
+       ops cannot donate/reuse input buffers in Inductor anyway (0 bytes
+       saved), whereas saved tensors consumed by Inductor-lowered ATen ops
+       (such as FLCE's precomputed `dx`/`dw`/`db` scaled by `_scale_ce_grad`,
+       and all non-FLA PyTorch ops) remain in `bw_donated_idxs` so Inductor
+       preserves full in-place buffer reuse.
     """
     global _VARLEN_TOKEN_DONATED_COMPAT_INSTALLED
     _install_checkpoint_compat()
@@ -1563,6 +1568,38 @@ def _install_varlen_token_compile_compat() -> None:
                     break
                 return False
 
+            def _is_opaque_fla_bwd_only_input(bw_ph: Any, fw_node: Any) -> bool:
+                with_effects_op = getattr(torch.ops.higher_order, 'with_effects', None)
+                users = list(bw_ph.users)
+                if not users:
+                    return _is_fla_saved_node(fw_node)
+                stack = list(users)
+                seen: set[Any] = set()
+                while stack:
+                    user = stack.pop()
+                    if user in seen:
+                        continue
+                    seen.add(user)
+                    target = getattr(user, 'target', None)
+                    if getattr(target, 'namespace', None) == 'fla':
+                        continue
+                    if (
+                        with_effects_op is not None
+                        and target is with_effects_op
+                        and len(getattr(user, 'args', ())) >= 2
+                        and getattr(user.args[1], 'namespace', None) == 'fla'
+                    ):
+                        continue
+                    if target in _passthrough_targets:
+                        sub_users = list(user.users)
+                        if sub_users:
+                            stack.extend(sub_users)
+                            continue
+                        if _is_fla_saved_node(fw_node):
+                            continue
+                    return False
+                return True
+
             @functools.wraps(orig)
             def _fla_collect_bw_donated_buffer_idxs(
                 fw_module: Any,
@@ -1574,13 +1611,18 @@ def _install_varlen_token_compile_compat() -> None:
                     return idxs
                 out_nodes = next(reversed(fw_module.graph.find_nodes(op='output'))).args[0]
                 saved_nodes = out_nodes[fw_metadata.tensors_saved_for_backwards_slice]
+                bw_placeholders = bw_module.graph.find_nodes(op='placeholder')
                 num_symints = fw_metadata.num_symints_saved_for_bw or 0
                 return [
                     idx
                     for idx in idxs
                     if not (
-                        0 <= (idx - num_symints) < len(saved_nodes)
-                        and _is_fla_saved_node(saved_nodes[idx - num_symints])
+                        0 <= idx < len(bw_placeholders)
+                        and 0 <= (idx - num_symints) < len(saved_nodes)
+                        and _is_opaque_fla_bwd_only_input(
+                            bw_placeholders[idx],
+                            saved_nodes[idx - num_symints],
+                        )
                     )
                 ]
 
@@ -1678,11 +1720,16 @@ def varlen_meta_token(
 
     Compatibility shims:
     - `_install_varlen_token_compile_compat()` (`collect_bw_donated_buffer_idxs`
-      excluding saved `torch.ops.fla.*` outputs — including `fla::varlen_meta_token`
-      and internal op intermediates such as `g_cumsum`/`A`/`Aqk`/`Akk` — while
-      preserving PyTorch donated buffers for all non-FLA ops, plus
-      `cleanup_recompute_tags` for `fla::varlen_meta_token`) installs lazily on
-      `_varlen_meta_token_fake` or `empty_dummy` fake tracing.
+      excluding ONLY saved backward placeholders whose sole consumers in
+      `bw_module` are opaque `torch.ops.fla.*` custom ops — such as
+      `fla::varlen_meta_token`, GDN/KDA `g_cumsum`/`A`/`Aqk`/`Akk`, and
+      `call_contiguous_op`'s `aten.clone` inputs consumed exclusively by
+      `fla::*_bwd` — while preserving Inductor donated-buffer reuse for FLCE's
+      precomputed `dx`/`dw`/`db` and all non-FLA ops, plus
+      `cleanup_recompute_tags` for `fla::varlen_meta_token`) installs
+      deterministically at `fla.utils.custom_op` module import time (with a
+      lazy retry from `_varlen_meta_token_fake` / `empty_dummy` if AOTAutograd
+      was not yet loaded).
     - `_install_effectful_op_compat()` (`_sink_tokens` impurity,
       `cleanup_recompute_tags` for `with_effects`, and PyTorch-version-adaptive
       `FunctionalTensorMode.__torch_dispatch__` for `inference_mode` views)
@@ -2229,6 +2276,9 @@ def unpad_varlen_h(h: torch.Tensor | None, chunk_indices: torch.Tensor | None) -
     if h.shape[1] == nt:
         return h
     return h[:, :nt].contiguous()
+
+
+_install_varlen_token_compile_compat()
 
 
 __all__ = [
