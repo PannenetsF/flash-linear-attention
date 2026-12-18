@@ -573,10 +573,23 @@ def fused_linear_cross_entropy_loss(
         `torch.compile(F.cross_entropy(F.linear(...)))`): switching from
         `retain_graph=False` to `retain_graph=True` on the same compiled graph (or
         sharing a `TORCHINDUCTOR_CACHE_DIR` across processes mixing those modes)
-        is rejected by PyTorch unless `torch._functorch.config.donated_buffer = False`
-        is set with a dedicated `TORCHINDUCTOR_CACHE_DIR` (or
-        `TORCHINDUCTOR_FX_GRAPH_CACHE=0`), which preserves exact non-mutating
-        gradients across repeated `retain_graph=True` backward passes.
+        is rejected by PyTorch.
+
+        Workloads that require `retain_graph=True` (or switching
+        `retain_graph=False <-> True`) under `torch.compile` must set
+        `torch._functorch.config.donated_buffer = False` **before the first
+        compilation or execution** of the workload and keep it fixed for the
+        lifetime of the compiled graphs, using a fresh process with an isolated
+        `TORCHINDUCTOR_CACHE_DIR` (or `TORCHINDUCTOR_FX_GRAPH_CACHE=0` set before
+        compilation). Do **not** toggle `donated_buffer` on existing compiled
+        functions: merely re-calling `torch.compile()` or disabling disk caches
+        does not invalidate already-compiled in-process graphs, and flipping
+        `donated_buffer` from `True` to `False` after compiling a donated backward
+        can bypass PyTorch's runtime guard while still executing in-place
+        donated-buffer code, causing silent gradient corruption on
+        `retain_graph=True`. Note also that `donated_buffer = False` is a
+        process-wide PyTorch setting that disables donated-buffer reuse (adding
+        gradient storage allocation for `dx`/`dw`/`db` and affecting non-FLA ops).
     """
     if not torch.compiler.is_compiling():
         return FusedLinearCrossEntropyFunction.apply(
@@ -680,9 +693,12 @@ class FusedLinearCrossEntropyLoss(nn.Module):
                 Multi-rank groups are not supported by the Ascend backend.
         Note:
             Under `torch.compile`, gradient buffer donation and persistent cache
-            behavior follow PyTorch's native `donated_buffer` contract; see
-            :func:`fused_linear_cross_entropy_loss` for details on combining
-            `torch.compile` with `retain_graph=True`.
+            behavior follow PyTorch's native `donated_buffer` contract. If using
+            `retain_graph=True` under `torch.compile`, set
+            `torch._functorch.config.donated_buffer = False` before first
+            compilation in a fresh process with an isolated
+            `TORCHINDUCTOR_CACHE_DIR` (do not toggle it on already-compiled
+            graphs); see :func:`fused_linear_cross_entropy_loss` for details.
         """
         super().__init__()
 

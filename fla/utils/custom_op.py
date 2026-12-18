@@ -1526,9 +1526,11 @@ def _install_varlen_token_compile_compat() -> None:
        remain in `bw_donated_idxs` under PyTorch's standard `donated_buffer`
        and `AOTAutogradCache` contract so default training preserves full
        in-place buffer reuse (workloads that mix `retain_graph=False` and
-       `retain_graph=True` on compiled FLCE opt out via
-       `torch._functorch.config.donated_buffer = False` with a dedicated
-       `TORCHINDUCTOR_CACHE_DIR`, matching native PyTorch ops).
+       `retain_graph=True` on compiled FLCE opt out by setting
+       `torch._functorch.config.donated_buffer = False` before first
+       compilation in a fresh process with a dedicated
+       `TORCHINDUCTOR_CACHE_DIR` — never toggling it on existing compiled
+       graphs — matching native PyTorch ops).
     """
     global _VARLEN_TOKEN_DONATED_COMPAT_INSTALLED
     _install_checkpoint_compat()

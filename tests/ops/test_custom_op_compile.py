@@ -5759,9 +5759,14 @@ def test_gdn_kda_retain_graph_toggle_preserves_non_fla_donated_buffers(monkeypat
 
 
 def test_flce_default_compiled_backward_reuses_gradient_storage(monkeypatch):
-    """[Round 20 P1] Default `torch.compile(fused_linear_cross_entropy_loss)` backward must keep
-    AOTAutograd/Inductor buffer donation enabled on precomputed `dx`/`dw`/`db` (zero large extra
-    allocation), while retained backward (`retain_graph=True`) must not mutate saved gradients."""
+    """[Round 20 P1 / Round 22 P2-1] Default `torch.compile(fused_linear_cross_entropy_loss)`
+    backward must keep AOTAutograd/Inductor buffer donation enabled on precomputed `dx`/`dw`/`db`
+    (zero large extra allocation), while retained backward (`retain_graph=True`) must not mutate
+    saved gradients. Explicitly disables persistent FX/AOTAutograd caches in-process so each
+    in-process compilation phase is deterministic regardless of environment cache settings."""
+    import contextlib
+
+    import torch._functorch.config as _ft_cfg
     from torch.profiler import ProfilerActivity, profile
 
     import fla.modules.fused_linear_cross_entropy.ops as flce_ops
@@ -5775,125 +5780,127 @@ def test_flce_default_compiled_backward_reuses_gradient_storage(monkeypatch):
         db = torch.ones_like(bias) * 0.75 if bias is not None else flce_ops.empty_dummy(x)
         return loss, dx, dw, db
 
-    for dtype in (torch.bfloat16, torch.float32):
-        for with_bias in (False, True):
-            torch._dynamo.reset()
-            saved_ptrs: dict[str, int] = {}
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(torch._inductor.config.patch(force_disable_caches=True))
+        compiler_cfg = getattr(torch.compiler, "config", None)
+        if compiler_cfg is not None and hasattr(compiler_cfg, "force_disable_caches"):
+            stack.enter_context(compiler_cfg.patch(force_disable_caches=True))
 
-            def _spy_impl(*args, _with_bias=with_bias, **kwargs):
-                loss, dx, dw, db = _stub_flce_fwd_impl(*args, **kwargs)
-                saved_ptrs["dx"] = dx.data_ptr()
-                saved_ptrs["dw"] = dw.data_ptr()
-                if _with_bias:
-                    saved_ptrs["db"] = db.data_ptr()
-                return loss, dx, dw, db
+        for dtype in (torch.bfloat16, torch.float32):
+            for with_bias in (False, True):
+                torch._dynamo.reset()
+                saved_ptrs: dict[str, int] = {}
 
-            monkeypatch.setattr(flce_ops, "_fused_linear_cross_entropy_fwd_impl", _spy_impl)
-            t = torch.arange(16, dtype=torch.long)
-            compiled = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
-            # Warmup compile
-            x1 = torch.randn(16, 1024, dtype=dtype, requires_grad=True)
-            w1 = torch.randn(8192, 1024, dtype=dtype, requires_grad=True)
-            b1 = torch.randn(8192, dtype=dtype, requires_grad=True) if with_bias else None
-            compiled(x1, t, w1, b1).backward()
+                def _spy_impl(*args, _with_bias=with_bias, **kwargs):
+                    loss, dx, dw, db = _stub_flce_fwd_impl(*args, **kwargs)
+                    saved_ptrs["dx"] = dx.data_ptr()
+                    saved_ptrs["dw"] = dw.data_ptr()
+                    if _with_bias:
+                        saved_ptrs["db"] = db.data_ptr()
+                    return loss, dx, dw, db
 
-            # Measure steady-state default backward storage reuse and allocations
-            x2 = torch.randn(16, 1024, dtype=dtype, requires_grad=True)
-            w2 = torch.randn(8192, 1024, dtype=dtype, requires_grad=True)
-            b2 = torch.randn(8192, dtype=dtype, requires_grad=True) if with_bias else None
-            saved_ptrs.clear()
-            loss2 = compiled(x2, t, w2, b2)
-            with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
-                loss2.backward()
+                monkeypatch.setattr(flce_ops, "_fused_linear_cross_entropy_fwd_impl", _spy_impl)
+                t = torch.arange(16, dtype=torch.long)
+                compiled = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
+                # Warmup compile
+                x1 = torch.randn(16, 1024, dtype=dtype, requires_grad=True)
+                w1 = torch.randn(8192, 1024, dtype=dtype, requires_grad=True)
+                b1 = torch.randn(8192, dtype=dtype, requires_grad=True) if with_bias else None
+                compiled(x1, t, w1, b1).backward()
 
-            assert x2.grad.data_ptr() == saved_ptrs["dx"]
-            assert w2.grad.data_ptr() == saved_ptrs["dw"]
-            if with_bias:
-                assert b2.grad.data_ptr() == saved_ptrs["db"]
-            large_allocs = [
-                (e.key, e.cpu_memory_usage)
-                for e in prof.key_averages()
-                if e.cpu_memory_usage >= 1024 * 1024
-            ]
-            assert not large_allocs, f"Unexpected large backward allocations: {large_allocs}"
+                # Measure steady-state default backward storage reuse and allocations
+                x2 = torch.randn(16, 1024, dtype=dtype, requires_grad=True)
+                w2 = torch.randn(8192, 1024, dtype=dtype, requires_grad=True)
+                b2 = torch.randn(8192, dtype=dtype, requires_grad=True) if with_bias else None
+                saved_ptrs.clear()
+                loss2 = compiled(x2, t, w2, b2)
+                with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+                    loss2.backward()
 
-    # Under PyTorch's default `donated_buffer=True`, switching `retain_graph=False -> True` on the
-    # same compiled FLCE function follows PyTorch's native donated-buffer contract (`RuntimeError`).
-    torch._dynamo.reset()
-    monkeypatch.setattr(flce_ops, "_fused_linear_cross_entropy_fwd_impl", _stub_flce_fwd_impl)
-    t_sw = torch.arange(8, dtype=torch.long)
-    compiled_sw = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
-    compiled_sw(
-        torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
-        t_sw,
-        torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
-        torch.randn(128, dtype=torch.float32, requires_grad=True),
-    ).backward(retain_graph=False)
-    with pytest.raises(RuntimeError, match="donated buffers"):
+                assert x2.grad.data_ptr() == saved_ptrs["dx"]
+                assert w2.grad.data_ptr() == saved_ptrs["dw"]
+                if with_bias:
+                    assert b2.grad.data_ptr() == saved_ptrs["db"]
+                large_allocs = [
+                    (e.key, e.cpu_memory_usage)
+                    for e in prof.key_averages()
+                    if e.cpu_memory_usage >= 1024 * 1024
+                ]
+                assert not large_allocs, f"Unexpected large backward allocations: {large_allocs}"
+
+        # Under PyTorch's default `donated_buffer=True`, switching `retain_graph=False -> True` on the
+        # same compiled FLCE function follows PyTorch's native donated-buffer contract (`RuntimeError`).
+        torch._dynamo.reset()
+        monkeypatch.setattr(flce_ops, "_fused_linear_cross_entropy_fwd_impl", _stub_flce_fwd_impl)
+        t_sw = torch.arange(8, dtype=torch.long)
+        compiled_sw = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
         compiled_sw(
             torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
             t_sw,
             torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
             torch.randn(128, dtype=torch.float32, requires_grad=True),
-        ).backward(retain_graph=True)
+        ).backward(retain_graph=False)
+        with pytest.raises(RuntimeError, match="donated buffers"):
+            compiled_sw(
+                torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
+                t_sw,
+                torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
+                torch.randn(128, dtype=torch.float32, requires_grad=True),
+            ).backward(retain_graph=True)
 
-    # First-call retained backward must scale functionally without mutating saved precomputed gradients.
-    torch._dynamo.reset()
-    monkeypatch.setattr(flce_ops, "_fused_linear_cross_entropy_fwd_impl", _stub_flce_fwd_impl)
-    x_r = torch.randn(8, 64, dtype=torch.float32, requires_grad=True)
-    w_r = torch.randn(128, 64, dtype=torch.float32, requires_grad=True)
-    b_r = torch.randn(128, dtype=torch.float32, requires_grad=True)
-    t_r = torch.arange(8, dtype=torch.long)
-    compiled_r = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
-    loss_r = compiled_r(x_r, t_r, w_r, b_r)
-    (loss_r * 2.0).backward(retain_graph=True)
-    g1 = (x_r.grad.clone(), w_r.grad.clone(), b_r.grad.clone())
-    x_r.grad = w_r.grad = b_r.grad = None
-    (loss_r * 3.0).backward()
-    g2 = (x_r.grad.clone(), w_r.grad.clone(), b_r.grad.clone())
-    for a, b_ in zip(g1, g2):
-        assert torch.allclose(a * 1.5, b_, rtol=1e-5, atol=1e-5)
-
-    # With `torch._functorch.config.donated_buffer = False`, the same compiled FLCE function supports
-    # full `retain_graph=False -> True (2x -> 3x) -> False` switching with exact non-mutating gradients.
-    import torch._functorch.config as _ft_cfg
-
-    prev_donated = _ft_cfg.donated_buffer
-    try:
-        _ft_cfg.donated_buffer = False
+        # First-call retained backward must scale functionally without mutating saved precomputed gradients.
         torch._dynamo.reset()
-        compiled_opt = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
-        compiled_opt(
-            torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
-            t_r,
-            torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
-            torch.randn(128, dtype=torch.float32, requires_grad=True),
-        ).backward(retain_graph=False)
-        x_o = torch.randn(8, 64, dtype=torch.float32, requires_grad=True)
-        w_o = torch.randn(128, 64, dtype=torch.float32, requires_grad=True)
-        b_o = torch.randn(128, dtype=torch.float32, requires_grad=True)
-        loss_o = compiled_opt(x_o, t_r, w_o, b_o)
-        (loss_o * 2.0).backward(retain_graph=True)
-        go1 = (x_o.grad.clone(), w_o.grad.clone(), b_o.grad.clone())
-        x_o.grad = w_o.grad = b_o.grad = None
-        (loss_o * 3.0).backward()
-        go2 = (x_o.grad.clone(), w_o.grad.clone(), b_o.grad.clone())
-        for a, b_ in zip(go1, go2):
+        monkeypatch.setattr(flce_ops, "_fused_linear_cross_entropy_fwd_impl", _stub_flce_fwd_impl)
+        x_r = torch.randn(8, 64, dtype=torch.float32, requires_grad=True)
+        w_r = torch.randn(128, 64, dtype=torch.float32, requires_grad=True)
+        b_r = torch.randn(128, dtype=torch.float32, requires_grad=True)
+        t_r = torch.arange(8, dtype=torch.long)
+        compiled_r = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
+        loss_r = compiled_r(x_r, t_r, w_r, b_r)
+        (loss_r * 2.0).backward(retain_graph=True)
+        g1 = (x_r.grad.clone(), w_r.grad.clone(), b_r.grad.clone())
+        x_r.grad = w_r.grad = b_r.grad = None
+        (loss_r * 3.0).backward()
+        g2 = (x_r.grad.clone(), w_r.grad.clone(), b_r.grad.clone())
+        for a, b_ in zip(g1, g2):
             assert torch.allclose(a * 1.5, b_, rtol=1e-5, atol=1e-5)
-        compiled_opt(
-            torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
-            t_r,
-            torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
-            torch.randn(128, dtype=torch.float32, requires_grad=True),
-        ).backward(retain_graph=False)
-    finally:
-        _ft_cfg.donated_buffer = prev_donated
+
+        # With `torch._functorch.config.donated_buffer = False` set before first compilation, the same
+        # compiled FLCE function supports full `retain_graph=False -> True (2x -> 3x) -> False` switching
+        # with exact non-mutating gradients.
+        with _ft_cfg.patch(donated_buffer=False):
+            torch._dynamo.reset()
+            compiled_opt = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend="inductor")
+            compiled_opt(
+                torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
+                t_r,
+                torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
+                torch.randn(128, dtype=torch.float32, requires_grad=True),
+            ).backward(retain_graph=False)
+            x_o = torch.randn(8, 64, dtype=torch.float32, requires_grad=True)
+            w_o = torch.randn(128, 64, dtype=torch.float32, requires_grad=True)
+            b_o = torch.randn(128, dtype=torch.float32, requires_grad=True)
+            loss_o = compiled_opt(x_o, t_r, w_o, b_o)
+            (loss_o * 2.0).backward(retain_graph=True)
+            go1 = (x_o.grad.clone(), w_o.grad.clone(), b_o.grad.clone())
+            x_o.grad = w_o.grad = b_o.grad = None
+            (loss_o * 3.0).backward()
+            go2 = (x_o.grad.clone(), w_o.grad.clone(), b_o.grad.clone())
+            for a, b_ in zip(go1, go2):
+                assert torch.allclose(a * 1.5, b_, rtol=1e-5, atol=1e-5)
+            compiled_opt(
+                torch.randn(8, 64, dtype=torch.float32, requires_grad=True),
+                t_r,
+                torch.randn(128, 64, dtype=torch.float32, requires_grad=True),
+                torch.randn(128, dtype=torch.float32, requires_grad=True),
+            ).backward(retain_graph=False)
 
 
 def test_flce_cache_reuse_and_donated_buffer_isolation(tmp_path):
-    """[Round 21 P2-1] Persistent Inductor cache preserves FLCE gradient-storage reuse across
-    default `donated_buffer=True` processes, and bidirectional `donated_buffer=True <-> False`
-    processes using dedicated cache directories stay isolated without regressions."""
+    """[Round 21 P2-1 / Round 22 P3] Persistent Inductor cache preserves FLCE gradient-storage reuse
+    across default `donated_buffer=True` processes (`autograd_cache_hit >= 1`), and preserves exact
+    `False -> True -> False` switching across `donated_buffer=False` processes on the exact same
+    dtype/shape/stride/bias graph signature (`autograd_cache_hit >= 1`) in both execution orders."""
     import os
     import subprocess
     import sys
@@ -5917,49 +5924,60 @@ def test_flce_cache_reuse_and_donated_buffer_isolation(tmp_path):
             "from fla.modules.fused_linear_cross_entropy import ops as flce_ops\n"
             "saved = {}\n"
             "def spy(x, target, weight, bias, *rest):\n"
-            "    loss = x.float().mean() + weight.float().mean()\n"
-            "    dx = torch.ones_like(x)\n"
-            "    dw = torch.ones_like(weight)\n"
-            "    db = torch.ones_like(bias) if bias is not None else flce_ops.empty_dummy(x)\n"
-            "    saved['dx'], saved['dw'] = dx.data_ptr(), dw.data_ptr()\n"
+            "    loss = x.float().mean() + weight.float().mean() + bias.float().mean()\n"
+            "    dx = torch.ones_like(x) * 0.25\n"
+            "    dw = torch.ones_like(weight) * 0.5\n"
+            "    db = torch.ones_like(bias) * 0.75\n"
+            "    saved['dx'], saved['dw'], saved['db'] = dx.data_ptr(), dw.data_ptr(), db.data_ptr()\n"
             "    return loss, dx, dw, db\n"
             "flce_ops._fused_linear_cross_entropy_fwd_impl = spy\n"
             "c = torch.compile(flce_ops.fused_linear_cross_entropy_loss, backend='inductor')\n"
             "t = torch.arange(8, dtype=torch.long)\n"
-            "x = torch.randn(8, 64, dtype=torch.bfloat16, requires_grad=True)\n"
-            "w = torch.randn(128, 64, dtype=torch.bfloat16, requires_grad=True)\n"
-            "c(x, t, w).backward(retain_graph=False)\n"
+            "def mk():\n"
+            "    return (\n"
+            "        torch.randn(8, 64, dtype=torch.float32, requires_grad=True),\n"
+            "        t,\n"
+            "        torch.randn(128, 64, dtype=torch.float32, requires_grad=True),\n"
+            "        torch.randn(128, dtype=torch.float32, requires_grad=True),\n"
+            "    )\n"
+            "x1, t1, w1, b1 = mk()\n"
+            "c(x1, t1, w1, b1).backward(retain_graph=False)\n"
+            f"if {expect_cache_hit!r}:\n"
+            "    assert counters['aot_autograd']['autograd_cache_hit'] >= 1, dict(counters['aot_autograd'])\n"
             "if _ft_cfg.donated_buffer:\n"
-            "    assert x.grad.data_ptr() == saved['dx'] and w.grad.data_ptr() == saved['dw']\n"
-            f"    if {expect_cache_hit!r}:\n"
-            "        assert counters['aot_autograd']['autograd_cache_hit'] >= 1, dict(counters['aot_autograd'])\n"
+            "    assert x1.grad.data_ptr() == saved['dx']\n"
+            "    assert w1.grad.data_ptr() == saved['dw']\n"
+            "    assert b1.grad.data_ptr() == saved['db']\n"
             "else:\n"
-            "    x2 = torch.randn(8, 64, dtype=torch.float32, requires_grad=True)\n"
-            "    w2 = torch.randn(128, 64, dtype=torch.float32, requires_grad=True)\n"
-            "    loss = c(x2, t, w2)\n"
+            "    x2, t2, w2, b2 = mk()\n"
+            "    loss = c(x2, t2, w2, b2)\n"
             "    (loss * 2.0).backward(retain_graph=True)\n"
-            "    g1 = (x2.grad.clone(), w2.grad.clone())\n"
-            "    x2.grad = w2.grad = None\n"
+            "    g1 = (x2.grad.clone(), w2.grad.clone(), b2.grad.clone())\n"
+            "    x2.grad = w2.grad = b2.grad = None\n"
             "    (loss * 3.0).backward()\n"
-            "    assert torch.allclose(g1[0] * 1.5, x2.grad, rtol=1e-5, atol=1e-5)\n"
-            "    assert torch.allclose(g1[1] * 1.5, w2.grad, rtol=1e-5, atol=1e-5)\n"
-            "    c(torch.randn(8, 64, dtype=torch.float32, requires_grad=True), t,\n"
-            "      torch.randn(128, 64, dtype=torch.float32, requires_grad=True)).backward(retain_graph=False)\n"
+            "    for a, b_ in zip(g1, (x2.grad, w2.grad, b2.grad)):\n"
+            "        assert torch.allclose(a * 1.5, b_, rtol=1e-5, atol=1e-5)\n"
+            "    c(*mk()).backward(retain_graph=False)\n"
             "print('FLCE_CACHE_PROC_OK')\n"
         )
         res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
         assert res.returncode == 0 and "FLCE_CACHE_PROC_OK" in res.stdout, res.stdout + res.stderr
 
-    # 1) Default training processes sharing the same cache dir hit the cache and keep full reuse.
-    shared_default = str(tmp_path / "shared_default")
-    _run_flce_proc(True, shared_default)
-    _run_flce_proc(True, shared_default, expect_cache_hit=True)
+    # 1) Order A: default donated_buffer=True (write + warm cache hit), then opt-out donated_buffer=False (write + warm cache hit).
+    dir_t1 = str(tmp_path / "default_t1")
+    dir_f1 = str(tmp_path / "optout_f1")
+    _run_flce_proc(True, dir_t1)
+    _run_flce_proc(True, dir_t1, expect_cache_hit=True)
+    _run_flce_proc(False, dir_f1)
+    _run_flce_proc(False, dir_f1, expect_cache_hit=True)
 
-    # 2) Bidirectional order with isolated cache dirs: True -> False and False -> True.
-    _run_flce_proc(True, str(tmp_path / "dir_t1"))
-    _run_flce_proc(False, str(tmp_path / "dir_f1"))
-    _run_flce_proc(False, str(tmp_path / "dir_f2"))
-    _run_flce_proc(True, str(tmp_path / "dir_t2"))
+    # 2) Order B (reverse): opt-out donated_buffer=False (write + warm cache hit), then default donated_buffer=True (write + warm cache hit).
+    dir_f2 = str(tmp_path / "optout_f2")
+    dir_t2 = str(tmp_path / "default_t2")
+    _run_flce_proc(False, dir_f2)
+    _run_flce_proc(False, dir_f2, expect_cache_hit=True)
+    _run_flce_proc(True, dir_t2)
+    _run_flce_proc(True, dir_t2, expect_cache_hit=True)
 
 
 def test_compile_compat_shim_cold_start_order_independent():
