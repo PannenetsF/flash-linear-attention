@@ -570,10 +570,15 @@ def fused_linear_cross_entropy_loss(
         `dx`/`dw`/`db` storage in-place with zero extra gradient allocation.
         Consequently, compiled FLCE follows PyTorch's native donated-buffer and
         persistent cache (`AOTAutogradCache`/`FxGraphCache`) contract (matching
-        `torch.compile(F.cross_entropy(F.linear(...)))`): switching from
-        `retain_graph=False` to `retain_graph=True` on the same compiled graph (or
-        sharing a `TORCHINDUCTOR_CACHE_DIR` across processes mixing those modes)
-        is rejected by PyTorch.
+        `torch.compile(F.cross_entropy(F.linear(...)))`). Switching backward modes
+        on a compiled graph may raise a donated-buffer `RuntimeError`, and sharing
+        persistent caches (`TORCHINDUCTOR_CACHE_DIR`) across processes mixing
+        `retain_graph=False` and `retain_graph=True` (or mixing `donated_buffer`
+        settings) is unsafe: an `FxGraphCache` hit combined with an
+        `AOTAutogradCache` miss (for example when forward-only arguments differ or
+        `TORCHINDUCTOR_AUTOGRAD_CACHE=0`) can silently reuse an in-place donated
+        backward and corrupt retained gradients, even when `donated_buffer` is
+        never toggled.
 
         Workloads that require `retain_graph=True` (or switching
         `retain_graph=False <-> True`) under `torch.compile` must set
